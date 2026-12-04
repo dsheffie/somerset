@@ -139,7 +139,8 @@ module core_l1d_l1i(clk,
    
    input logic single_step;
    /* HW_TOPDOWN counters: 0-15 the core's (core.sv), 16-21 the L1I/L1D/L2
-    * access and hit counts; pmu_value follows pmu_sel two cycles later */
+    * access and hit counts, 22 the L2's D3 snoop absorbs; pmu_value follows
+    * pmu_sel two cycles later */
    input logic [4:0] pmu_sel;
    output logic [47:0] pmu_value;
    input logic bp_enable;
@@ -899,6 +900,8 @@ module core_l1d_l1i(clk,
    wire 		 w_probe_ack;
    wire 		 w_probe_dirty;
    wire [127:0] 	 w_probe_data;
+   wire [31:0] 		 w_l2_snp_absorbs;   /* D3 absorbs (l2.sv), HW_TOPDOWN select 22 */
+   wire 		 w_probe_wbif;   /* D3: probe ack data came from the L1D's in-transit writeback */
 
    /* R10000 block op: the L2 has the L1I invalidate the block (l2.sv, l1i.sv) */
    wire w_l1i_blk_inv_req, w_l1i_blk_inv_done, w_l1i_blk_inv_line;
@@ -951,6 +954,7 @@ module core_l1d_l1i(clk,
 	       .mem_rsp_load_data(mem_rsp_load_data),
 	       .cache_accesses(l2_cache_accesses),
 	       .cache_hits(l2_cache_hits),
+	       .snp_absorbs(w_l2_snp_absorbs),
 		       .snoop_req_valid(snoop_req_valid),
 		       .snoop_req_wbinv(snoop_req_wbinv),
 		       .snoop_done(snoop_done),
@@ -962,6 +966,7 @@ module core_l1d_l1i(clk,
 	       .probe_ack(w_probe_ack),
 	       .probe_dirty(w_probe_dirty),
 	       .probe_data(w_probe_data),
+	       .probe_wbif(w_probe_wbif),
 	       .l1i_blk_inv_req(w_l1i_blk_inv_req),
 	       .l1i_blk_inv_addr(w_l1i_blk_inv_addr),
 	       .l1i_blk_inv_line(w_l1i_blk_inv_line),
@@ -1105,6 +1110,7 @@ module core_l1d_l1i(clk,
 	       .probe_ack(w_probe_ack),
 	       .probe_dirty(w_probe_dirty),
 	       .probe_data(w_probe_data),
+	       .probe_wbif(w_probe_wbif),
 	       .flush_pg_req(flush_pg_req),
 	       .pg_drop_dirty_cnt(ext_flush_dirty_cnt),
 	       .flush_complete(l1d_flush_complete),
@@ -1248,13 +1254,28 @@ module core_l1d_l1i(clk,
 		       (pmu_sel[3:0] == 4'd2) ? l1d_cache_accesses[47:0] :
 		       (pmu_sel[3:0] == 4'd3) ? l1d_cache_hits[47:0] :
 		       (pmu_sel[3:0] == 4'd4) ? l2_cache_accesses[47:0] :
-		       (pmu_sel[3:0] == 4'd5) ? l2_cache_hits[47:0] : 48'd0;
+		       (pmu_sel[3:0] == 4'd5) ? l2_cache_hits[47:0] :
+		       (pmu_sel[3:0] == 4'd6) ? {16'd0, w_l2_snp_absorbs} : 48'd0;
 	r_pmu_value <= r_pmu_sel4 ? r_cache_pmu : w_core_pmu_value;
      end // always_ff
 
 
+   /* the DMA snoop's line bits inside the page, for the core's load replay
+    * (core.sv r_snp_replay): taken while the request is up -- the next can come
+    * only after this one's snoop_done -- so they hold to its done */
+   logic [7:0] r_snp_line;
+   always_ff@(posedge clk)
+     begin
+	if(snoop_req_valid)
+	  begin
+	     r_snp_line <= snoop_req_addr[11:4];
+	  end
+     end // always_ff
+
    core cpu (
 	     .clk(clk),
+	     .snp_done(snoop_done),
+	     .snp_line(r_snp_line),
 	     .reset(w_reset),
 	     .single_step(single_step),
 	     .pmu_sel(pmu_sel[3:0]),

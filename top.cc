@@ -202,6 +202,30 @@ static void storm_tick() {
   g_dma_lines.push_back(l);
   ++g_storm_lines;
 }
+/* --dma-seq LINE:WORD:PERIOD: the DMA writer of the load-load ordering test
+ * (sparc_tests/ldld_dma.S).  About every PERIOD cycles, with no DMA queued, the
+ * next sequence number goes into the first word of the 16-byte line at LINE by
+ * a DMA write (snooped out of the caches, then landed), and only once it has
+ * landed into the word at WORD, which the test reads uncached -- as a device
+ * raises its done bit after the data.  So a cached load of LINE younger than an
+ * uncached load of WORD must never see a smaller number (TSO load->load). */
+static uint64_t g_seq_line = 0, g_seq_word = 0, g_seq_period = 0;
+static uint32_t g_seq_n = 0;
+static bool g_seq_inflight = false;
+static void seq_tick() {
+  if(g_seq_period == 0 or g_seq_inflight or not g_dma_lines.empty() or (storm_rand() % g_seq_period) != 0) {
+    return;
+  }
+  ++g_seq_n;
+  dma_line_t l;
+  l.line = g_seq_line;
+  for(int k = 0; k < 4; k++) {
+    l.data[k] = static_cast<uint8_t>(g_seq_n >> (8 * (3 - k)));
+  }
+  l.mask = 0xf;
+  g_dma_lines.push_back(l);
+  g_seq_inflight = true;
+}
 /* sun4m_t::dma_busy: a device's DMA is complete (its interrupt, which a driver
  * may also poll for) only once all its lines have landed -- else a process woken
  * by a disk read reads the page's old bytes (a Solaris CD boot: 6K lines still
@@ -356,6 +380,13 @@ template <typename T> static void snoop_sample(T *tb) {
       if((l.mask >> k) & 1) {
 	s->mem.set<uint8_t>(l.line + k, l.data[k]);
       }
+    }
+    if(g_seq_inflight and (l.line == g_seq_line)) {
+      /* the line has landed: now the "device" says so */
+      for(int k = 0; k < 4; k++) {
+	s->mem.set<uint8_t>(g_seq_word + k, static_cast<uint8_t>(g_seq_n >> (8 * (3 - k))));
+      }
+      g_seq_inflight = false;
     }
     g_dma_lines.pop_front();
     g_snoop_busy = false;
@@ -1199,6 +1230,7 @@ int main(int argc, char **argv) {
   bool cg14 = false;
   bool no_kbd = false;
   std::vector<std::string> storm_region_s;
+  std::string dma_seq_s;
   std::map<uint32_t, uint64_t> pushout_histo;
   std::map<uint64_t, double> tip_map;          /* full per-cycle attribution (TIP, ported from rv64core) */
   int64_t mem_reply_cycle = -1L;
@@ -1220,6 +1252,7 @@ int main(int argc, char **argv) {
        "NACK an uncached load/atomic while DMA lines wait for their snoop (Kodiak's ARM does; l2.sv mem_rsp_retry)")
       ("snoop-storm", po::value<uint64_t>(&g_storm), "queue a data-less WBINV snoop about every this many cycles (--snoop-region)")
       ("snoop-region", po::value<std::vector<std::string>>(&storm_region_s), "with --snoop-storm: hex base:len to snoop in (repeatable)")
+      ("dma-seq", po::value<std::string>(&dma_seq_s), "hex LINE:WORD:PERIOD: the load-load ordering test's DMA writer (sparc_tests/ldld_dma.S)")
       ("snoop-seed", po::value<uint64_t>(&g_storm_rng), "with --snoop-storm: the random seed (nonzero)")
       ("no-kbd", po::bool_switch(&no_kbd), "with --tcx/--cg14: no keyboard (as ss10sim --no-kbd; Solaris runs)")
       ("user,u", po::bool_switch(&user), "checker ISS: linux user-mode emulation (syscalls + window spill/fill)")
@@ -1249,6 +1282,12 @@ int main(int argc, char **argv) {
       const size_t c = r.find(':');
       g_storm_regions.push_back({std::stoull(r.substr(0, c), nullptr, 16),
 				 (c == std::string::npos) ? 16 : std::stoull(r.substr(c + 1), nullptr, 16)});
+    }
+    if(not dma_seq_s.empty()) {
+      const size_t c1 = dma_seq_s.find(':'), c2 = dma_seq_s.find(':', c1 + 1);
+      g_seq_line = std::stoull(dma_seq_s.substr(0, c1), nullptr, 16) & ~15ULL;
+      g_seq_word = std::stoull(dma_seq_s.substr(c1 + 1, c2 - c1 - 1), nullptr, 16);
+      g_seq_period = std::stoull(dma_seq_s.substr(c2 + 1), nullptr, 16);
     }
     if(vm.count("help") or (sparc_binary.empty() and ckpt_file.empty())) {
       std::cout << desc << "\n";
@@ -1428,6 +1467,7 @@ int main(int argc, char **argv) {
     }
     contextp->timeInc(1);
     storm_tick();
+    seq_tick();
     snoop_drive(tb.get());
     tb->clk = 1;
     tb->eval();

@@ -312,6 +312,10 @@ typedef struct packed {
    blk_code_t		       blk;        /* valid with core_mem_blk_valid */
    logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] blk_st;  /* BLK_SB_*: the overlapping store slots */
    logic 		       restart_id; /* echo of the request's color */
+   /* the data came from a cacheable line (hit, fill or forward): only such a load
+    * may be replayed on a snoop (core.sv r_snp_replay) -- an uncached or ASI
+    * register read may have a side effect and must not run twice */
+   logic 		       cached_ld;
 } mem_rsp_t;
 
 

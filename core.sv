@@ -123,6 +123,8 @@ module core(clk,
 	    core_mem_wake_valid,
 	    core_mem_st_done_valid,
 	    core_mem_st_done_idx,
+	    snp_done,
+	    snp_line,
 	    lsu_sb,
 	    restart_color,
 	    mem_color_busy,
@@ -305,6 +307,8 @@ module core(clk,
    input logic 	 core_mem_wake_valid;  /* LSU wakeup (core_mem_rsp.lsu_idx) */
    input logic 	 core_mem_st_done_valid;   /* LSU plain store written */
    input logic [`LG_MEM_SCHED_ENTRIES-1:0] core_mem_st_done_idx;
+   input logic	 snp_done;                 /* a DMA snoop has completed (l2.sv snoop_done) */
+   input logic [7:0] snp_line;             /* its line's PA[11:4] */
    output 	 lsu_sb_t lsu_sb;          /* LSU -> l1d store-buffer view */
    output logic	 restart_color;            /* current restart color (to the l1d) */
    input logic [1:0] mem_color_busy;       /* l1d: a memory op of color c is still in flight */
@@ -780,6 +784,29 @@ module core(clk,
    
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_complete;
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_sd_complete;
+   /* TSO load->load against DMA.  A load younger than an uncached one (a driver's
+    * status poll, which issues only at the head) runs first; if a DMA snoop then
+    * completes on its line, the older load can see the device's "done" while the
+    * younger one holds the pre-DMA data.  So each load records its line bits
+    * inside the page (PA[11:4] = VA[11:4], known before translation) when sent
+    * (r_ld_v, r_ld_line) and that it has its data (r_ld_done); a snoop whose line
+    * bits match marks it (r_snp_replay, a partial match: a false hit only costs a
+    * replay), and at the head a marked load restarts at its own pc instead of
+    * retiring.  The head is never marked: every older load has retired, before
+    * the snoop.  Only a load whose data came from a cacheable line
+    * (core_mem_rsp.cached_ld) counts as having it: an uncached or ASI register
+    * read must not run twice (a side effect: sun4m's timer limit read clears its
+    * interrupt), and "only at the head" does not keep them out -- the l1d
+    * performs one in a committable delay slot one entry behind the head
+    * (w_req2_nonspec; NetBSD stalled at its clock setup under a storm).  All cleared at
+    * retire and by t_clr_rob (every flush), so a mark lands only on a live load.
+    * Retire reads the mark one cycle ahead (r_rp_head, r_rp_next). */
+   logic [N_ROB_ENTRIES-1:0] 		  r_ld_v, r_ld_done, r_snp_replay;
+   logic [N_ROB_ENTRIES-1:0] 		  t_snp_mark, t_snp_rp;
+   logic [7:0] 				  r_ld_line[N_ROB_ENTRIES-1:0];
+   logic 				  r_rp_head, r_rp_next;
+   logic 				  t_rp_adv1, t_rp_adv2;
+   logic [`LG_ROB_ENTRIES-1:0] 		  t_rp_h1, t_rp_h2, t_rp_h3;
    /* ROB entry holds a memory op: a flush restarts without waiting for dead memory
     * ops (restart color) -- only non-memory ops still drain */
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_is_mem;
@@ -976,6 +1003,7 @@ module core(clk,
    localparam RST_WHY_SERIALIZE = 3'd3;
    localparam RST_WHY_CACHE_FLUSH = 3'd4;
    localparam RST_WHY_RESUME = 3'd5;
+   localparam RST_WHY_SNOOP_REPLAY = 3'd6;
    logic [2:0] 		     n_restart_why, r_restart_why;
    logic [`LG_ROB_ENTRIES-1:0] n_restart_head_ptr, r_restart_head_ptr;
    logic [31:0] 	     r_restart_cycle;
@@ -1106,7 +1134,8 @@ module core(clk,
 			     WAIT_FOR_SERIALIZE_IN_FAULTED_DELAY_SLOT = 'd13,
 			     CACHE_FLUSH = 'd14, // serializing CACHE op: nuke L1I/L1D/L2, then restart
 			     DEAD = 'd15,
-			     WMISS_SEQ = 'd16   // a window miss: spill/fill groups (exec.sv backing RF), then restart
+			     WMISS_SEQ = 'd16,  // a window miss: spill/fill groups (exec.sv backing RF), then restart
+			     FAULTED_DS_FLUSH = 'd17   // a flush in a mispredicted branch's slot: its L1I line, then ACTIVE
 			     } state_t;
    
    state_t r_state, n_state;
@@ -2496,6 +2525,27 @@ module core(clk,
 			 n_has_nullifying_delay_slot = t_rob_head.has_nullifying_delay_slot;
 			 n_take_br = t_rob_head.take_br;
 		      end // if (t_rob_head.faulted)
+		    else if(r_rp_head)
+		      begin
+			 /* a DMA snoop hit this load's line after it took its data and
+			  * before an older load did (r_snp_replay): do not retire it, run
+			  * it again (a delay-slot load: then its branch's way, nPC) */
+			 n_ds_done = 1'b1;
+			 n_state = DRAIN;
+			 n_machine_clr = 1'b1;
+			 n_restart_cycles = 'd1;
+			 n_restart_valid = 1'b1;
+			 n_restart_pc = t_rob_head.pc;
+			 n_restart_npc = r_last_branch_target;
+			 n_restart_npc_valid = t_rob_head.in_delay_slot;
+			 n_restart_why = RST_WHY_SNOOP_REPLAY;
+			 n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
+			 n_restart_src_pc = t_rob_head.pc;
+			 n_restart_src_is_indirect = 1'b0;
+			 n_has_delay_slot = 1'b0;
+			 n_has_nullifying_delay_slot = 1'b0;
+			 n_take_br = 1'b0;
+		      end
 		    else if(!t_dq_empty)
 		      begin
 			// if(t_faulted_head_and_serializing_delay)
@@ -2543,7 +2593,7 @@ module core(clk,
 			      //&& (t_uop2.op == NOP || t_uop2.op == J);
 			   end // else: !if(t_uop.serializing_op && !t_dq_empty)
 		      end // if (!t_dq_empty)
-		    t_retire = t_rob_head_complete & !t_arch_fault;
+		    t_retire = t_rob_head_complete & !t_arch_fault & (t_rob_head.faulted | !r_rp_head);
 `ifdef SINGLE_RETIRE
 		    /* Bug-hunt knob: force single (in-order, one-per-cycle) retirement.
 		     * Two purposes: it halves the retire-PC ring (one record per row,
@@ -2553,6 +2603,8 @@ module core(clk,
 		    t_retire_two = 1'b0;
 `else
 		    t_retire_two = !t_rob_next_empty
+				   & !r_rp_head
+				   & !r_rp_next
 		    		   & !t_rob_head.faulted
 		    		   & !t_rob_next_head.faulted 				    
 		    		   & t_rob_head_complete
@@ -2639,7 +2691,24 @@ module core(clk,
 	       
 	       /* a nullified (not-taken) slot is discarded: do not wait for it to complete
 		* (it may be an oldest_first op that is no longer allowed to issue) */
-	       if(r_has_nullifying_delay_slot && (t_rob_head_complete || !r_take_br) && !r_ds_done)
+	       if((r_has_nullifying_delay_slot ? r_take_br : r_has_delay_slot) &&
+		  t_rob_head_complete && !r_ds_done && r_rp_head && !t_arch_fault)
+		 begin
+		    /* the slot is a load to replay (r_snp_replay): the front end is
+		     * already headed for the branch's way (r_restart_pc), so run the
+		     * slot again first, with that as its nPC.  Only a slot that runs:
+		     * a b<cond>,a predicted taken has BOTH has_delay_slot and
+		     * has_nullifying_delay_slot, and not taken its slot is annulled
+		     * (discarded by the arm below) -- replaying it ran an annulled
+		     * load (NetBSD early boot under a storm, r[] off by the load) */
+		    n_ds_done = 1'b1;
+		    n_restart_pc = t_rob_head.pc;
+		    n_restart_npc = r_restart_pc;
+		    n_restart_npc_valid = 1'b1;
+		    n_restart_valid = 1'b1;
+		    n_restart_why = RST_WHY_SNOOP_REPLAY;
+		 end
+	       else if(r_has_nullifying_delay_slot && (t_rob_head_complete || !r_take_br) && !r_ds_done)
 		 begin
 		    if(r_take_br)
 		      begin
@@ -3055,6 +3124,24 @@ module core(clk,
 			n_state = ARCH_FAULT;
 			t_bump_rob_head = 1'b1;
 		     end
+		   else if(t_rob_next_head.is_cache)
+		     begin
+			/* a flush in the slot does here what WAIT_FOR_SERIALIZE_AND_RESTART
+			 * does for one at the head: wait for the earlier stores, then
+			 * invalidate the L1I set its EA indexes.  Without it the funnel
+			 * just retired it (DRAIN), and the code a patch store had not yet
+			 * written ran stale (sparc_tests/flush_dslot.S; r9999's twin bug
+			 * dropped CACHE ops the same way).  No restart: the branch's own
+			 * (DRAIN) refetches after this. */
+			if(!w_lsu_st_pending)
+			  begin
+			     n_flush_line_req_l1i = 1'b1;
+			     n_flush_line_idx_l1i = t_rob_next_head.data[`LG_L1D_CL_LEN+`LG_L1I_NUM_SETS-1:`LG_L1D_CL_LEN];
+			     n_l1d_flush_complete = 1'b1;          /* not flushing L1D */
+			     n_l2_flush_complete  = 1'b1;          /* no L2 work for an L1I line */
+			     n_state = FAULTED_DS_FLUSH;
+			  end
+		     end
 		   else
 		     begin
 			n_pending_fault = 1'b0;
@@ -3062,6 +3149,18 @@ module core(clk,
 		     end
 		end
 	   end // case: WAIT_FOR_SERIALIZE_IN_FAULTED_DELAY_SLOT
+	  FAULTED_DS_FLUSH:
+	    begin
+	       /* the slot's L1I line is gone: back to the mispredicted branch */
+	       if(n_l1i_flush_complete && n_l1d_flush_complete && n_l2_flush_complete)
+		 begin
+		    n_l1i_flush_complete = 1'b0;
+		    n_l1d_flush_complete = 1'b0;
+		    n_l2_flush_complete = 1'b0;
+		    n_pending_fault = 1'b0;
+		    n_state = ACTIVE;
+		 end
+	    end
 	  DEAD:
 	    begin
 	       n_state = DEAD;
@@ -4194,6 +4293,76 @@ module core(clk,
      end // always_ff@ (posedge clk)
 	          
    
+   /* the snoop replay marks (r_snp_replay) */
+   always_comb
+     begin
+	t_rp_adv1 = t_retire | t_bump_rob_head;
+	t_rp_adv2 = t_rp_adv1 & t_retire_two;
+	t_rp_h1 = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0] + 'd1;
+	t_rp_h2 = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0] + 'd2;
+	t_rp_h3 = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0] + 'd3;
+	for(integer i = 0; i < N_ROB_ENTRIES; i = i + 1)
+	  begin
+	     /* a response landing this cycle counts as having its data */
+	     t_snp_mark[i] = snp_done && r_ld_v[i] && (r_ld_line[i] == snp_line) &&
+			     (r_ld_done[i] || (core_mem_rsp_valid && core_mem_rsp.cached_ld &&
+					       (core_mem_rsp.rob_ptr == `LG_ROB_ENTRIES'(i)))) &&
+			     (r_rob_head_ptr[`LG_ROB_ENTRIES-1:0] != `LG_ROB_ENTRIES'(i));
+	  end
+	t_snp_rp = r_snp_replay | t_snp_mark;
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	if(reset || t_clr_rob)
+	  begin
+	     r_ld_v <= 'd0;
+	     r_ld_done <= 'd0;
+	     r_snp_replay <= 'd0;
+	     r_rp_head <= 1'b0;
+	     r_rp_next <= 1'b0;
+	  end
+	else
+	  begin
+	     r_snp_replay <= t_snp_rp;
+	     if(core_mem_req_valid && core_mem_req_ack && !core_mem_req.is_store &&
+		!core_mem_req.is_atomic && !core_mem_req.commit)
+	       begin
+		  r_ld_v[core_mem_req.rob_ptr] <= 1'b1;
+	       end
+	     if(core_mem_rsp_valid && core_mem_rsp.cached_ld)
+	       begin
+		  r_ld_done[core_mem_rsp.rob_ptr] <= 1'b1;
+	       end
+	     if(t_rp_adv1)
+	       begin
+		  r_ld_v[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] <= 1'b0;
+		  r_ld_done[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] <= 1'b0;
+		  r_snp_replay[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] <= 1'b0;
+	       end
+	     if(t_rp_adv2)
+	       begin
+		  r_ld_v[t_rp_h1] <= 1'b0;
+		  r_ld_done[t_rp_h1] <= 1'b0;
+		  r_snp_replay[t_rp_h1] <= 1'b0;
+	       end
+	     /* the marks of the next head and the one after it */
+	     r_rp_head <= t_rp_adv2 ? t_snp_rp[t_rp_h2] :
+			  t_rp_adv1 ? t_snp_rp[t_rp_h1] : t_snp_rp[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
+	     r_rp_next <= t_rp_adv2 ? t_snp_rp[t_rp_h3] :
+			  t_rp_adv1 ? t_snp_rp[t_rp_h2] : t_snp_rp[t_rp_h1];
+	  end
+     end // always_ff
+
+   always_ff@(posedge clk)
+     begin
+	if(core_mem_req_valid && core_mem_req_ack && !core_mem_req.is_store &&
+	   !core_mem_req.is_atomic && !core_mem_req.commit)
+	  begin
+	     r_ld_line[core_mem_req.rob_ptr] <= core_mem_req.addr[11:4];
+	  end
+     end // always_ff
+
    always_comb
      begin
 	n_rob_head_ptr = r_rob_head_ptr;

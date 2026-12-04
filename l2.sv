@@ -48,6 +48,7 @@ module l2(clk,
 
 	  cache_hits,
 	  cache_accesses,
+	  snp_absorbs,
 
 	  // DMA-coherence snoop (from henry's snoop FIFO): invalidate one L2 line per request.
 	  snoop_req_valid,
@@ -63,6 +64,7 @@ module l2(clk,
 	  probe_ack,
 	  probe_dirty,
 	  probe_data,
+	  probe_wbif,
 
 	  // R10000 block op: invalidate the block in the L1I
 	  l1i_blk_inv_req,
@@ -146,6 +148,8 @@ module l2(clk,
 
    output logic [63:0] cache_hits;
    output logic [63:0] cache_accesses;
+   /* D3: L1D writebacks absorbed after a snoop took their data (HW_TOPDOWN select 22) */
+   output logic [31:0] snp_absorbs;
    input logic 	       snoop_req_valid;
    input logic [`PA_WIDTH-1:0] snoop_req_addr;
    output logic        snoop_req_ack;
@@ -164,6 +168,9 @@ module l2(clk,
    input logic 		      probe_ack;
    input logic 		      probe_dirty;
    input logic [127:0] 	      probe_data;
+   /* D3: the dirty data came from the L1D's own writeback of the line, which the L1D
+    * issued but this L2 has not taken yet -- it is still coming (l1d.sv PROBE_CHK) */
+   input logic 		      probe_wbif;
    /* the L1I is not covered by inclusion, so a block op also invalidates the block
     * there: a pulse with the block's address on accepting it, and the L1D's answer
     * waits for the L1I's done */
@@ -216,6 +223,25 @@ module l2(clk,
    logic 	       r_snp_wbinv, n_snp_wbinv;
    logic 	       r_snoop_done, n_snoop_done;
    assign snoop_done = r_snoop_done;
+   /* D3 absorb (INCLUSIVE_L2_PROTOCOL.md "DMA coherence by L2 snoop"): a snoop's probe
+    * took the L1D's dirty line out of its in-transit writeback (probe_wbif), and the
+    * snoop wrote it back.  That writeback request still arrives here later; applied
+    * then, it would put the line back in the L2 (MEM_SW) or in DRAM (MEM_WB) after the
+    * DMA device wrote DRAM, and the CPU's old data would land over the device's.  So
+    * remember the line and, when the request comes, ack and answer it without writing
+    * anything.  The L1D has one request outstanding, so one line.  (found by axpcore's
+    * dma_snoop_test, 2026-12-02; ported from r9999 d3-absorb) */
+   logic 	       r_snp_absorb, n_snp_absorb;
+   logic [`PA_WIDTH-1:4] r_snp_absorb_addr, n_snp_absorb_addr;
+   logic 	       t_snp_absorb;
+   logic [31:0]        r_snp_absorbs;
+   assign snp_absorbs = r_snp_absorbs;
+   /* the offered request is that writeback: nothing but the absorb arm may take it
+    * (the hit-under-miss arms would otherwise write it into the L2 under a parked fill) */
+   wire 	       w_snp_absorb_req = r_snp_absorb && l1_mem_req_valid && l1_mem_req_from_d &&
+		       l1_mem_req_cacheable &&
+		       ((l1_mem_req_opcode == MEM_SW) || (l1_mem_req_opcode == MEM_WB)) &&
+		       (l1_mem_req_addr[`PA_WIDTH-1:4] == r_snp_absorb_addr);
    /* a NACKed uncached load waiting to be re-issued (from IDLE, after any snoop) */
    logic 	       r_rty_pend, n_rty_pend;
    logic [`PA_WIDTH-1:0] r_rty_addr, n_rty_addr;
@@ -1005,6 +1031,7 @@ module l2(clk,
    /* S0 may take the offered request: nothing waits for the state machine, and no
     * request in flight is to its set */
    wire 		  w_s0_ok = l1_mem_req_valid && w_s0_fast && (r_ho_n == 2'd0) && !t_p_slow &&
+			  !w_snp_absorb_req &&
 			  !(r_s1_v && (r_s1.addr[LG_L2_LINES+3:4] == w_s0_set)) &&
 			  !(r_s2_v && (w_s2_set == w_s0_set)) &&
 			  !(r_fp && ((w_fp_set == w_s0_set) || (l1_mem_req_src == r_fp_src))) &&
@@ -1168,6 +1195,9 @@ module l2(clk,
 	     r_snoop_ack <= 1'b0;
 	     r_snp_wbinv <= 1'b0;
 	     r_snoop_done <= 1'b0;
+	     r_snp_absorb <= 1'b0;
+	     r_snp_absorb_addr <= 'd0;
+	     r_snp_absorbs <= 'd0;
 	     r_rty_pend <= 1'b0;
 	     r_rty_addr <= 'd0;
 	     r_rty_mem_op <= 5'd0;
@@ -1226,6 +1256,9 @@ module l2(clk,
 	     r_snoop_ack <= n_snoop_ack;
 	     r_snp_wbinv <= n_snp_wbinv;
 	     r_snoop_done <= n_snoop_done;
+	     r_snp_absorb <= n_snp_absorb;
+	     r_snp_absorb_addr <= n_snp_absorb_addr;
+	     r_snp_absorbs <= r_snp_absorbs + (t_snp_absorb ? 32'd1 : 32'd0);
 	     r_rty_pend <= n_rty_pend;
 	     r_rty_addr <= n_rty_addr;
 	     r_rty_mem_op <= n_rty_mem_op;
@@ -1534,6 +1567,15 @@ module l2(clk,
 	n_snoop_ack = 1'b0;
 	n_snp_wbinv = r_snp_wbinv;
 	n_snoop_done = 1'b0;
+	t_snp_absorb = 1'b0;
+	n_snp_absorb = r_snp_absorb;
+	n_snp_absorb_addr = r_snp_absorb_addr;
+	if(r_probe_req && probe_ack && probe_wbif && (r_opcode == MEM_SNOOP_INVL))
+	  begin
+	     /* set here, cleared by the IDLE arm that absorbs the request */
+	     n_snp_absorb = 1'b1;
+	     n_snp_absorb_addr = r_saveaddr[`PA_WIDTH-1:4];
+	  end
 	n_rty_pend = r_rty_pend;
 	n_rty_addr = r_rty_addr;
 	n_rty_mem_op = r_rty_mem_op;
@@ -1720,7 +1762,7 @@ module l2(clk,
 		 begin
 		    /* a fill is parked: take only another requester's cacheable LW/SW to
 		     * another set; everything else waits for the fill */
-		    if(l1_mem_req_valid && !r_def && w_l2_cacheable &&
+		    if(l1_mem_req_valid && !r_def && w_l2_cacheable && !w_snp_absorb_req &&
 		       ((l1_mem_req_opcode == 6'd4) || (l1_mem_req_opcode == 6'd7)) &&
 		       (l1_mem_req_src != r_fp_src) &&
 		       (l1_mem_req_addr[LG_L2_LINES+3:4] != w_fp_set))
@@ -1757,6 +1799,20 @@ module l2(clk,
 		    n_state = FLUSH_WAIT;
 		    n_store_mask = 16'hffff;
 		    //$display("GOT FLUSH REQUEST at cycle %d", r_cycle);
+		 end
+	       else if(w_snp_absorb_req)
+		 begin
+		    /* D3: the L1D writeback a snoop already took the data of (r_snp_absorb):
+		     * answer it as a posted write and write nothing.  WAIT_STORE_IDLE covers
+		     * the cycle the arbiter still shows the request. */
+		    t_snp_absorb = 1'b1;
+		    n_snp_absorb = 1'b0;
+		    /* the answer goes to the L1D (r_rsp_src), not to whoever the L2
+		     * last served: else the L1D waits on it forever (Kodiak NetBSD hang) */
+		    n_src = l1_mem_req_src;
+		    n_req_ack = 1'b1;
+		    n_rsp_valid = 1'b1;
+		    n_state = WAIT_STORE_IDLE;
 		 end
 	       else if(snoop_req_valid)
 		 begin
@@ -2645,6 +2701,28 @@ module l2(clk,
 	       begin
 		  $display("[L2STATE] %0d cycles %0d entries %0d", i, c_l2_cyc[i], c_l2_ent[i]);
 	       end
+	  end
+     end
+`endif
+`ifdef VERILATOR
+   /* D3 absorb check (sim only) */
+   always_ff@(posedge clk)
+     begin
+	if(!reset)
+	  begin
+	     if(r_probe_req && probe_ack && probe_wbif && r_snp_absorb &&
+		(r_opcode == MEM_SNOOP_INVL) && (r_snp_absorb_addr != r_saveaddr[`PA_WIDTH-1:4]))
+	       begin
+		  $display("[l2snoop] ERROR cyc=%0d second in-transit writeback %x while %x is unabsorbed",
+			   r_cycle, r_saveaddr, {r_snp_absorb_addr, 4'd0});
+	       end
+	  end
+     end // always_ff
+   final
+     begin
+	if(r_snp_absorbs != 'd0)
+	  begin
+	     $display("[l2snoop] in-transit writebacks absorbed %0d", r_snp_absorbs);
 	  end
      end
 `endif
