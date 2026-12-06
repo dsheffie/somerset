@@ -9,221 +9,111 @@
 
 #include "sparse_mem.hh"
 
-class sun4m_t;
 class state_t;
 
-/* SPARC V8 golden ISS.
+/* somerset: 32-bit PowerPC (604-level UISA) golden ISS.  User level only for
+ * now: no MSR/SPR supervisor state, no MMU (EA = PA), no interrupts -- an
+ * illegal instruction, trap or unimplemented op halts in error mode.
  *
- * Register windows use the SAME flat 8-bit architectural index the RTL rename
- * uses (SPARC_V8_PLAN.md section 2), so an ISS register dump lines up 1:1 with
- * the RTL retire RAT:
- *   r0..r7  (globals)   -> 0..7
- *   r8..r31 (windowed)  -> 8 + ((r - 8) + 16*CWP) mod (16*NWINDOWS)
- * ins(w) alias outs(w+1); SAVE decrements CWP, so the callee's ins are the
- * caller's outs. */
-#ifndef NWINDOWS
-#define NWINDOWS 8
-#endif
-#define N_ARCH_REGS (8 + 16*NWINDOWS)
-
-static inline uint32_t widx(uint32_t cwp, uint32_t r) {
-  if(r < 8) {
-    return r;
-  }
-  return 8 + (((r - 8) + 16*cwp) % (16*NWINDOWS));
-}
-
-/* trap types (tt), V8 manual table 7-1 */
-enum trap_type : uint32_t {
-  TT_RESET          = 0x00,
-  TT_IACCESS        = 0x01,
-  TT_ILLEGAL        = 0x02,
-  TT_PRIVILEGED     = 0x03,
-  TT_FP_DISABLED    = 0x04,
-  TT_WIN_OVERFLOW   = 0x05,
-  TT_WIN_UNDERFLOW  = 0x06,
-  TT_UNALIGNED      = 0x07,
-  TT_FP_EXCEPTION   = 0x08,
-  TT_DACCESS        = 0x09,
-  TT_TAG_OVERFLOW   = 0x0a,
-  TT_IACCESS_ERROR  = 0x21,
-  TT_CP_DISABLED    = 0x24,
-  TT_DACCESS_ERROR  = 0x29,
-  TT_DIV_ZERO       = 0x2a,
-  TT_INTERRUPT_BASE = 0x10,
-  TT_TRAP_INSN_BASE = 0x80
+ * Every architected integer-side register lives in ONE flat array indexed the
+ * way the RTL's rename indexes its architectural registers, so the checker's
+ * register compare covers them all.  CR is renamed by FIELD and CA apart from
+ * the rest of XER (compilers keep booleans live in the callee-saved cr2-cr4
+ * across calls, and carry chains and srawi should not serialize on SO/OV):
+ *   AR_ZERO   0       always 0: the "(rA|0)" source (the RTL's physreg-0 guard)
+ *   GPR n     1 + n   (r0 is an ordinary register, unlike SPARC %g0)
+ *   AR_CR0+f  33 + f  CR field f, 4 bits: LT 8, GT 4, EQ 2, SO 1
+ *   AR_CA     41      XER[CA], 1 bit
+ *   AR_XER    42      XER without CA: SO 31, OV 30, byte count 6:0
+ *   AR_LR     43
+ *   AR_CTR    44 */
+enum arch_reg : uint32_t {
+  AR_ZERO = 0,
+  AR_GPR0 = 1,
+  AR_CR0 = 33,
+  AR_CA = 41,
+  AR_XER = 42,
+  AR_LR = 43,
+  AR_CTR = 44,
+  N_ARCH_REGS = 48
 };
 
-/* FSR fields */
-#define FSR_CEXC_SHIFT 0
-#define FSR_AEXC_SHIFT 5
-#define FSR_FCC_SHIFT  10
-#define FSR_QNE        (1u<<13)
-#define FSR_FTT_SHIFT  14
-#define FSR_VER_SHIFT  17
-#define FSR_NS         (1u<<22)
-#define FSR_TEM_SHIFT  23
-#define FSR_RD_SHIFT   30
-/* writable by LDFSR: RD, TEM, NS, fcc, aexc, cexc (ver, ftt, qne are read-only) */
-#define FSR_LDFSR_MASK 0xcfc00fffu
-/* IEEE exception bits (cexc/aexc/TEM order) */
-#define FEXC_NX 0x01
-#define FEXC_DZ 0x02
-#define FEXC_UF 0x04
-#define FEXC_OF 0x08
-#define FEXC_NV 0x10
-/* ftt */
-#define FTT_IEEE   1
-#define FTT_UNFINISHED 2
-#define FTT_UNIMP  3
+#define XER_SO (1u << 31)
+#define XER_OV (1u << 30)
+#define XER_CA (1u << 29)
+#define XER_BC_MASK 0x7fu
 
-/* superdupersparc presents as a TI SuperSPARC (Viking) sun4m module.  Linux
- * srmmu.c picks its MMU/cache code from PSR impl/ver plus the SRMMU control
- * register impl/ver: impl 4 / ver 1 with MCR impl/ver 0/0 => init_viking().
- * MMODE (MCR bit 11) set = MBus mode, i.e. no SuperCache/MXCC to model. */
-#define PSR_IMPL_VER 0x41u
-#define MCR_E      (1u<<0)    /* MMU enable */
-#define MCR_NF     (1u<<1)    /* no-fault */
-#define MCR_MMODE  (1u<<11)   /* Viking: MBus mode (no MXCC) */
-#define MCR_BMODE  (1u<<13)   /* Viking: boot mode -- MMU-off insn fetches go to the PROM */
-#define MCR_RESET  MCR_MMODE  /* impl/ver [31:24] = 0 */
-/* SRMMU fault status register fields */
-#define MFSR_OW        (1u<<0)
-#define MFSR_FAV       (1u<<1)
-#define MFSR_FT_SHIFT  2
-#define MFSR_AT_SHIFT  5
-#define MFSR_L_SHIFT   8
-enum mmu_ft : uint32_t {
-  FT_NONE = 0, FT_INVALID = 1, FT_PROTECTION = 2, FT_PRIVILEGE = 3, FT_TRANSLATION = 4,
-  FT_BUS_ERROR = 5
-};
-
-/* an alternative device space for the physical accesses above RAM (the
- * co-simulation checker replays what the RTL saw there instead of touching the
- * devices itself); same contract as sun4m_t::read/write */
-class dev_if {
-public:
-  virtual ~dev_if() {}
-  virtual uint32_t read(state_t *s, uint64_t pa, uint32_t size, bool *bus_error) = 0;
-  virtual void write(state_t *s, uint64_t pa, uint32_t size, uint32_t v, bool *bus_error) = 0;
-};
+/* cache block size for dcbz: the 604's 32 bytes (Linux ppc32 assumes it) */
+#define DCBZ_BLOCK 32
 
 class state_t {
 public:
   uint32_t pc = 0;
-  uint32_t npc = 4;
   uint32_t r[N_ARCH_REGS] = {0};
-  /* PSR, held unpacked; get_psr()/set_psr() pack it */
-  bool icc_n = false, icc_z = false, icc_v = false, icc_c = false;
-  bool ef = false, s = true, ps = false, et = false;
-  uint32_t pil = 0;
-  uint32_t cwp = 0;
-  uint32_t wim = 0;
-  uint32_t tbr = 0;
-  uint32_t y = 0;
-  uint32_t asr[32] = {0};   /* unused (rd/wr %asrN read %y / are nops); kept: checkpoints serialize it */
-  uint32_t f[32] = {0};
-  uint32_t fsr = 0;
-  /* one-deep FP queue (FPop traps are taken precisely here; FQ holds the trapping FPop) */
-  uint32_t fq_addr = 0, fq_insn = 0;
+  uint64_t f[32] = {0};       /* FPRs, IEEE double bit patterns */
+  uint32_t fpscr = 0;
 
-  /* SRMMU (ASI 0x4 registers) */
-  uint32_t mmu_ctrl = MCR_RESET;
-  uint32_t mmu_ctpr = 0;     /* context table pointer: PA[35:6] in bits [31:2] */
-  uint32_t mmu_ctx = 0;
-  uint32_t mmu_fsr = 0;
-  uint32_t mmu_far = 0;
-  /* ASI 0x4c, the SuperSPARC MMU breakpoint action register (13 bits, as
-   * qemu's).  Not checkpointed: Solaris's bpt_reg writes it and reads it back. */
-  uint32_t mmu_bpaction = 0;
-  /* ASI 0x2 module registers (qemu's mxccregs, present even without an MXCC):
-   * [3] control 0x01c00a00, [5] module reset 0x01c00c00, [6] error 0x01c00e00,
-   * [7] MBus port address 0x01c00f00 = (MID 8 + cpu) << 24 */
-  uint64_t mxcc[8] = {0, 0, 0, 0, 0, 0, 0, 8ULL << 24};
-  /* the 32-byte MXCC stream buffer (0x01c00000-0x01c0001f); a store to the
-   * stream source (0x01c00100) fills it from memory, one to the stream
-   * destination (0x01c00200) writes it out: Linux's viking_mxcc_flush_page */
-  uint64_t mxccdata[4] = {0, 0, 0, 0};
+  /* lwarx/stwcx. reservation */
+  bool resv_valid = false;
+  uint32_t resv_addr = 0;
 
-  /* PA below ram_size is sparse_mem RAM; everything else is sun4m device space
-   * (with no sun4m attached -- the user-mode tests -- all 4GB is RAM) */
-  uint64_t ram_size = 1ULL << 32;
-  sun4m_t *sun4m = nullptr;
-  dev_if *dev = nullptr;     /* when set, device-space accesses go here instead of sun4m */
-  bool ext_irq = false;      /* interrupts are taken only through take_interrupt() (co-sim) */
-  bool bus_error = false;    /* set by a physical access to an unassigned address */
-
-  uint32_t irl = 0;          /* external interrupt request level, 0 = none */
-  bool brk = false;          /* halted (exit syscall or error mode) */
+  bool brk = false;           /* halted (exit syscall or error mode) */
   bool error_mode = false;
-  uint32_t last_tt = 0;      /* trap type of the most recent trap, error mode included (tb_decode_sparc) */
   int exit_code = 0;
   uint64_t icnt = 0;
-  uint64_t ntraps = 0;       /* traps taken (interrupts included) */
-  /* user-mode instructions (as ss10sim's, which the sun4m device copy's
-   * --console-icount stamp reads): kept at mode switches only (set_s), so the
-   * per-instruction path is untouched; uicnt() adds the current user stretch */
-  uint64_t uicnt_base = 0;   /* user insns retired before the current user stretch */
-  uint64_t u_enter = 0;      /* icnt when user mode was last entered */
-  uint64_t uicnt() const {
-    return uicnt_base + (s ? 0 : icnt - u_enter);
-  }
-  void set_s(bool v) {
-    if(s and not v) {
-      u_enter = icnt;
-    }
-    else if(not s and v) {
-      uicnt_base += icnt - u_enter;
-    }
-    s = v;
-  }
-  /* the flat registers rd %asr16-19 (the PMU) wrote since the checker last
-   * synced them (top.cc copies the RTL's values in) */
-  uint32_t pmu_rd[2] = {0, 0};
-  uint32_t n_pmu_rd = 0;
 
-  /* --user: start in user mode and emulate the Linux sparc32 syscall ABI (ta 0x10)
-   * plus the kernel's window spill/fill, so the same static ELF runs under
-   * qemu-sparc for comparison */
+  /* --user: emulate the Linux ppc32 syscall ABI (sc: number in r0, args in
+   * r3-r8, result in r3, CR0.SO set on error) so the same static ELF runs
+   * under qemu-ppc for comparison */
   bool user_emu = false;
 
   sparse_mem &mem;
   state_t(sparse_mem &m) : mem(m) {}
   ~state_t();
 
-  uint32_t &gpr(uint32_t rr) {
-    return r[widx(cwp, rr)];
+  uint32_t &gpr(uint32_t n) {
+    return r[AR_GPR0 + n];
   }
-  uint32_t get_psr() const;
-  void set_psr(uint32_t v);
+  uint32_t gpr(uint32_t n) const {
+    return r[AR_GPR0 + n];
+  }
+  /* the architected 32-bit CR, assembled from / scattered to the fields */
+  uint32_t get_cr() const {
+    uint32_t v = 0;
+    for(uint32_t f = 0; f < 8; f++) {
+      v |= (r[AR_CR0 + f] & 0xf) << (28 - 4 * f);
+    }
+    return v;
+  }
+  void set_cr(uint32_t v, uint32_t field_mask = 0xff) {
+    for(uint32_t f = 0; f < 8; f++) {
+      if(field_mask & (0x80 >> f)) {
+	r[AR_CR0 + f] = (v >> (28 - 4 * f)) & 0xf;
+      }
+    }
+  }
+  /* the architected XER, CA merged in */
+  uint32_t get_xer() const {
+    return r[AR_XER] | (r[AR_CA] ? XER_CA : 0);
+  }
+  void set_xer(uint32_t v) {
+    r[AR_XER] = v & (XER_SO | XER_OV | XER_BC_MASK);
+    r[AR_CA] = (v & XER_CA) ? 1 : 0;
+  }
+  uint32_t &lr() {
+    return r[AR_LR];
+  }
+  uint32_t &ctr() {
+    return r[AR_CTR];
+  }
+  uint32_t &xer() {
+    return r[AR_XER];
+  }
 };
 
 std::ostream &operator<<(std::ostream &out, const state_t &s);
 
 void initState(state_t *s);
-void execSparc(state_t *s);
-/* take interrupt_level_n now, at s->pc (the co-sim checker, where the RTL took it) */
-void take_interrupt(state_t *s, uint32_t level);
-/* the instruction at va as the CPU would fetch it now (no side effects); false
- * if it does not translate or is not in RAM/PROM */
-bool debug_fetch(state_t *s, uint32_t va, uint32_t *insn);
-/* the SRMMU walk for va with s's current tables (no R/M updates): its PTE,
- * level (0-3) and the PA; false if it faults */
-bool debug_walk(state_t *s, uint32_t va, uint32_t *pte, uint32_t *level, uint64_t *pa);
-
-#ifdef STORE_CHECK
-#include <deque>
-/* the co-sim store check (ooo_core's top.cc): each store the ISS writes into
- * cacheable RAM, in program order (the stores the RTL's L1D writes into its
- * array, l1d.sv wr_log); data is the stored value, right-justified, size bytes */
-struct store_rec {
-  uint64_t pc;
-  uint64_t addr;
-  uint64_t data;
-  store_rec(uint64_t pc, uint64_t addr, uint64_t data) : pc(pc), addr(addr), data(data) {}
-};
-extern std::deque<store_rec> g_iss_stores;
-extern bool g_store_check;
-#endif
+void execPPC(state_t *s);
 
 #endif

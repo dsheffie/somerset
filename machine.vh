@@ -205,35 +205,19 @@
 `define LG_FP_PRF_ENTRIES 6
 `endif
 
-/* Register windows resident in the integer PRF.  A window group is 16 flat arch
- * registers (window g's outs and locals = window g-1's ins); window w reads
- * groups w and w+1, a save three.  At most WIN_RESIDENT_GROUPS groups (plus the
- * globals) hold physical registers; the rest live in exec.sv's 1R/1W backing
- * RF.  An instruction that names an absent group becomes a WMISS (core.sv dq
- * push), taken at the ROB head like a fault: spill the farthest resident group,
- * fill the missing ones, restart at it.  8 = every group may be resident
- * (misses only on first use).  Each PRF half must hold 16 * groups + 16 arch
- * registers plus the in-flight destinations. */
-/* 8 (2026-11): +10K LUTs over 5 with LG_PRF_ENTRIES 9; li +10% on silicon (CINT92) */
-`ifndef WIN_RESIDENT_GROUPS
-`ifdef TINY_CORE
- `define WIN_RESIDENT_GROUPS 5
-`else
- `define WIN_RESIDENT_GROUPS 8
-`endif
-`endif
-
-/* SPARC register windows (power of two: the flat arch index wraps mod 16*NWINDOWS) */
-`define LG_NWINDOWS 3
-`define NWINDOWS (1 << `LG_NWINDOWS)
-`define N_INT_ARCH_REGS (8 + 16 * `NWINDOWS)
+/* the flat integer arch register space (interpret.hh arch_reg): 0 = the zero
+ * register (physreg 0), 1..32 = r0..r31, 43 = LR, 44 = CTR; 33..42 (the CR
+ * fields, CA, XER) are renamed elsewhere or not at all and keep idle entries.
+ * 48, not 64: the RATs index with $clog2 bits either way, and each extra entry
+ * pins a physical register (core.sv resets arch i -> physreg i). */
+`define N_INT_ARCH_REGS 48
 
 
 /* SPARC icc has its own rename (core.sv / exec.sv r_icc_prf), like Y on the
  * HILO one: 16 versions of {N, Z, V, C}.  It used to ride in the integer PRF
  * beside each icc writer's value, which made a register ownable by both a GPR
  * mapping and the flags RAT (reference counts on every physical register). */
-`define LG_ICC_PRF_ENTRIES 4
+`define LG_ICC_PRF_ENTRIES 5   /* somerset: the flag PRF -- 9 flag registers (CR0-7, CA) always committed */
 
 /* SPARC Y rides the MIPS HILO rename (its own register file, wakeup and
  * forwarding): every umul/smul writes it, so 16 versions, not MIPS's 4 */
@@ -449,7 +433,7 @@
 `define MEM_WIDTH 64
 
 /* the ROB's data field.  Retire and the trap logic read only its low M_WIDTH
- * bits: trap types, WMISS info, wrpsr/wrwim/wrtbr values, the fault VA, the
+ * bits: trap types, wrpsr/wrtbr values, the fault VA, the
  * flush address.  The upper half (an ldd's high word, Y) and FP results (FP and
  * FCR state are renamed in their own PRFs) feed only the co-sim checker's retire
  * ports, so a synthesis build stores M_WIDTH and drops the FP completion write. */

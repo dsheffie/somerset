@@ -7,7 +7,6 @@
 typedef struct packed {
    logic       faulted;
    logic       is_ii;
-   logic       is_wmiss;   /* a WMISS (core.sv): a window miss, not a trap */
    logic       is_fpe;   /* FP exception (FPE, cause 15): denorm/enabled IEEE flag */
    logic       fp_set_flags; /* completed on FP port 2 (arith/cmp/cvt): update FCSR Cause/Flags at retire */
    logic       overflow;
@@ -44,6 +43,8 @@ typedef struct packed {
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst;
    logic [(`LG_ICC_PRF_ENTRIES-1):0] icc_pdst;       /* the icc version written */
    logic [(`LG_ICC_PRF_ENTRIES-1):0] old_icc_pdst;   /* the icc RAT's previous version */
+   logic [3:0] fdst;     /* somerset: the flag register icc_pdst maps (uop.vh FLAG_*) */
+   logic crack0;         /* somerset: uop0 of a cracked instruction (no architectural retirement) */
    logic [(`LG_PRF_ENTRIES-1):0] pdst2;
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst2;
    /* SPARC Y (the HILO rename), its own fields: a multiply writes rd AND Y */
@@ -119,6 +120,8 @@ typedef struct packed {
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst;
    logic [(`LG_ICC_PRF_ENTRIES-1):0] icc_pdst;
    logic [(`LG_ICC_PRF_ENTRIES-1):0] old_icc_pdst;
+   logic [3:0] fdst;
+   logic crack0;
    logic [(`LG_PRF_ENTRIES-1):0] pdst2;
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst2;
    logic [(`LG_HILO_PRF_ENTRIES-1):0] hilo_pdst;
@@ -142,7 +145,6 @@ typedef struct packed {
 typedef struct packed {
    logic faulted;
    logic is_ii;
-   logic is_wmiss;   /* a WMISS (core.sv): a window miss, not a trap */
    logic is_fpe;
    logic fp_set_flags;
    logic overflow;

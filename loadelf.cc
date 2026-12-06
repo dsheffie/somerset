@@ -106,11 +106,11 @@ void load_elf(const char* fn, state_t *ms) {
     exit(-1);
   }
 
-  /* Check for a SPARC machine (EM_SPARC=2, EM_SPARC32PLUS=18) */
+  /* Check for a 32-bit PowerPC machine (EM_PPC=20) */
   assert(checkBigEndian(eh32));
 
-  if(bswap_(eh32->e_machine) != 2 && bswap_(eh32->e_machine) != 18) {
-    printf("INTERP : non-sparc binary..goodbye\n");
+  if(bswap_(eh32->e_machine) != 20) {
+    printf("INTERP : non-ppc binary..goodbye\n");
     exit(-1);
   }
 
@@ -122,7 +122,6 @@ void load_elf(const char* fn, state_t *ms) {
   e_shnum = bswap_(eh32->e_shnum);
   sh32 = reinterpret_cast<Elf32_Shdr*>(buf + bswap_(eh32->e_shoff));
   ms->pc = lAddr;
-  ms->npc = lAddr + 4;
 
   uint32_t loaddr = ~0U, hiaddr = 0;
   /* Find instruction segments and copy to
@@ -195,7 +194,7 @@ bool for_each_elf_segment(const char *fn,
   }
   const Elf32_Ehdr *eh = reinterpret_cast<const Elf32_Ehdr *>(buf);
   bool ok = checkElf(eh) and check32Bit(eh) and checkBigEndian(eh) and
-    (bswap_(eh->e_machine) == 2 or bswap_(eh->e_machine) == 18);
+    (bswap_(eh->e_machine) == 20);
   if(ok) {
     *entry = bswap_(eh->e_entry);
     *total = 0;

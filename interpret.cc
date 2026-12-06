@@ -1,1662 +1,822 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cmath>
-#include <cfloat>
-#include <cfenv>
 #include <iostream>
-#include <iomanip>
 
 #include "interpret.hh"
-#include "sun4m.hh"
+#include "disassemble.hh"
 #include "helper.hh"
 #include "globals.hh"
 
-/* SPARC V8 golden ISS.  References: The SPARC Architecture Manual, Version 8
- * (chapters 4-7 and appendix B).  Mapping onto the r9999 pipeline and the open
- * design decisions live in SPARC_V8_PLAN.md.
- *
- * Memory model: SPARC Reference MMU (sun4m, Viking flavor) walked on every
- * access -- no TLB, so TLB flushes are no-ops.  No caches are modeled. */
-
-#pragma STDC FENV_ACCESS ON
-
-static const uint32_t NO_TRAP = ~0u;
+/* somerset PowerPC user-level ISS (see interpret.hh).  Instruction fields use
+ * the PowerPC books' big-endian bit numbering only in comments; the code
+ * shifts from the LSB end. */
 
 state_t::~state_t() {}
 
-uint32_t state_t::get_psr() const {
-  /* EC (bit 13) is hardwired 0: no coprocessor */
-  return (PSR_IMPL_VER << 24) |
-    (static_cast<uint32_t>(icc_n) << 23) |
-    (static_cast<uint32_t>(icc_z) << 22) |
-    (static_cast<uint32_t>(icc_v) << 21) |
-    (static_cast<uint32_t>(icc_c) << 20) |
-    (static_cast<uint32_t>(ef) << 12) |
-    (pil << 8) |
-    (static_cast<uint32_t>(s) << 7) |
-    (static_cast<uint32_t>(ps) << 6) |
-    (static_cast<uint32_t>(et) << 5) |
-    cwp;
-}
-
-void state_t::set_psr(uint32_t v) {
-  icc_n = (v >> 23) & 1;
-  icc_z = (v >> 22) & 1;
-  icc_v = (v >> 21) & 1;
-  icc_c = (v >> 20) & 1;
-#ifdef NO_FPU
-  /* no FPU (machine.vh NO_FPU): EF is hard-wired 0, as in the RTL (core.sv n_psr_ef),
-   * so every FP instruction takes fp_disabled */
-  ef = false;
-#else
-  ef = (v >> 12) & 1;
-#endif
-  pil = (v >> 8) & 15;
-  set_s((v >> 7) & 1);
-  ps = (v >> 6) & 1;
-  et = (v >> 5) & 1;
-  cwp = v & 31;
-}
-
 void initState(state_t *s) {
-  /* V8 reset: PC=0, nPC=4, S=1, ET=0.  load_elf overrides pc/npc. */
-  s->set_s(true);
-  s->et = false;
-#ifdef NO_FPU
-  s->ef = false;
-#else
-  s->ef = true;
-#endif
-  s->cwp = 0;
-  s->wim = 0;
-  if(s->user_emu) {
-    /* a fresh Linux process: user mode, traps on, one valid window (CWP); the
-     * window above it is the invalid one, so the first RESTORE past _start
-     * underflows and N-1 SAVEs fit before the first spill */
-    s->set_s(false);
-    s->ps = false;
-    s->et = true;
-    s->wim = 1u << ((s->cwp + 1) % NWINDOWS);
+  s->pc = 0;
+  for(uint32_t i = 0; i < N_ARCH_REGS; i++) {
+    s->r[i] = 0;
   }
+  for(uint32_t i = 0; i < 32; i++) {
+    s->f[i] = 0;
+  }
+  s->fpscr = 0;
+  s->resv_valid = false;
+  s->brk = false;
+  s->error_mode = false;
+  s->icnt = 0;
 }
 
 std::ostream &operator<<(std::ostream &out, const state_t &s) {
-  static const char *names[32] = {
-    "g0","g1","g2","g3","g4","g5","g6","g7",
-    "o0","o1","o2","o3","o4","o5","sp","o7",
-    "l0","l1","l2","l3","l4","l5","l6","l7",
-    "i0","i1","i2","i3","i4","i5","fp","i7"
-  };
-  out << std::hex << "pc " << s.pc << " npc " << s.npc
-      << " psr " << s.get_psr() << " wim " << s.wim
-      << " tbr " << s.tbr << " y " << s.y << "\n";
-  for(int i = 0; i < 32; i++) {
-    out << names[i] << " " << std::setw(8) << std::setfill('0')
-	<< s.r[widx(s.cwp, i)] << ((i & 7) == 7 ? "\n" : " ");
+  out << std::hex;
+  out << "pc " << s.pc << "\n";
+  for(uint32_t i = 0; i < 32; i++) {
+    out << "r" << std::dec << i << std::hex << " " << s.gpr(i) << ((i % 4 == 3) ? "\n" : "  ");
   }
-  out << std::dec << std::setfill(' ');
+  out << "cr " << s.get_cr() << "  lr " << s.r[AR_LR] << "  ctr " << s.r[AR_CTR]
+      << "  xer " << s.get_xer() << "\n";
+  out << std::dec;
   return out;
 }
 
-/* ---------------------------------------------------------------- memory */
-
-static inline uint8_t  be(uint8_t x)  { return x; }
-static inline uint16_t be(uint16_t x) { return __builtin_bswap16(x); }
-static inline uint32_t be(uint32_t x) { return __builtin_bswap32(x); }
-
-/* Physical space is 36 bits.  RAM is sparse_mem below ram_size (sun4m RAM sits
- * at PA 0); everything else, including PA >= 4GB, is sun4m device space. */
+/* memory: sparse_mem holds the big-endian image */
+static inline uint8_t be(uint8_t x) {
+  return x;
+}
+static inline uint16_t be(uint16_t x) {
+  return __builtin_bswap16(x);
+}
+static inline uint32_t be(uint32_t x) {
+  return __builtin_bswap32(x);
+}
+static inline uint64_t be(uint64_t x) {
+  return __builtin_bswap64(x);
+}
 template <typename T>
-static T ld_phys(state_t *s, uint64_t pa) {
-  if(pa < s->ram_size) {
-    return be(s->mem.get<T>(pa));
-  }
-  if(s->dev) {
-    return static_cast<T>(s->dev->read(s, pa, sizeof(T), &s->bus_error));
-  }
-  if(s->sun4m) {
-    return static_cast<T>(s->sun4m->read(s, pa, sizeof(T), &s->bus_error));
-  }
-  fprintf(stderr, "ISS: load from unmodeled pa 0x%llx pc 0x%x\n", static_cast<unsigned long long>(pa), s->pc);
-  return 0;
+static T ld_mem(state_t *s, uint32_t ea) {
+  return be(s->mem.get<T>(ea));
 }
-
 template <typename T>
-static void st_phys(state_t *s, uint64_t pa, T v) {
-  if(pa < s->ram_size) {
-    s->mem.set<T>(pa, be(v));
-    return;
-  }
-  if(s->dev) {
-    s->dev->write(s, pa, sizeof(T), v, &s->bus_error);
-    return;
-  }
-  if(s->sun4m) {
-    s->sun4m->write(s, pa, sizeof(T), v, &s->bus_error);
-    return;
-  }
-  fprintf(stderr, "ISS: store to unmodeled pa 0x%llx pc 0x%x\n", static_cast<unsigned long long>(pa), s->pc);
+static void st_mem(state_t *s, uint32_t ea, T v) {
+  s->mem.set<T>(ea, be(v));
 }
 
-/* ASIs that reach memory: 8/9 user/supervisor insn, 0xa/0xb user/supervisor
- * data (translated), 0x20-0x2f MMU bypass with PA[35:32] = ASI[3:0] */
-static inline bool asi_is_bypass(uint32_t asi) {
-  return (asi & 0xf0) == 0x20;
+static inline uint32_t sext16(uint32_t x) {
+  return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(x)));
+}
+static inline uint32_t sext8(uint32_t x) {
+  return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(x)));
 }
 
-static inline bool asi_is_memory(uint32_t asi) {
-  return asi == 0x8 or asi == 0x9 or asi == 0xa or asi == 0xb or asi_is_bypass(asi);
+/* MASK(mb, me) of rlwinm & co: bits mb..me in IBM numbering, wrapping when mb > me */
+static inline uint32_t rot_mask(uint32_t mb, uint32_t me) {
+  const uint32_t a = 0xffffffffu >> mb;
+  const uint32_t b = 0xffffffffu << (31 - me);
+  return (mb <= me) ? (a & b) : (a | b);
+}
+static inline uint32_t rotl32(uint32_t x, uint32_t n) {
+  n &= 31;
+  return (n == 0) ? x : ((x << n) | (x >> (32 - n)));
 }
 
-enum class acc_t { load, store, fetch };
-
-/* SRMMU table walk (no TLB: the ISS walks every access).  Returns FT_NONE with
- * the PTE, the PA it was read from and its level (0 = context, 4GB; 1 = 16MB;
- * 2 = 256KB; 3 = 4KB), else the fault type with *level where it hit. */
-static uint32_t srmmu_walk(state_t *s, uint32_t va, uint32_t *pte, uint64_t *pte_pa, uint32_t *level) {
-  uint64_t ea = (static_cast<uint64_t>(s->mmu_ctpr & ~3u) << 4) + 4*static_cast<uint64_t>(s->mmu_ctx);
-  for(uint32_t l = 0; ; l++) {
-    uint32_t e = ld_phys<uint32_t>(s, ea);
-    *level = l;
-    switch(e & 3)
-      {
-      case 2:                 /* PTE */
-	*pte = e;
-	*pte_pa = ea;
-	return FT_NONE;
-      case 0:                 /* invalid */
-	return FT_INVALID;
-      case 3:                 /* reserved */
-	return FT_TRANSLATION;
-      default:
-	break;
-      }
-    if(l == 3) {              /* a PTD at level 3 */
-      return FT_TRANSLATION;
-    }
-    uint32_t idx = (l == 0) ? ((va >> 24) & 0xff) : (l == 1) ? ((va >> 18) & 0x3f) : ((va >> 12) & 0x3f);
-    ea = (static_cast<uint64_t>(e & ~3u) << 4) + 4*idx;
-  }
+/* CR field f (field 0 = the architected CR's bits 31:28) */
+static inline void set_crf(state_t *s, uint32_t f, uint32_t v4) {
+  s->r[AR_CR0 + f] = v4 & 0xf;
 }
-
-/* SRMMU probe (lda ASI 3, V8 appendix H): va[11:8] is the probe type -- 0 page,
- * 1 segment, 2 region, 3 context, 4 entire.  The walk stops at the type's level
- * and returns the entry there (a PTD as well as a PTE); a PTE met earlier is
- * returned, an invalid or reserved entry gives 0.  Matches qemu's mmu_probe.
- * Solaris's vik_mmu_probe relies on it: a region probe that returned the
- * 4K leaf PTE looked like a 16MB region mapping and gave a bogus PA (the
- * "munged phys_avail list" panic). */
-static uint32_t srmmu_probe(state_t *s, uint32_t va) {
-  const uint32_t type = (va >> 8) & 0xf;
-  if(type > 4) {
-    return 0;
-  }
-  /* walk level of each type: page/entire = the leaf (3), segment 2, region 1, context 0 */
-  static const uint32_t stop_level[5] = {3, 2, 1, 0, 3};
-  uint64_t ea = (static_cast<uint64_t>(s->mmu_ctpr & ~3u) << 4) + 4*static_cast<uint64_t>(s->mmu_ctx);
-  for(uint32_t l = 0; ; l++) {
-    uint32_t e = ld_phys<uint32_t>(s, ea);
-    if((e & 3) == 2) {
-      return e;
-    }
-    if((e & 3) != 1) {
-      return 0;
-    }
-    if(l == 3) {              /* a PTD at level 3 */
-      return 0;
-    }
-    if(l == stop_level[type]) {
-      return e;
-    }
-    uint32_t idx = (l == 0) ? ((va >> 24) & 0xff) : (l == 1) ? ((va >> 18) & 0x3f) : ((va >> 12) & 0x3f);
-    ea = (static_cast<uint64_t>(e & ~3u) << 4) + 4*idx;
-  }
+static inline uint32_t get_crf(state_t *s, uint32_t f) {
+  return s->r[AR_CR0 + f] & 0xf;
 }
-
-static inline uint64_t pte_pa_of(uint32_t pte, uint32_t level, uint32_t va) {
-  static const uint32_t off_mask[4] = {0xffffffffu, 0x00ffffffu, 0x0003ffffu, 0x00000fffu};
-  uint64_t base = static_cast<uint64_t>(pte >> 8) << 12;
-  return (base & ~static_cast<uint64_t>(off_mask[level])) | (va & off_mask[level]);
+/* CR bit b in IBM numbering (0 = CR0[LT]): field b/4, bit 3 - b%4 of it */
+static inline uint32_t get_crb(state_t *s, uint32_t b) {
+  return (get_crf(s, b >> 2) >> (3 - (b & 3))) & 1;
 }
-
-bool debug_walk(state_t *s, uint32_t va, uint32_t *pte, uint32_t *level, uint64_t *pa) {
-  uint64_t pte_pa = 0;
-  if(srmmu_walk(s, va, pte, &pte_pa, level) != FT_NONE) {
-    return false;
-  }
-  *pa = pte_pa_of(*pte, *level, va);
-  return true;
+static inline void set_crb(state_t *s, uint32_t b, uint32_t v) {
+  const uint32_t m = 1u << (3 - (b & 3));
+  const uint32_t old = get_crf(s, b >> 2);
+  set_crf(s, b >> 2, v ? (old | m) : (old & ~m));
 }
-
-bool debug_fetch(state_t *s, uint32_t va, uint32_t *insn) {
-  uint64_t pa = va;
-  if(not (s->mmu_ctrl & MCR_E)) {
-    if(s->mmu_ctrl & MCR_BMODE) {
-      pa = SUN4M_PROM_BASE | (va & 0x7ffffu);
-    }
+/* the CR field a signed compare against 0 makes, plus XER.SO (record forms) */
+static inline uint32_t cmp_bits(state_t *s, int32_t a, int32_t b) {
+  const uint32_t so = (s->xer() & XER_SO) ? 1 : 0;
+  return ((a < b) ? 8 : (a > b) ? 4 : 2) | so;
+}
+static inline uint32_t cmpl_bits(state_t *s, uint32_t a, uint32_t b) {
+  const uint32_t so = (s->xer() & XER_SO) ? 1 : 0;
+  return ((a < b) ? 8 : (a > b) ? 4 : 2) | so;
+}
+static inline void record(state_t *s, uint32_t v) {
+  set_crf(s, 0, cmp_bits(s, static_cast<int32_t>(v), 0));
+}
+static inline void set_ca(state_t *s, bool ca) {
+  s->r[AR_CA] = ca ? 1 : 0;
+}
+static inline uint32_t get_ca(state_t *s) {
+  return s->r[AR_CA] & 1;
+}
+/* OE=1 forms: OV = this result's overflow, SO |= OV */
+static inline void set_ov(state_t *s, bool ov) {
+  if(ov) {
+    s->xer() |= (XER_OV | XER_SO);
   }
   else {
-    uint32_t pte = 0, level = 0;
-    uint64_t pte_pa = 0;
-    if(srmmu_walk(s, va, &pte, &pte_pa, &level) != FT_NONE) {
-      return false;
-    }
-    pa = pte_pa_of(pte, level, va);
-  }
-  /* RAM and the PROM have no read side effects */
-  if(pa < s->ram_size) {
-    *insn = be(s->mem.get<uint32_t>(pa));
-    return true;
-  }
-  if(s->sun4m and pa >= SUN4M_PROM_BASE and pa + 4 <= SUN4M_PROM_BASE + SUN4M_PROM_SIZE) {
-    const uint8_t *p = &s->sun4m->prom[pa - SUN4M_PROM_BASE];
-    *insn = (static_cast<uint32_t>(p[0]) << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
-    return true;
-  }
-  return false;
-}
-
-/* translation/protection fault.  A fault status not yet read is replaced and
- * flagged OW (as qemu does). */
-static void mmu_record_fault(state_t *s, uint32_t ft, uint32_t level, uint32_t at, uint32_t va) {
-  uint32_t ow = (s->mmu_fsr != 0) ? MFSR_OW : 0;
-  s->mmu_fsr = (level << MFSR_L_SHIFT) | (at << MFSR_AT_SHIFT) | (ft << MFSR_FT_SHIFT) | MFSR_FAV | ow;
-  s->mmu_far = va;
-}
-
-/* access bus error (unassigned physical address), recorded as qemu's
- * sparc_raise_mmu_fault: it does not overwrite a pending translation fault,
- * sets bit 16 for an explicit-ASI access, and SuperSPARC never puts an
- * instruction fault address in the FAR.  Returns true if it traps (MMU on and
- * not no-fault). */
-static bool mmu_bus_error(state_t *s, uint64_t pa, bool is_write, bool is_exec, bool is_asi) {
-  uint32_t prev_ft = (s->mmu_fsr >> MFSR_FT_SHIFT) & 7;
-  s->bus_error = false;
-  if(prev_ft > 4 or prev_ft == 0) {
-    s->mmu_fsr = (is_asi ? (1u << 16) : 0) | (s->s ? (1u << 5) : 0) | (is_exec ? (1u << 6) : 0) |
-      (is_write ? (1u << 7) : 0) | (FT_BUS_ERROR << MFSR_FT_SHIFT) | MFSR_FAV;
-    if(not is_exec) {
-      s->mmu_far = static_cast<uint32_t>(pa);
-    }
-  }
-  if(prev_ft == ((s->mmu_fsr >> MFSR_FT_SHIFT) & 7)) {
-    s->mmu_fsr |= MFSR_OW;
-  }
-  return (s->mmu_ctrl & MCR_E) and not (s->mmu_ctrl & MCR_NF);
-}
-
-/* Translate va for an access through a memory ASI.  Returns FT_NONE and *pa, or
- * the fault type (already recorded in the fault status/address registers). */
-/* the cacheability of mmu_xlate's last translation, as the RTL decides it
- * (l1d.sv w_req2_cached: RAM only, MCR.DE, then the PTE's C with the MMU on and
- * MCR.AC with it off; the bypass ASIs uncached): the store check logs only the
- * stores the L1D writes into its array */
-static bool g_xlate_cached = false;
-#define MCR_DE (1u<<8)    /* Viking: data cache enable */
-#define MCR_AC (1u<<15)   /* Viking: MMU-off memory accesses cacheable */
-static bool xlate_cached(const state_t *s, uint64_t pa, bool c) {
-  return c and (s->mmu_ctrl & MCR_DE) and (pa < 0x20000000ULL);
-}
-
-static uint32_t mmu_xlate(state_t *s, uint32_t asi, uint32_t va, acc_t acc, uint64_t *pa) {
-  if(asi_is_bypass(asi)) {
-    *pa = (static_cast<uint64_t>(asi & 0xf) << 32) | va;
-    g_xlate_cached = false;
-    return FT_NONE;
-  }
-  if(not (s->mmu_ctrl & MCR_E)) {
-    /* Viking boot mode: MMU-off instruction-space accesses come from the PROM
-     * (offset masked to 512KB, as qemu does): fetches, and loads through the
-     * instruction ASIs 8/9 (OBP's POST reads its tables with lduba ASI 9; qemu
-     * treats those ASIs as code accesses).  Data ASIs go to RAM. */
-    if(acc != acc_t::store and (acc == acc_t::fetch or asi == 0x8 or asi == 0x9) and (s->mmu_ctrl & MCR_BMODE)) {
-      *pa = SUN4M_PROM_BASE | (va & 0x7ffffu);
-    }
-    else {
-      *pa = va;
-    }
-    g_xlate_cached = xlate_cached(s, *pa, (s->mmu_ctrl & MCR_AC) != 0);
-    return FT_NONE;
-  }
-  /* ACC permissions: bit 0 = read, 1 = write, 2 = execute */
-  static const uint8_t perm_user[8] = {1, 3, 5, 7, 4, 1, 0, 0};
-  static const uint8_t perm_super[8] = {1, 3, 5, 7, 4, 3, 5, 7};
-  const bool super = (asi == 0x9 or asi == 0xb);
-  const uint32_t at = ((acc == acc_t::store) ? 4 : 0) | ((acc == acc_t::fetch) ? 2 : 0) | (super ? 1 : 0);
-  uint32_t pte = 0, level = 0;
-  uint64_t pte_pa = 0;
-  uint32_t ft = srmmu_walk(s, va, &pte, &pte_pa, &level);
-  if(ft == FT_NONE) {
-    uint32_t a = (pte >> 2) & 7;
-    uint32_t need = (acc == acc_t::load) ? 1 : (acc == acc_t::store) ? 2 : 4;
-    if(not ((super ? perm_super[a] : perm_user[a]) & need)) {
-      ft = (not super and a >= 6) ? FT_PRIVILEGE : FT_PROTECTION;
-    }
-  }
-  if(ft != FT_NONE) {
-    mmu_record_fault(s, ft, level, at, va);
-    return ft;
-  }
-  /* referenced on every access, modified on a store */
-  uint32_t npte = pte | (1u << 5) | ((acc == acc_t::store) ? (1u << 6) : 0);
-  if(npte != pte) {
-    st_phys<uint32_t>(s, pte_pa, npte);
-  }
-  *pa = pte_pa_of(pte, level, va);
-  g_xlate_cached = xlate_cached(s, *pa, ((pte >> 7) & 1) != 0);
-  return FT_NONE;
-}
-
-/* Viking cache/tag/flush ASIs: no caches are modeled, so loads read 0 (every tag
- * invalid, which ends Linux's tag-walking flush loops) and stores are dropped.
- * 0xc-0xf are the SuperSPARC I/D-cache tag and data diagnostics (OpenBIOS
- * clears the tags at startup). */
-static inline bool asi_is_viking_cache(uint32_t asi) {
-  return (asi >= 0xc and asi <= 0xf) or (asi >= 0x10 and asi <= 0x14) or asi == 0x18 or
-    (asi >= 0x36 and asi <= 0x3f);
-}
-
-/* the ASI 0x2 module register a word address selects (the high word of the
- * 64-bit register at +0, the low word at +4), or -1 */
-static int mxcc_reg(uint32_t va) {
-  switch(va & ~7u)
-    {
-    case 0x01c00a00: return 3;
-    case 0x01c00c00: return 5;
-    case 0x01c00e00: return 6;
-    case 0x01c00f00: return 7;
-    default: return -1;
-    }
-}
-
-/* non-memory ASIs (lda/sta): module registers (0x2), SRMMU probe/flush (0x3)
- * and registers (0x4) */
-static uint32_t asi_load(state_t *s, uint32_t asi, uint32_t va) {
-  if(asi == 0x2 and va >= 0x01c00000 and va < 0x01c00020) {
-    uint64_t d = s->mxccdata[(va >> 3) & 3];
-    return (va & 4) ? static_cast<uint32_t>(d) : static_cast<uint32_t>(d >> 32);
-  }
-  if(asi == 0x2 and mxcc_reg(va) >= 0) {
-    uint64_t r = s->mxcc[mxcc_reg(va)];
-    return (va & 4) ? static_cast<uint32_t>(r) : static_cast<uint32_t>(r >> 32);
-  }
-  if(asi == 0x3) {
-    return srmmu_probe(s, va);
-  }
-  if(asi == 0x4c) {
-    return s->mmu_bpaction;
-  }
-  if(asi == 0x4) {
-    switch(va & 0xf00)
-      {
-      case 0x000: return s->mmu_ctrl;
-      case 0x100: return s->mmu_ctpr;
-      case 0x200: return s->mmu_ctx;
-      case 0x300: {           /* reading the fault status clears it */
-	uint32_t v = s->mmu_fsr;
-	s->mmu_fsr = 0;
-	return v;
-      }
-      case 0x400: return s->mmu_far;
-      default: break;
-      }
-  }
-  if(not asi_is_viking_cache(asi)) {
-    fprintf(stderr, "ISS: load from unmodeled asi 0x%x va 0x%x pc 0x%x\n", asi, va, s->pc);
-  }
-  return 0;
-}
-
-static void asi_store(state_t *s, uint32_t asi, uint32_t va, uint32_t v) {
-  if(asi == 0x2 and va >= 0x01c00000 and va < 0x01c00020) {
-    uint64_t &d = s->mxccdata[(va >> 3) & 3];
-    d = (va & 4) ? ((d & 0xffffffff00000000ULL) | v) : ((d & 0xffffffffULL) | (static_cast<uint64_t>(v) << 32));
-    return;
-  }
-  if(asi == 0x2 and (va & ~4u) == 0x01c00100) {
-    /* stream source: the register is 64 bits (the high word first); the copy
-     * runs when the low word, which holds the physical address, lands */
-    if(va & 4) {
-      for(uint32_t i = 0; i < 4; i++) {
-	uint64_t pa = v + 8 * i;
-	s->mxccdata[i] = (static_cast<uint64_t>(ld_phys<uint32_t>(s, pa)) << 32) | ld_phys<uint32_t>(s, pa + 4);
-      }
-    }
-    return;
-  }
-  if(asi == 0x2 and (va & ~4u) == 0x01c00200) {
-    if(va & 4) {
-      for(uint32_t i = 0; i < 4; i++) {
-	uint64_t pa = v + 8 * i;
-	st_phys<uint32_t>(s, pa, static_cast<uint32_t>(s->mxccdata[i] >> 32));
-	st_phys<uint32_t>(s, pa + 4, static_cast<uint32_t>(s->mxccdata[i]));
-      }
-    }
-    return;
-  }
-  if(asi == 0x2 and mxcc_reg(va) >= 0) {
-    int r = mxcc_reg(va);
-    uint64_t m = (va & 4) ? 0xffffffffULL : 0xffffffff00000000ULL;
-    uint64_t w = (va & 4) ? v : (static_cast<uint64_t>(v) << 32);
-    if(r == 6) {             /* error register: writing 1 clears the bit */
-      s->mxcc[6] &= ~(w & m);
-    }
-    else {
-      s->mxcc[r] = (s->mxcc[r] & ~m) | w;
-    }
-    return;
-  }
-  if(asi == 0x3) {          /* TLB flush: there is no TLB */
-    return;
-  }
-  if(asi == 0x4c) {
-    s->mmu_bpaction = v & 0x1fffu;
-    return;
-  }
-  if(asi == 0x4) {
-    switch(va & 0xf00)
-      {
-      case 0x000: s->mmu_ctrl = v & 0x00ffffffu; return;   /* impl/ver read 0 */
-      case 0x100: s->mmu_ctpr = v & ~3u; return;
-      case 0x200: s->mmu_ctx = v & 0xffff; return;
-      case 0x300: case 0x400: return;
-      default: break;
-      }
-  }
-  if(not asi_is_viking_cache(asi)) {
-    fprintf(stderr, "ISS: store to unmodeled asi 0x%x va 0x%x pc 0x%x\n", asi, va, s->pc);
+    s->xer() &= ~XER_OV;
   }
 }
 
-/* user-emulation helpers (emu_spill/fill/syscall): MMU off there, so no faults */
-template <typename T>
-static T ld_mem(state_t *s, uint32_t asi, uint32_t va) {
-  uint64_t pa = 0;
-  uint32_t ft = mmu_xlate(s, asi, va, acc_t::load, &pa);
-  assert(ft == FT_NONE);
-  return ld_phys<T>(s, pa);
+/* a + b + cin: the sum, with CA and signed overflow */
+static inline uint32_t add3(uint32_t a, uint32_t b, uint32_t cin, bool *ca, bool *ov) {
+  const uint64_t w = static_cast<uint64_t>(a) + b + cin;
+  const uint32_t r = static_cast<uint32_t>(w);
+  *ca = (w >> 32) != 0;
+  *ov = ((~(a ^ b) & (a ^ r)) >> 31) != 0;
+  return r;
 }
 
-template <typename T>
-static void st_mem(state_t *s, uint32_t asi, uint32_t va, T v) {
-  uint64_t pa = 0;
-  uint32_t ft = mmu_xlate(s, asi, va, acc_t::store, &pa);
-  assert(ft == FT_NONE);
-  st_phys<T>(s, pa, v);
+static void halt_error(state_t *s, const char *why, uint32_t insn) {
+  std::cerr << "ISS: " << why << " at pc " << std::hex << s->pc << ": insn " << insn
+	    << " " << getAsmString(insn, s->pc) << std::dec << "\n";
+  s->brk = true;
+  s->error_mode = true;
 }
 
-/* ---------------------------------------------------------------- traps */
-
-static void take_trap(state_t *s, uint32_t tt) {
-  s->last_tt = tt;
-  s->ntraps++;
-  if(s->user_emu) {
-    fprintf(stderr, "ISS: unhandled trap tt 0x%x at pc 0x%x (user emulation)\n", tt, s->pc);
-    s->brk = true;
-    s->exit_code = -1;
-    return;
-  }
-  if(not s->et) {
-    /* a trap with ET=0 enters error mode (on sun4m the watchdog then resets) */
-    fprintf(stderr, "ISS: error mode, tt 0x%x at pc 0x%x\n", tt, s->pc);
-    s->error_mode = true;
-    s->brk = true;
-    return;
-  }
-  s->et = false;
-  s->ps = s->s;
-  s->set_s(true);
-  s->cwp = (s->cwp + NWINDOWS - 1) % NWINDOWS;
-  s->gpr(17) = s->pc;    /* %l1 */
-  s->gpr(18) = s->npc;   /* %l2 */
-  s->tbr = (s->tbr & 0xfffff000u) | ((tt & 0xff) << 4);
-  s->pc = s->tbr;
-  s->npc = s->tbr + 4;
-}
-
-/* --user: the Linux kernel's window spill/fill, done inline instead of trapping.
- *
- * SAVE at CWP=C found WIM[C-1] set.  The valid windows are C..C-2 (newest to
- * oldest); the invalid window C-1's outs hold the oldest window's ins.  Spill the
- * oldest window (C-2): its locals+ins go to its own %sp (= its %o6).  C-2 becomes
- * the invalid window. */
-static void emu_spill(state_t *s) {
-  uint32_t w = (s->cwp + NWINDOWS - 2) % NWINDOWS;
-  uint32_t sp = s->r[widx(w, 14)];
-  for(uint32_t i = 0; i < 16; i++) {
-    st_mem<uint32_t>(s, 0xa, sp + 4*i, s->r[widx(w, 16 + i)]);
-  }
-  s->wim = 1u << w;
-}
-
-/* RESTORE at CWP=C found WIM[C+1] set: reload the caller window C+1's locals+ins
- * from its %sp (= our %fp; its outs alias our ins and are live), then C+2 is the
- * invalid window. */
-static void emu_fill(state_t *s) {
-  uint32_t w = (s->cwp + 1) % NWINDOWS;
-  uint32_t sp = s->r[widx(w, 14)];
-  for(uint32_t i = 0; i < 16; i++) {
-    s->r[widx(w, 16 + i)] = ld_mem<uint32_t>(s, 0xa, sp + 4*i);
-  }
-  s->wim = 1u << ((s->cwp + 2) % NWINDOWS);
-}
-
-/* --user: Linux sparc32 syscall ABI.  ta 0x10, number in %g1, args in %o0-%o5,
- * result in %o0, icc.C set on error (with a positive errno in %o0).  The kernel
- * returns to nPC. */
+/* Linux ppc32 syscall numbers the freestanding tests use */
 static void emu_syscall(state_t *s) {
-  static const uint32_t SPARC_ENOSYS = 90;
-  uint32_t num = s->gpr(1);
-  uint32_t a0 = s->gpr(8), a1 = s->gpr(9), a2 = s->gpr(10);
-  int64_t rc = 0;
+  const uint32_t num = s->gpr(0);
+  const uint32_t a0 = s->gpr(3), a1 = s->gpr(4), a2 = s->gpr(5);
+  uint32_t ret = 0;
+  bool err = false;
   switch(num)
     {
     case 1:     /* exit */
-    case 188:   /* exit_group */
-      s->brk = true;
+    case 234:   /* exit_group */
       s->exit_code = static_cast<int32_t>(a0);
-      break;
+      s->brk = true;
+      return;
     case 4: {   /* write */
-      FILE *fp = (a0 == 2) ? stderr : stdout;
       for(uint32_t i = 0; i < a2; i++) {
-	fputc(ld_mem<uint8_t>(s, 0xa, a1 + i), fp);
+	const char c = static_cast<char>(s->mem.get<uint8_t>(a1 + i));
+	fputc(c, (a0 == 2) ? stderr : stdout);
       }
-      fflush(fp);
-      rc = a2;
+      fflush(stdout);
+      ret = a2;
       break;
     }
     default:
       fprintf(stderr, "ISS: unimplemented syscall %u at pc 0x%x\n", num, s->pc);
-      rc = -static_cast<int64_t>(SPARC_ENOSYS);
+      ret = 38;   /* ENOSYS */
+      err = true;
       break;
     }
-  if(rc < 0) {
-    s->gpr(8) = static_cast<uint32_t>(-rc);
-    s->icc_c = true;
+  s->gpr(3) = ret;
+  /* CR0.SO is the error flag; the kernel leaves the rest of CR0 alone */
+  set_crf(s, 0, err ? (get_crf(s, 0) | 1) : (get_crf(s, 0) & ~1u));
+}
+
+/* tw/twi: does TO trap a vs b? */
+static bool trap_cond(uint32_t to, uint32_t a, uint32_t b) {
+  const int32_t sa = static_cast<int32_t>(a), sb = static_cast<int32_t>(b);
+  return ((to & 0x10) and sa < sb) or ((to & 0x08) and sa > sb) or ((to & 0x04) and a == b) or
+    ((to & 0x02) and a < b) or ((to & 0x01) and a > b);
+}
+
+/* bc/bclr/bcctr: the BO test (decrements CTR when BO[2] is clear) */
+static bool branch_taken(state_t *s, uint32_t bo, uint32_t bi) {
+  bool ctr_ok = true;
+  if(not (bo & 0x04)) {
+    s->ctr() = s->ctr() - 1;
+    ctr_ok = ((s->ctr() != 0) != ((bo & 0x02) != 0));
   }
-  else {
-    s->gpr(8) = static_cast<uint32_t>(rc);
-    s->icc_c = false;
-  }
-  s->pc = s->npc;
-  s->npc = s->npc + 4;
+  const bool cond_ok = (bo & 0x10) or (get_crb(s, bi) == ((bo >> 3) & 1));
+  return ctr_ok and cond_ok;
 }
 
-/* ---------------------------------------------------------------- integer helpers */
+/* opcode 31 */
+static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
+  const uint32_t rd = (insn >> 21) & 31, ra = (insn >> 16) & 31, rb = (insn >> 11) & 31;
+  const bool rc = (insn & 1) != 0;
+  const bool oe = ((insn >> 10) & 1) != 0;
+  const uint32_t xo = (insn >> 1) & 0x3ff;
+  const uint32_t a0 = (ra == 0) ? 0 : s->gpr(ra);   /* (rA|0) */
+  const uint32_t va = s->gpr(ra), vb = s->gpr(rb), vs = s->gpr(rd);
+  (void)npc;
 
-static inline void set_nz(state_t *s, uint32_t res) {
-  s->icc_n = (res >> 31) & 1;
-  s->icc_z = (res == 0);
-}
-
-static inline uint32_t add_cc(state_t *s, uint32_t a, uint32_t b, uint32_t cin) {
-  uint64_t sum = static_cast<uint64_t>(a) + b + cin;
-  uint32_t res = static_cast<uint32_t>(sum);
-  set_nz(s, res);
-  s->icc_v = (((~(a ^ b)) & (a ^ res)) >> 31) & 1;
-  s->icc_c = (sum >> 32) & 1;
-  return res;
-}
-
-static inline uint32_t sub_cc(state_t *s, uint32_t a, uint32_t b, uint32_t cin) {
-  uint64_t diff = static_cast<uint64_t>(a) - b - cin;
-  uint32_t res = static_cast<uint32_t>(diff);
-  set_nz(s, res);
-  s->icc_v = (((a ^ b) & (a ^ res)) >> 31) & 1;
-  s->icc_c = (diff >> 32) & 1;   /* borrow */
-  return res;
-}
-
-static bool eval_icc(const state_t *s, uint32_t cond) {
-  bool r = false;
-  switch(cond & 7)
+  /* XO-form arithmetic: 9-bit XO, OE in bit 21 (IBM) */
+  switch(xo & 0x1ff)
     {
-    case 0: r = false; break;                                 /* bn   */
-    case 1: r = s->icc_z; break;                              /* be   */
-    case 2: r = s->icc_z or (s->icc_n != s->icc_v); break;    /* ble  */
-    case 3: r = (s->icc_n != s->icc_v); break;                /* bl   */
-    case 4: r = s->icc_c or s->icc_z; break;                  /* bleu */
-    case 5: r = s->icc_c; break;                              /* bcs  */
-    case 6: r = s->icc_n; break;                              /* bneg */
-    case 7: r = s->icc_v; break;                              /* bvs  */
+    case 266: case 10: case 138: case 234: case 202:
+    case 40: case 8: case 136: case 232: case 200: case 104: {
+      uint32_t x = 0, y = 0, cin = 0;
+      bool carry = false;   /* writes CA */
+      switch(xo & 0x1ff)
+	{
+	case 266: x = va; y = vb; cin = 0; break;                          /* add */
+	case 10:  x = va; y = vb; cin = 0; carry = true; break;            /* addc */
+	case 138: x = va; y = vb; cin = get_ca(s); carry = true; break;    /* adde */
+	case 234: x = va; y = 0xffffffffu; cin = get_ca(s); carry = true; break;  /* addme */
+	case 202: x = va; y = 0; cin = get_ca(s); carry = true; break;     /* addze */
+	case 40:  x = ~va; y = vb; cin = 1; break;                         /* subf */
+	case 8:   x = ~va; y = vb; cin = 1; carry = true; break;           /* subfc */
+	case 136: x = ~va; y = vb; cin = get_ca(s); carry = true; break;   /* subfe */
+	case 232: x = ~va; y = 0xffffffffu; cin = get_ca(s); carry = true; break; /* subfme */
+	case 200: x = ~va; y = 0; cin = get_ca(s); carry = true; break;    /* subfze */
+	case 104: x = ~va; y = 0; cin = 1; break;                          /* neg */
+	default: break;
+	}
+      bool ca = false, ov = false;
+      const uint32_t res = add3(x, y, cin, &ca, &ov);
+      if(carry) {
+	set_ca(s, ca);
+      }
+      if(oe) {
+	set_ov(s, ov);
+      }
+      s->gpr(rd) = res;
+      if(rc) {
+	record(s, res);
+      }
+      return true;
     }
-  /* conds 8..15 are the complements of 0..7 (ba, bne, bg, ...) */
-  return (cond & 8) ? not r : r;
-}
+    case 235: {   /* mullw */
+      const int64_t p = static_cast<int64_t>(static_cast<int32_t>(va)) * static_cast<int32_t>(vb);
+      const uint32_t res = static_cast<uint32_t>(p);
+      if(oe) {
+	set_ov(s, p != static_cast<int64_t>(static_cast<int32_t>(res)));
+      }
+      s->gpr(rd) = res;
+      if(rc) {
+	record(s, res);
+      }
+      return true;
+    }
+    case 75: {    /* mulhw (no OE form) */
+      const int64_t p = static_cast<int64_t>(static_cast<int32_t>(va)) * static_cast<int32_t>(vb);
+      const uint32_t res = static_cast<uint32_t>(static_cast<uint64_t>(p) >> 32);
+      s->gpr(rd) = res;
+      if(rc) {
+	record(s, res);
+      }
+      return true;
+    }
+    case 11: {    /* mulhwu */
+      const uint64_t p = static_cast<uint64_t>(va) * vb;
+      const uint32_t res = static_cast<uint32_t>(p >> 32);
+      s->gpr(rd) = res;
+      if(rc) {
+	record(s, res);
+      }
+      return true;
+    }
+    case 491: {   /* divw: the undefined cases (x/0, INT_MIN/-1) give 0 here -- TBD: match the RTL */
+      const bool undef = (vb == 0) or (va == 0x80000000u and vb == 0xffffffffu);
+      const uint32_t res = undef ? 0 :
+	static_cast<uint32_t>(static_cast<int32_t>(va) / static_cast<int32_t>(vb));
+      if(oe) {
+	set_ov(s, undef);
+      }
+      s->gpr(rd) = res;
+      if(rc) {
+	record(s, res);
+      }
+      return true;
+    }
+    case 459: {   /* divwu */
+      const bool undef = (vb == 0);
+      const uint32_t res = undef ? 0 : (va / vb);
+      if(oe) {
+	set_ov(s, undef);
+      }
+      s->gpr(rd) = res;
+      if(rc) {
+	record(s, res);
+      }
+      return true;
+    }
+    default:
+      break;
+    }
 
-/* fcc: 0 '=', 1 '<', 2 '>', 3 unordered.  Bit k of the mask set => taken when fcc==k. */
-static bool eval_fcc(uint32_t fcc, uint32_t cond) {
-  static const uint8_t mask[16] = {
-    0x0, 0xe, 0x6, 0xa, 0x2, 0xc, 0x4, 0x8,
-    0xf, 0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7
-  };
-  return (mask[cond & 15] >> fcc) & 1;
-}
-
-/* ---------------------------------------------------------------- FPU */
-
-static inline float  as_f(uint32_t x) { float f; memcpy(&f, &x, 4); return f; }
-static inline uint32_t as_u(float f) { uint32_t x; memcpy(&x, &f, 4); return x; }
-static inline double as_d(uint64_t x) { double d; memcpy(&d, &x, 8); return d; }
-static inline uint64_t as_u(double d) { uint64_t x; memcpy(&x, &d, 8); return x; }
-
-static inline bool nan32(uint32_t x) { return ((x >> 23) & 0xff) == 0xff and (x & 0x7fffff); }
-static inline bool snan32(uint32_t x) { return nan32(x) and not (x & 0x400000); }
-static inline bool nan64(uint64_t x) { return ((x >> 52) & 0x7ff) == 0x7ff and (x & 0xfffffffffffffULL); }
-static inline bool snan64(uint64_t x) { return nan64(x) and not (x & 0x8000000000000ULL); }
-
-static const uint32_t DEFAULT_NAN32 = 0x7fffffffu;
-static const uint64_t DEFAULT_NAN64 = 0x7fffffffffffffffULL;
-
-/* SPARC NaN propagation: an SNaN in rs2, else an SNaN in rs1, else a QNaN in
- * rs2, else rs1 -- quieted.  (x86 prefers the first operand, so this is done
- * explicitly rather than trusting the host.) */
-static uint32_t pick_nan32(uint32_t a, uint32_t b) {
-  if(snan32(b)) {
-    return b | 0x400000;
-  }
-  if(snan32(a)) {
-    return a | 0x400000;
-  }
-  return nan32(b) ? b : a;
-}
-
-static uint64_t pick_nan64(uint64_t a, uint64_t b) {
-  if(snan64(b)) {
-    return b | 0x8000000000000ULL;
-  }
-  if(snan64(a)) {
-    return a | 0x8000000000000ULL;
-  }
-  return nan64(b) ? b : a;
-}
-
-/* use only where the inputs were not NaN: then a NaN result came from an invalid
- * op, and SPARC produces its default NaN rather than the x86 one */
-static inline uint32_t def_nan32(uint32_t r) { return nan32(r) ? DEFAULT_NAN32 : r; }
-static inline uint64_t def_nan64(uint64_t r) { return nan64(r) ? DEFAULT_NAN64 : r; }
-
-static inline uint64_t get_d(const state_t *s, uint32_t r) {
-  r &= ~1u;   /* odd double reg: low bit ignored (hardware behavior, matches qemu) */
-  return (static_cast<uint64_t>(s->f[r]) << 32) | s->f[r + 1];
-}
-
-static inline void set_d(state_t *s, uint32_t r, uint64_t v) {
-  r &= ~1u;
-  s->f[r] = static_cast<uint32_t>(v >> 32);
-  s->f[r + 1] = static_cast<uint32_t>(v);
-}
-
-static void fp_set_round(uint32_t fsr) {
-  static const int modes[4] = {FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
-  fesetround(modes[(fsr >> FSR_RD_SHIFT) & 3]);
-}
-
-static uint32_t host_exc() {
-  int e = fetestexcept(FE_ALL_EXCEPT);
-  uint32_t r = 0;
-  if(e & FE_INEXACT)   { r |= FEXC_NX; }
-  if(e & FE_DIVBYZERO) { r |= FEXC_DZ; }
-  if(e & FE_UNDERFLOW) { r |= FEXC_UF; }
-  if(e & FE_OVERFLOW)  { r |= FEXC_OF; }
-  if(e & FE_INVALID)   { r |= FEXC_NV; }
-  return r;
-}
-
-static inline void set_ftt(state_t *s, uint32_t ftt) {
-  s->fsr = (s->fsr & ~(7u << FSR_FTT_SHIFT)) | (ftt << FSR_FTT_SHIFT);
-}
-
-/* FP traps are precise, at the FPop, with the FP queue empty (qemu's model:
- * Linux's do_mathemu then emulates the instruction at the trap pc and steps
- * past it).  FSR.qne stays clear, so stdfq is never needed. */
-static uint32_t fp_unimp(state_t *s, uint32_t pc, uint32_t inst) {
-  (void)pc;
-  (void)inst;
-  set_ftt(s, FTT_UNIMP);
-  return TT_FP_EXCEPTION;
-}
-
-/* The FPU (fpu_add/fpu_mul/uni_divider/fpu_f2f) does not produce or consume
- * denormals: it punts, unfinished_FPop, on any denormal operand or a nonzero
- * exact result below the smallest normal (tininess before rounding), and the OS
- * emulates the op.  The exact result comes from binary128: exact for products
- * and for the cancellations that make a sum tiny, and a quotient of normals
- * cannot sit within its rounding error of the boundary. */
-static inline bool den32(uint32_t x) { return (((x >> 23) & 0xff) == 0) and (x & 0x7fffff); }
-static inline bool den64(uint64_t x) { return (((x >> 52) & 0x7ff) == 0) and (x & 0xfffffffffffffULL); }
-static inline bool spec32(uint32_t x) { return ((x >> 23) & 0xff) == 0xff; }
-static inline bool spec64(uint64_t x) { return ((x >> 52) & 0x7ff) == 0x7ff; }
-
-/* binary128: the compiler's __float128 where it has one (x86-64 gcc/clang), else
- * Boost's software binary128 (Apple arm64 clang has no __float128; only FP ops
- * that reach fp_unfinished pay for it) */
-#ifdef __SIZEOF_FLOAT128__
-typedef __float128 bin128_t;
-#else
-#include <boost/multiprecision/cpp_bin_float.hpp>
-typedef boost::multiprecision::cpp_bin_float_quad bin128_t;
-#endif
-
-static bool tiny_q(bin128_t q, bin128_t min_normal) {
-  bin128_t m = (q < 0) ? bin128_t(-q) : q;
-  return (q != 0) and (m < min_normal);
-}
-
-static bool fp_unfinished(uint32_t opf, uint32_t a32, uint32_t b32, uint64_t a64, uint64_t b64) {
-  switch(opf)
+  uint32_t res = 0;
+  switch(xo)
     {
-    case 0x029:                                                       /* fsqrts */
-    case 0x0c9:                                                       /* fstod  */
-      return den32(b32);
-    case 0x02a:                                                       /* fsqrtd */
-      return den64(b64);
-    case 0x069:                                                       /* fsmuld */
-      return den32(a32) or den32(b32);
-    case 0x0c6: {                                                     /* fdtos  */
-      if(den64(b64)) {
-	return true;
+      /* compares */
+    case 0:     /* cmp */
+      set_crf(s, rd >> 2, cmp_bits(s, static_cast<int32_t>(va), static_cast<int32_t>(vb)));
+      return true;
+    case 32:    /* cmpl */
+      set_crf(s, rd >> 2, cmpl_bits(s, va, vb));
+      return true;
+    case 4:     /* tw */
+      if(trap_cond(rd, va, vb)) {
+	halt_error(s, "trap (tw)", insn);
       }
-      double d = as_d(b64);
-      return not spec64(b64) and (d != 0.0) and (std::fabs(d) < static_cast<double>(FLT_MIN));
+      return true;
+
+      /* logical: rS is the rd field, the result goes to rA */
+    case 28:  res = vs & vb; goto logical;           /* and */
+    case 60:  res = vs & ~vb; goto logical;          /* andc */
+    case 124: res = ~(vs | vb); goto logical;        /* nor */
+    case 284: res = ~(vs ^ vb); goto logical;        /* eqv */
+    case 316: res = vs ^ vb; goto logical;           /* xor */
+    case 412: res = vs | ~vb; goto logical;          /* orc */
+    case 444: res = vs | vb; goto logical;           /* or */
+    case 476: res = ~(vs & vb); goto logical;        /* nand */
+    case 26:  res = (vs == 0) ? 32 : __builtin_clz(vs); goto logical;   /* cntlzw */
+    case 922: res = sext16(vs); goto logical;        /* extsh */
+    case 954: res = sext8(vs); goto logical;         /* extsb */
+    case 24: {  /* slw */
+      const uint32_t n = vb & 0x3f;
+      res = (n >= 32) ? 0 : (vs << n);
+      goto logical;
     }
-    case 0x041: case 0x045: case 0x049: case 0x04d: {                 /* fadds fsubs fmuls fdivs */
-      if(den32(a32) or den32(b32)) {
-	return true;
-      }
-      if(spec32(a32) or spec32(b32)) {
-	return false;
-      }
-      bin128_t x = as_f(a32), y = as_f(b32);
-      bin128_t q = (opf == 0x041) ? bin128_t(x + y) : (opf == 0x045) ? bin128_t(x - y) : (opf == 0x049) ? bin128_t(x * y) : bin128_t(x / y);
-      return tiny_q(q, static_cast<bin128_t>(FLT_MIN));
+    case 536: { /* srw */
+      const uint32_t n = vb & 0x3f;
+      res = (n >= 32) ? 0 : (vs >> n);
+      goto logical;
     }
-    case 0x042: case 0x046: case 0x04a: case 0x04e: {                 /* faddd fsubd fmuld fdivd */
-      if(den64(a64) or den64(b64)) {
+    case 792: { /* sraw */
+      const uint32_t n = vb & 0x3f;
+      const int32_t sv = static_cast<int32_t>(vs);
+      if(n >= 32) {
+	res = (sv < 0) ? 0xffffffffu : 0;
+	set_ca(s, sv < 0);
+      }
+      else {
+	res = static_cast<uint32_t>(sv >> n);
+	set_ca(s, (sv < 0) and n != 0 and (vs & ((1u << n) - 1)) != 0);
+      }
+      goto logical;
+    }
+    case 824: { /* srawi */
+      const uint32_t n = rb;
+      const int32_t sv = static_cast<int32_t>(vs);
+      res = static_cast<uint32_t>(sv >> n);
+      set_ca(s, (sv < 0) and n != 0 and (vs & ((1u << n) - 1)) != 0);
+      goto logical;
+    }
+
+      /* special registers */
+    case 19:    /* mfcr */
+      s->gpr(rd) = s->get_cr();
+      return true;
+    case 144:   /* mtcrf */
+      s->set_cr(vs, (insn >> 12) & 0xff);
+      return true;
+    case 512: { /* mcrxr */
+      set_crf(s, rd >> 2, s->get_xer() >> 28);
+      s->set_xer(s->get_xer() & 0x0fffffffu);
+      return true;
+    }
+    case 339:   /* mfspr */
+    case 467: { /* mtspr */
+      const uint32_t spr = ra | (rb << 5);
+      if(spr != 1 and spr != 8 and spr != 9) {
+	halt_error(s, "unimplemented spr", insn);
 	return true;
       }
-      if(spec64(a64) or spec64(b64)) {
-	return false;
+      if(xo == 339) {
+	s->gpr(rd) = (spr == 1) ? s->get_xer() : (spr == 8) ? s->lr() : s->ctr();
       }
-      bin128_t x = as_d(a64), y = as_d(b64);
-      bin128_t q = (opf == 0x042) ? bin128_t(x + y) : (opf == 0x046) ? bin128_t(x - y) : (opf == 0x04a) ? bin128_t(x * y) : bin128_t(x / y);
-      return tiny_q(q, static_cast<bin128_t>(DBL_MIN));
+      else if(spr == 1) {
+	s->set_xer(vs);
+      }
+      else if(spr == 8) {
+	s->lr() = vs;
+      }
+      else {
+	s->ctr() = vs;
+      }
+      return true;
+    }
+
+      /* loads and stores, X-form */
+    case 23:  s->gpr(rd) = ld_mem<uint32_t>(s, a0 + vb); return true;          /* lwzx */
+    case 87:  s->gpr(rd) = ld_mem<uint8_t>(s, a0 + vb); return true;           /* lbzx */
+    case 279: s->gpr(rd) = ld_mem<uint16_t>(s, a0 + vb); return true;          /* lhzx */
+    case 343: s->gpr(rd) = sext16(ld_mem<uint16_t>(s, a0 + vb)); return true;  /* lhax */
+    case 534: s->gpr(rd) = __builtin_bswap32(ld_mem<uint32_t>(s, a0 + vb)); return true;  /* lwbrx */
+    case 790: s->gpr(rd) = __builtin_bswap16(ld_mem<uint16_t>(s, a0 + vb)); return true;  /* lhbrx */
+    case 151: st_mem<uint32_t>(s, a0 + vb, vs); return true;                   /* stwx */
+    case 215: st_mem<uint8_t>(s, a0 + vb, static_cast<uint8_t>(vs)); return true;    /* stbx */
+    case 407: st_mem<uint16_t>(s, a0 + vb, static_cast<uint16_t>(vs)); return true;  /* sthx */
+    case 662: st_mem<uint32_t>(s, a0 + vb, __builtin_bswap32(vs)); return true;      /* stwbrx */
+    case 918: st_mem<uint16_t>(s, a0 + vb, __builtin_bswap16(static_cast<uint16_t>(vs))); return true; /* sthbrx */
+    case 55: case 119: case 311: case 375:
+    case 183: case 247: case 439: {   /* lwzux lbzux lhzux lhaux stwux stbux sthux */
+      const bool is_ld = (xo == 55 or xo == 119 or xo == 311 or xo == 375);
+      if(ra == 0 or (is_ld and ra == rd)) {
+	halt_error(s, "invalid update form", insn);
+	return true;
+      }
+      const uint32_t ea = va + vb;
+      switch(xo)
+	{
+	case 55:  s->gpr(rd) = ld_mem<uint32_t>(s, ea); break;
+	case 119: s->gpr(rd) = ld_mem<uint8_t>(s, ea); break;
+	case 311: s->gpr(rd) = ld_mem<uint16_t>(s, ea); break;
+	case 375: s->gpr(rd) = sext16(ld_mem<uint16_t>(s, ea)); break;
+	case 183: st_mem<uint32_t>(s, ea, vs); break;
+	case 247: st_mem<uint8_t>(s, ea, static_cast<uint8_t>(vs)); break;
+	case 439: st_mem<uint16_t>(s, ea, static_cast<uint16_t>(vs)); break;
+	default: break;
+	}
+      s->gpr(ra) = ea;
+      return true;
+    }
+    case 20: {  /* lwarx */
+      const uint32_t ea = a0 + vb;
+      s->gpr(rd) = ld_mem<uint32_t>(s, ea);
+      s->resv_valid = true;
+      s->resv_addr = ea;
+      return true;
+    }
+    case 150: { /* stwcx. */
+      const uint32_t ea = a0 + vb;
+      const bool ok = s->resv_valid and (s->resv_addr == ea);
+      if(ok) {
+	st_mem<uint32_t>(s, ea, vs);
+      }
+      s->resv_valid = false;
+      set_crf(s, 0, (ok ? 2 : 0) | ((s->xer() & XER_SO) ? 1 : 0));
+      return true;
+    }
+    case 533: case 597: {   /* lswx lswi */
+      uint32_t ea = (xo == 597) ? a0 : (a0 + vb);
+      uint32_t n = (xo == 597) ? ((rb == 0) ? 32 : rb) : (s->xer() & XER_BC_MASK);
+      uint32_t r = rd;
+      uint32_t word = 0, k = 0;
+      while(n != 0) {
+	word |= static_cast<uint32_t>(ld_mem<uint8_t>(s, ea)) << (24 - 8 * k);
+	ea++;
+	n--;
+	k++;
+	if(k == 4 or n == 0) {
+	  s->gpr(r) = word;
+	  r = (r + 1) & 31;
+	  word = 0;
+	  k = 0;
+	}
+      }
+      return true;
+    }
+    case 661: case 725: {   /* stswx stswi */
+      uint32_t ea = (xo == 725) ? a0 : (a0 + vb);
+      uint32_t n = (xo == 725) ? ((rb == 0) ? 32 : rb) : (s->xer() & XER_BC_MASK);
+      uint32_t r = rd, k = 0;
+      while(n != 0) {
+	st_mem<uint8_t>(s, ea, static_cast<uint8_t>(s->gpr(r) >> (24 - 8 * k)));
+	ea++;
+	n--;
+	k++;
+	if(k == 4) {
+	  r = (r + 1) & 31;
+	  k = 0;
+	}
+      }
+      return true;
+    }
+
+      /* FP loads/stores, X-form (no FP arithmetic yet) */
+    case 535: case 567: case 599: case 631:
+    case 663: case 695: case 727: case 759: case 983: {
+      const bool upd = (xo == 567 or xo == 631 or xo == 695 or xo == 759);
+      if(upd and ra == 0) {
+	halt_error(s, "invalid update form", insn);
+	return true;
+      }
+      const uint32_t ea = (upd ? va : a0) + vb;
+      switch(xo)
+	{
+	case 535: case 567: {   /* lfsx lfsux */
+	  const uint32_t w = ld_mem<uint32_t>(s, ea);
+	  float fv;
+	  memcpy(&fv, &w, 4);
+	  const double dv = fv;
+	  memcpy(&s->f[rd], &dv, 8);
+	  break;
+	}
+	case 599: case 631:     /* lfdx lfdux */
+	  s->f[rd] = ld_mem<uint64_t>(s, ea);
+	  break;
+	case 663: case 695: {   /* stfsx stfsux */
+	  double dv;
+	  memcpy(&dv, &s->f[rd], 8);
+	  const float fv = static_cast<float>(dv);
+	  uint32_t w;
+	  memcpy(&w, &fv, 4);
+	  st_mem<uint32_t>(s, ea, w);
+	  break;
+	}
+	case 727: case 759:     /* stfdx stfdux */
+	  st_mem<uint64_t>(s, ea, s->f[rd]);
+	  break;
+	case 983:               /* stfiwx */
+	  st_mem<uint32_t>(s, ea, static_cast<uint32_t>(s->f[rd]));
+	  break;
+	default:
+	  break;
+	}
+      if(upd) {
+	s->gpr(ra) = ea;
+      }
+      return true;
+    }
+
+      /* cache and ordering ops: no caches in the ISS */
+    case 54: case 86: case 246: case 278: case 470: case 982:   /* dcbst dcbf dcbtst dcbt dcbi icbi */
+    case 598: case 854:                                         /* sync eieio */
+      return true;
+    case 1014: {   /* dcbz */
+      const uint32_t ea = (a0 + vb) & ~(DCBZ_BLOCK - 1u);
+      for(uint32_t i = 0; i < DCBZ_BLOCK; i += 4) {
+	st_mem<uint32_t>(s, ea + i, 0);
+      }
+      return true;
     }
     default:
       return false;
     }
+
+logical:
+  s->gpr(ra) = res;
+  if(rc) {
+    record(s, res);
+  }
+  return true;
 }
 
-/* the FPops fp_unfinished can punt: the ones FSR.NS flushes */
-static bool fp_can_punt(uint32_t opf) {
-  switch(opf)
+/* opcode 19: CR logical and branch-to-register */
+static bool exec_x19(state_t *s, uint32_t insn, uint32_t *npc) {
+  const uint32_t bt = (insn >> 21) & 31, ba = (insn >> 16) & 31, bb = (insn >> 11) & 31;
+  const uint32_t xo = (insn >> 1) & 0x3ff;
+  const bool lk = (insn & 1) != 0;
+  const uint32_t a = get_crb(s, ba), b = get_crb(s, bb);
+  switch(xo)
     {
-    case 0x029: case 0x02a: case 0x069: case 0x0c6: case 0x0c9:
-    case 0x041: case 0x045: case 0x049: case 0x04d:
-    case 0x042: case 0x046: case 0x04a: case 0x04e:
+    case 0:     /* mcrf */
+      set_crf(s, bt >> 2, get_crf(s, ba >> 2));
+      return true;
+    case 16: {  /* bclr */
+      const uint32_t target = s->lr() & ~3u;
+      if(branch_taken(s, bt, ba)) {
+	*npc = target;
+      }
+      if(lk) {
+	s->lr() = s->pc + 4;
+      }
+      return true;
+    }
+    case 528: { /* bcctr */
+      if(not (bt & 0x04)) {
+	halt_error(s, "bcctr with BO[2] clear", insn);
+	return true;
+      }
+      const uint32_t target = s->ctr() & ~3u;
+      if(branch_taken(s, bt, ba)) {
+	*npc = target;
+      }
+      if(lk) {
+	s->lr() = s->pc + 4;
+      }
+      return true;
+    }
+    case 257: set_crb(s, bt, a & b); return true;          /* crand */
+    case 129: set_crb(s, bt, a & ~b & 1); return true;     /* crandc */
+    case 289: set_crb(s, bt, ~(a ^ b) & 1); return true;   /* creqv */
+    case 225: set_crb(s, bt, ~(a & b) & 1); return true;   /* crnand */
+    case 33:  set_crb(s, bt, ~(a | b) & 1); return true;   /* crnor */
+    case 449: set_crb(s, bt, a | b); return true;          /* cror */
+    case 417: set_crb(s, bt, (a | ~b) & 1); return true;   /* crorc */
+    case 193: set_crb(s, bt, a ^ b); return true;          /* crxor */
+    case 150:   /* isync */
       return true;
     default:
       return false;
     }
 }
 
-/* float -> int32 (fstoi/fdtoi always round toward zero).  NaN and positive
- * overflow give 0x7fffffff, negative overflow 0x80000000, all with NV. */
-static uint32_t f2i(double v, uint32_t *exc) {
-  if(std::isnan(v) or v >= 2147483648.0) {
-    *exc |= FEXC_NV;
-    return 0x7fffffffu;
-  }
-  if(v <= -2147483649.0) {
-    *exc |= FEXC_NV;
-    return 0x80000000u;
-  }
-  double t = std::trunc(v);
-  if(t != v) {
-    *exc |= FEXC_NX;
-  }
-  return static_cast<uint32_t>(static_cast<int32_t>(t));
-}
+void execPPC(state_t *s) {
+  const uint32_t insn = ld_mem<uint32_t>(s, s->pc);
+  uint32_t npc = s->pc + 4;
+  const uint32_t opcd = insn >> 26;
+  const uint32_t rd = (insn >> 21) & 31, ra = (insn >> 16) & 31;
+  const uint32_t uimm = insn & 0xffff, simm = sext16(insn);
+  const uint32_t a0 = (ra == 0) ? 0 : s->gpr(ra);   /* (rA|0) */
+  const uint32_t va = s->gpr(ra), vs = s->gpr(rd);
+  bool ok = true;
 
-/* FPop1 / FPop2.  Traps are precise: the trapping FPop is the one in FQ and at
- * the trap PC.
- *
- * TODO(co-sim): x86 detects tininess after rounding; if the RTL FPU detects it
- * before rounding, UF can differ on results right at the denormal boundary. */
-static uint32_t exec_fpop(state_t *s, uint32_t pc, uint32_t inst, bool fpop2) {
-  uint32_t rd = (inst >> 25) & 31;
-  uint32_t rs1 = (inst >> 14) & 31;
-  uint32_t rs2 = inst & 31;
-  uint32_t opf = (inst >> 5) & 0x1ff;
-
-  enum class dst_t { none, s, d, fcc };
-  dst_t dst = dst_t::none;
-  uint32_t r32 = 0;
-  uint64_t r64 = 0;
-  uint32_t exc = 0;
-
-  fp_set_round(s->fsr);
-  feclearexcept(FE_ALL_EXCEPT);
-
-  uint32_t a32 = s->f[rs1], b32 = s->f[rs2];
-  uint64_t a64 = get_d(s, rs1), b64 = get_d(s, rs2);
-
-  /* FSR.NS (nonstandard mode, -fns), as the RTL FPU does it (fp_nan.vh fp_ftz): a
-   * denormal operand reads as a zero of its sign, and a tiny result -- the case
-   * that punts below -- is delivered as a zero of its sign with UF and NX.  Only
-   * the ops fp_unfinished knows; fitos/fitod read integer bits. */
-  bool ftz = false;
-#ifdef FP_FLUSH_TO_ZERO
-  /* machine.vh FP_FLUSH_TO_ZERO: NS always on, as the RTL's w_fsr_ns */
-  static const bool always_ns = true;
-#else
-  static const bool always_ns = false;
-#endif
-  if(not fpop2 and (always_ns or (s->fsr & FSR_NS)) and fp_can_punt(opf)) {
-    a32 = den32(a32) ? (a32 & 0x80000000u) : a32;
-    b32 = den32(b32) ? (b32 & 0x80000000u) : b32;
-    a64 = den64(a64) ? (a64 & (1ULL << 63)) : a64;
-    b64 = den64(b64) ? (b64 & (1ULL << 63)) : b64;
-    ftz = fp_unfinished(opf, a32, b32, a64, b64);
-  }
-  /* (user-mode emulation has no OS to emulate it: compute it, as the OS would) */
-  else if(not fpop2 and not s->user_emu and fp_unfinished(opf, a32, b32, a64, b64)) {
-    set_ftt(s, FTT_UNFINISHED);
-    return TT_FP_EXCEPTION;
+  if(globals::trace_retirement) {
+    std::cout << std::hex << s->pc << " " << insn << " " << getAsmString(insn, s->pc) << std::dec << "\n";
   }
 
-  if(fpop2) {
-    bool is_e = false;
-    bool is_d = false;
-    switch(opf)
-      {
-      case 0x051: break;                            /* fcmps  */
-      case 0x052: is_d = true; break;               /* fcmpd  */
-      case 0x055: is_e = true; break;               /* fcmpes */
-      case 0x056: is_e = true; is_d = true; break;  /* fcmped */
-      default:
-	return fp_unimp(s, pc, inst);                 /* quad + reserved */
-      }
-    bool unord = is_d ? (nan64(a64) or nan64(b64)) : (nan32(a32) or nan32(b32));
-    bool sig = is_d ? (snan64(a64) or snan64(b64)) : (snan32(a32) or snan32(b32));
-    if(sig or (is_e and unord)) {
-      exc |= FEXC_NV;
-    }
-    if(unord) {
-      r32 = 3;
-    }
-    else {
-      double x = is_d ? as_d(a64) : as_f(a32);
-      double y = is_d ? as_d(b64) : as_f(b32);
-      r32 = (x == y) ? 0 : ((x < y) ? 1 : 2);
-    }
-    dst = dst_t::fcc;
-  }
-  else {
-    switch(opf)
-      {
-      case 0x001: r32 = b32; dst = dst_t::s; break;                    /* fmovs */
-      case 0x005: r32 = b32 ^ 0x80000000u; dst = dst_t::s; break;      /* fnegs */
-      case 0x009: r32 = b32 & 0x7fffffffu; dst = dst_t::s; break;      /* fabss */
-      case 0x029:                                                       /* fsqrts */
-	if(nan32(b32)) {
-	  r32 = pick_nan32(b32, b32);
-	  exc |= snan32(b32) ? FEXC_NV : 0;
-	}
-	else {
-	  volatile float x = as_f(b32);
-	  r32 = def_nan32(as_u(std::sqrt(x)));
-	  exc |= host_exc();
-	}
-	dst = dst_t::s;
-	break;
-      case 0x02a:                                                       /* fsqrtd */
-	if(nan64(b64)) {
-	  r64 = pick_nan64(b64, b64);
-	  exc |= snan64(b64) ? FEXC_NV : 0;
-	}
-	else {
-	  volatile double x = as_d(b64);
-	  r64 = def_nan64(as_u(std::sqrt(x)));
-	  exc |= host_exc();
-	}
-	dst = dst_t::d;
-	break;
-      case 0x041: case 0x045: case 0x049: case 0x04d:                   /* fadds fsubs fmuls fdivs */
-	if(nan32(a32) or nan32(b32)) {
-	  r32 = pick_nan32(a32, b32);
-	  exc |= (snan32(a32) or snan32(b32)) ? FEXC_NV : 0;
-	}
-	else {
-	  volatile float x = as_f(a32), y = as_f(b32);
-	  float z = (opf == 0x041) ? x + y : (opf == 0x045) ? x - y : (opf == 0x049) ? x * y : x / y;
-	  r32 = def_nan32(as_u(z));
-	  exc |= host_exc();
-	}
-	dst = dst_t::s;
-	break;
-      case 0x042: case 0x046: case 0x04a: case 0x04e:                   /* faddd fsubd fmuld fdivd */
-	if(nan64(a64) or nan64(b64)) {
-	  r64 = pick_nan64(a64, b64);
-	  exc |= (snan64(a64) or snan64(b64)) ? FEXC_NV : 0;
-	}
-	else {
-	  volatile double x = as_d(a64), y = as_d(b64);
-	  double z = (opf == 0x042) ? x + y : (opf == 0x046) ? x - y : (opf == 0x04a) ? x * y : x / y;
-	  r64 = def_nan64(as_u(z));
-	  exc |= host_exc();
-	}
-	dst = dst_t::d;
-	break;
-      case 0x069:                                                       /* fsmuld (exact) */
-	if(nan32(a32) or nan32(b32)) {
-	  volatile float n = as_f(pick_nan32(a32, b32));
-	  r64 = as_u(static_cast<double>(n));
-	  exc |= (snan32(a32) or snan32(b32)) ? FEXC_NV : 0;
-	}
-	else {
-	  volatile double x = as_f(a32), y = as_f(b32);
-	  r64 = def_nan64(as_u(x * y));
-	  exc |= host_exc();
-	}
-	dst = dst_t::d;
-	break;
-      case 0x0c4: {                                                     /* fitos */
-	volatile int32_t x = static_cast<int32_t>(b32);
-	r32 = as_u(static_cast<float>(x));
-	exc |= host_exc();
-	dst = dst_t::s;
-	break;
-      }
-      case 0x0c8: {                                                     /* fitod (exact) */
-	volatile int32_t x = static_cast<int32_t>(b32);
-	r64 = as_u(static_cast<double>(x));
-	dst = dst_t::d;
-	break;
-      }
-      case 0x0c9: {                                                     /* fstod */
-	/* the host widen quiets an SNaN, keeps the payload and raises NV: same as V8 */
-	volatile float x = as_f(b32);
-	r64 = as_u(static_cast<double>(x));
-	exc |= host_exc();
-	dst = dst_t::d;
-	break;
-      }
-      case 0x0c6: {                                                     /* fdtos */
-	volatile double x = as_d(b64);
-	r32 = as_u(static_cast<float>(x));
-	exc |= host_exc();
-	dst = dst_t::s;
-	break;
-      }
-      case 0x0d1:                                                       /* fstoi */
-	r32 = f2i(as_f(b32), &exc);
-	dst = dst_t::s;
-	break;
-      case 0x0d2:                                                       /* fdtoi */
-	r32 = f2i(as_d(b64), &exc);
-	dst = dst_t::s;
-	break;
-      default:
-	return fp_unimp(s, pc, inst);                                   /* quad + reserved */
-      }
-  }
-
-  if(ftz) {
-    /* the host's result carries the sign of the exact one */
-    r32 &= 0x80000000u;
-    r64 &= 1ULL << 63;
-    exc = FEXC_UF | FEXC_NX;
-  }
-
-  uint32_t tem = (s->fsr >> FSR_TEM_SHIFT) & 0x1f;
-  s->fsr = (s->fsr & ~0x1fu) | exc;   /* cexc */
-  if(exc & tem) {
-    /* IEEE trap: cexc updated, aexc and the destination untouched */
-    set_ftt(s, FTT_IEEE);
-    return TT_FP_EXCEPTION;
-  }
-  set_ftt(s, 0);
-  s->fsr |= exc << FSR_AEXC_SHIFT;
-  switch(dst)
+  switch(opcd)
     {
-    case dst_t::s:
-      s->f[rd] = r32;
+    case 3:     /* twi */
+      if(trap_cond(rd, va, simm)) {
+	halt_error(s, "trap (twi)", insn);
+      }
       break;
-    case dst_t::d:
-      set_d(s, rd, r64);
-      break;
-    case dst_t::fcc:
-      s->fsr = (s->fsr & ~(3u << FSR_FCC_SHIFT)) | (r32 << FSR_FCC_SHIFT);
-      break;
-    default:
+    case 7: {   /* mulli */
+      const int64_t p = static_cast<int64_t>(static_cast<int32_t>(va)) * static_cast<int32_t>(simm);
+      s->gpr(rd) = static_cast<uint32_t>(p);
       break;
     }
-  return NO_TRAP;
-}
-
-/* ---------------------------------------------------------------- execute */
-
-void take_interrupt(state_t *s, uint32_t level) {
-  take_trap(s, TT_INTERRUPT_BASE + level);
-}
-
-void execSparc(state_t *s) {
-  if(not s->ext_irq and s->et and s->irl != 0 and (s->irl == 15 or s->irl > s->pil)) {
-    take_trap(s, TT_INTERRUPT_BASE + s->irl);
-    return;
-  }
-
-  const uint32_t pc = s->pc;
-  const uint32_t npc = s->npc;
-  uint64_t fetch_pa = 0;
-  if(mmu_xlate(s, s->s ? 0x9 : 0x8, pc, acc_t::fetch, &fetch_pa) != FT_NONE) {
-    take_trap(s, TT_IACCESS);
-    return;
-  }
-  const uint32_t inst = ld_phys<uint32_t>(s, fetch_pa);
-  if(s->bus_error and mmu_bus_error(s, fetch_pa, false, true, false)) {
-    take_trap(s, TT_IACCESS_ERROR);
-    return;
-  }
-
-  uint32_t new_pc = npc;
-  uint32_t new_npc = npc + 4;
-  uint32_t trap = NO_TRAP;
-
-  const uint32_t op = inst >> 30;
-  const uint32_t rd = (inst >> 25) & 31;
-  const uint32_t op3 = (inst >> 19) & 63;
-  const uint32_t rs1 = (inst >> 14) & 31;
-  const bool imm = (inst >> 13) & 1;
-  const uint32_t simm13 = static_cast<uint32_t>(static_cast<int32_t>(inst << 19) >> 19);
-
-  /* writes to %g0 are discarded */
-  auto wr = [&](uint32_t r, uint32_t v) {
-    if(r != 0) {
-      s->gpr(r) = v;
+    case 8: {   /* subfic */
+      bool ca, ov;
+      s->gpr(rd) = add3(~va, simm, 1, &ca, &ov);
+      set_ca(s, ca);
+      break;
     }
-  };
-
-  switch(op)
-    {
-    case 0: {
-      const uint32_t op2 = (inst >> 22) & 7;
-      const uint32_t cond = (inst >> 25) & 15;
-      const bool annul = (inst >> 29) & 1;
-      const uint32_t tgt = pc + (static_cast<uint32_t>(static_cast<int32_t>(inst << 10) >> 10) << 2);
-      if(op2 == 4) {             /* sethi (rd=0, imm=0 is nop) */
-	wr(rd, inst << 10);
-	break;
-      }
-      if(op2 == 7) {             /* CBccc */
-	trap = TT_CP_DISABLED;
-	break;
-      }
-      if(op2 != 2 and op2 != 6) { /* unimp + the V9 encodings */
-	trap = TT_ILLEGAL;
-	break;
-      }
-      if(op2 == 6 and not s->ef) {
-	trap = TT_FP_DISABLED;
-	break;
-      }
-      bool taken = (op2 == 2) ? eval_icc(s, cond) : eval_fcc((s->fsr >> FSR_FCC_SHIFT) & 3, cond);
-      if(cond == 8) {            /* ba / fba: the annul bit kills the delay slot */
-	if(annul) {
-	  new_pc = tgt;
-	  new_npc = tgt + 4;
-	}
-	else {
-	  new_npc = tgt;
-	}
-      }
-      else if(taken) {
-	new_npc = tgt;
-      }
-      else if(annul) {           /* not taken + annul: skip the delay slot */
-	new_pc = npc + 4;
-	new_npc = npc + 8;
+    case 10:    /* cmpli */
+      set_crf(s, rd >> 2, cmpl_bits(s, va, uimm));
+      break;
+    case 11:    /* cmpi */
+      set_crf(s, rd >> 2, cmp_bits(s, static_cast<int32_t>(va), static_cast<int32_t>(simm)));
+      break;
+    case 12:    /* addic */
+    case 13: {  /* addic. */
+      bool ca, ov;
+      const uint32_t res = add3(va, simm, 0, &ca, &ov);
+      s->gpr(rd) = res;
+      set_ca(s, ca);
+      if(opcd == 13) {
+	record(s, res);
       }
       break;
     }
-    case 1:                      /* call */
-      wr(15, pc);
-      new_npc = pc + (inst << 2);
+    case 14:    /* addi */
+      s->gpr(rd) = a0 + simm;
       break;
-    case 2: {
-      const uint32_t a = s->gpr(rs1);
-      const uint32_t b = imm ? simm13 : s->gpr(inst & 31);
-      switch(op3)
+    case 15:    /* addis */
+      s->gpr(rd) = a0 + (uimm << 16);
+      break;
+    case 16: {  /* bc */
+      const uint32_t bd = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(insn & 0xfffc)));
+      const uint32_t target = ((insn & 2) ? 0 : s->pc) + bd;
+      if(branch_taken(s, rd, ra)) {
+	npc = target;
+      }
+      if(insn & 1) {
+	s->lr() = s->pc + 4;
+      }
+      break;
+    }
+    case 17:    /* sc */
+      if(s->user_emu) {
+	emu_syscall(s);
+      }
+      else {
+	halt_error(s, "sc", insn);
+      }
+      break;
+    case 18: {  /* b */
+      uint32_t li = insn & 0x03fffffcu;
+      if(li & 0x02000000u) {
+	li |= 0xfc000000u;
+      }
+      npc = ((insn & 2) ? 0 : s->pc) + li;
+      if(insn & 1) {
+	s->lr() = s->pc + 4;
+      }
+      break;
+    }
+    case 19:
+      ok = exec_x19(s, insn, &npc);
+      break;
+    case 20: {  /* rlwimi */
+      const uint32_t sh = (insn >> 11) & 31, mb = (insn >> 6) & 31, me = (insn >> 1) & 31;
+      const uint32_t m = rot_mask(mb, me);
+      const uint32_t res = (rotl32(vs, sh) & m) | (va & ~m);
+      s->gpr(ra) = res;
+      if(insn & 1) {
+	record(s, res);
+      }
+      break;
+    }
+    case 21:    /* rlwinm */
+    case 23: {  /* rlwnm */
+      const uint32_t sh = (opcd == 21) ? ((insn >> 11) & 31) : (s->gpr((insn >> 11) & 31) & 31);
+      const uint32_t mb = (insn >> 6) & 31, me = (insn >> 1) & 31;
+      const uint32_t res = rotl32(vs, sh) & rot_mask(mb, me);
+      s->gpr(ra) = res;
+      if(insn & 1) {
+	record(s, res);
+      }
+      break;
+    }
+    case 24: s->gpr(ra) = vs | uimm; break;                 /* ori */
+    case 25: s->gpr(ra) = vs | (uimm << 16); break;         /* oris */
+    case 26: s->gpr(ra) = vs ^ uimm; break;                 /* xori */
+    case 27: s->gpr(ra) = vs ^ (uimm << 16); break;         /* xoris */
+    case 28: s->gpr(ra) = vs & uimm; record(s, s->gpr(ra)); break;           /* andi. */
+    case 29: s->gpr(ra) = vs & (uimm << 16); record(s, s->gpr(ra)); break;   /* andis. */
+    case 31:
+      ok = exec_x31(s, insn, &npc);
+      break;
+
+      /* D-form loads and stores */
+    case 32: s->gpr(rd) = ld_mem<uint32_t>(s, a0 + simm); break;           /* lwz */
+    case 34: s->gpr(rd) = ld_mem<uint8_t>(s, a0 + simm); break;            /* lbz */
+    case 40: s->gpr(rd) = ld_mem<uint16_t>(s, a0 + simm); break;           /* lhz */
+    case 42: s->gpr(rd) = sext16(ld_mem<uint16_t>(s, a0 + simm)); break;   /* lha */
+    case 36: st_mem<uint32_t>(s, a0 + simm, vs); break;                    /* stw */
+    case 38: st_mem<uint8_t>(s, a0 + simm, static_cast<uint8_t>(vs)); break;     /* stb */
+    case 44: st_mem<uint16_t>(s, a0 + simm, static_cast<uint16_t>(vs)); break;   /* sth */
+    case 33: case 35: case 41: case 43:          /* lwzu lbzu lhzu lhau */
+    case 37: case 39: case 45: {                 /* stwu stbu sthu */
+      const bool is_ld = (opcd == 33 or opcd == 35 or opcd == 41 or opcd == 43);
+      if(ra == 0 or (is_ld and ra == rd)) {
+	halt_error(s, "invalid update form", insn);
+	break;
+      }
+      const uint32_t ea = va + simm;
+      switch(opcd)
 	{
-	case 0x00: wr(rd, a + b); break;                                  /* add  */
-	case 0x01: wr(rd, a & b); break;                                  /* and  */
-	case 0x02: wr(rd, a | b); break;                                  /* or   */
-	case 0x03: wr(rd, a ^ b); break;                                  /* xor  */
-	case 0x04: wr(rd, a - b); break;                                  /* sub  */
-	case 0x05: wr(rd, a & ~b); break;                                 /* andn */
-	case 0x06: wr(rd, a | ~b); break;                                 /* orn  */
-	case 0x07: wr(rd, ~(a ^ b)); break;                               /* xnor */
-	case 0x08: wr(rd, a + b + s->icc_c); break;                       /* addx */
-	case 0x0c: wr(rd, a - b - s->icc_c); break;                       /* subx */
-	case 0x10: wr(rd, add_cc(s, a, b, 0)); break;                     /* addcc */
-	case 0x14: wr(rd, sub_cc(s, a, b, 0)); break;                     /* subcc */
-	case 0x18: wr(rd, add_cc(s, a, b, s->icc_c)); break;              /* addxcc */
-	case 0x1c: wr(rd, sub_cc(s, a, b, s->icc_c)); break;              /* subxcc */
-	case 0x11: case 0x12: case 0x13:                                  /* andcc orcc xorcc */
-	case 0x15: case 0x16: case 0x17: {                                /* andncc orncc xnorcc */
-	  uint32_t res = 0;
-	  switch(op3 & 7)
-	    {
-	    case 1: res = a & b; break;
-	    case 2: res = a | b; break;
-	    case 3: res = a ^ b; break;
-	    case 5: res = a & ~b; break;
-	    case 6: res = a | ~b; break;
-	    case 7: res = ~(a ^ b); break;
-	    default: UNREACHABLE();
-	    }
-	  set_nz(s, res);
-	  s->icc_v = false;
-	  s->icc_c = false;
-	  wr(rd, res);
-	  break;
-	}
-	case 0x0a: case 0x0b: case 0x1a: case 0x1b: {                     /* umul smul umulcc smulcc */
-	  uint64_t p = (op3 & 1) ?
-	    static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a)) * static_cast<int32_t>(b)) :
-	    static_cast<uint64_t>(a) * b;
-	  s->y = static_cast<uint32_t>(p >> 32);
-	  if(op3 & 0x10) {
-	    set_nz(s, static_cast<uint32_t>(p));
-	    s->icc_v = false;
-	    s->icc_c = false;
-	  }
-	  wr(rd, static_cast<uint32_t>(p));
-	  break;
-	}
-	case 0x0e: case 0x0f: case 0x1e: case 0x1f: {                     /* udiv sdiv udivcc sdivcc */
-	  if(b == 0) {
-	    trap = TT_DIV_ZERO;
-	    break;
-	  }
-	  uint64_t dividend = (static_cast<uint64_t>(s->y) << 32) | a;
-	  uint32_t q = 0;
-	  bool ovf = false;
-	  if(op3 & 1) {
-	    int64_t n = static_cast<int64_t>(dividend);
-	    int64_t d = static_cast<int32_t>(b);
-	    if(n == INT64_MIN and d == -1) {
-	      q = 0x7fffffffu;
-	      ovf = true;
-	    }
-	    else {
-	      int64_t t = n / d;
-	      if(t > INT32_MAX) {
-		q = 0x7fffffffu;
-		ovf = true;
-	      }
-	      else if(t < INT32_MIN) {
-		q = 0x80000000u;
-		ovf = true;
-	      }
-	      else {
-		q = static_cast<uint32_t>(t);
-	      }
-	    }
-	  }
-	  else {
-	    uint64_t t = dividend / b;
-	    if(t > 0xffffffffULL) {
-	      q = 0xffffffffu;
-	      ovf = true;
-	    }
-	    else {
-	      q = static_cast<uint32_t>(t);
-	    }
-	  }
-	  if(op3 & 0x10) {
-	    set_nz(s, q);
-	    s->icc_v = ovf;
-	    s->icc_c = false;
-	  }
-	  wr(rd, q);
-	  break;
-	}
-	case 0x20: case 0x21: case 0x22: case 0x23: {                     /* taddcc tsubcc taddcctv tsubcctv */
-	  bool is_sub = op3 & 1;
-	  uint32_t res = is_sub ? a - b : a + b;
-	  bool v = is_sub ? ((((a ^ b) & (a ^ res)) >> 31) & 1) : ((((~(a ^ b)) & (a ^ res)) >> 31) & 1);
-	  v = v or ((a | b) & 3);
-	  if((op3 & 2) and v) {
-	    trap = TT_TAG_OVERFLOW;   /* tv forms: no register or icc update */
-	    break;
-	  }
-	  if(is_sub) {
-	    sub_cc(s, a, b, 0);
-	  }
-	  else {
-	    add_cc(s, a, b, 0);
-	  }
-	  s->icc_v = v;
-	  wr(rd, res);
-	  break;
-	}
-	case 0x24: {                                                      /* mulscc */
-	  uint32_t op1 = (static_cast<uint32_t>(s->icc_n != s->icc_v) << 31) | (a >> 1);
-	  uint32_t op2v = (s->y & 1) ? b : 0;
-	  uint32_t res = add_cc(s, op1, op2v, 0);
-	  s->y = ((a & 1) << 31) | (s->y >> 1);
-	  wr(rd, res);
-	  break;
-	}
-	case 0x25: wr(rd, a << (b & 31)); break;                                                     /* sll */
-	case 0x26: wr(rd, a >> (b & 31)); break;                                                     /* srl */
-	case 0x27: wr(rd, static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31))); break;       /* sra */
-	case 0x28:                                                        /* rdy / stbar / rdasr */
-	  /* as qemu sparc32 (non-LEON): rs1 = 15 is stbar whatever rd is, and every
-	   * other rs1 reads %y (V8: rs1 1..14 are undefined but must not trap, 16..31
-	   * implementation-dependent; SuperSPARC implements no ASRs) */
-	  if(rs1 == 15) {
-	    /* stbar: stores are already in order here */
-	  }
-	  else if((rs1 >> 2) == 4) {
-	    /* %asr16-19, the PMU (decode_sparc.sv S_RDASR, user readable): cycles
-	     * and retired instructions, low then high word.  No cycle model here,
-	     * so both count instructions (rv64core's interpret.cc rdcycle); the
-	     * co-sim checker takes the RTL's value (top.cc, pmu_rd) */
-	    const uint64_t v = s->icnt;
-	    wr(rd, (rs1 & 1) ? static_cast<uint32_t>(v >> 32) : static_cast<uint32_t>(v));
-	    if(rd != 0 and s->n_pmu_rd < 2) {
-	      s->pmu_rd[s->n_pmu_rd++] = widx(s->cwp, rd);
-	    }
-	  }
-	  else {
-	    wr(rd, s->y);
-	  }
-	  break;
-	case 0x29: case 0x2a: case 0x2b:                                  /* rdpsr rdwim rdtbr */
-	  if(not s->s) {
-	    trap = TT_PRIVILEGED;
-	    break;
-	  }
-	  wr(rd, (op3 == 0x29) ? s->get_psr() : (op3 == 0x2a) ? s->wim : s->tbr);
-	  break;
-	case 0x30:                                                        /* wry / wrasr (note: xor) */
-	  if(rd == 0) {
-	    s->y = a ^ b;
-	  }
-	  /* wr %asrN, N != 0: a nop, as qemu sparc32 (non-LEON) */
-	  break;
-	case 0x31: case 0x32: case 0x33: {                                /* wrpsr wrwim wrtbr */
-	  if(not s->s) {
-	    trap = TT_PRIVILEGED;
-	    break;
-	  }
-	  uint32_t v = a ^ b;
-	  if(op3 == 0x31) {
-	    if((v & 31) >= NWINDOWS) {
-	      trap = TT_ILLEGAL;
-	      break;
-	    }
-	    s->set_psr(v);
-	  }
-	  else if(op3 == 0x32) {
-	    s->wim = v & ((1u << NWINDOWS) - 1);
-	  }
-	  else {
-	    s->tbr = (v & 0xfffff000u) | (s->tbr & 0xff0u);
-	  }
-	  break;
-	}
-	case 0x34: case 0x35:                                             /* FPop1 FPop2 */
-	  if(not s->ef) {
-	    trap = TT_FP_DISABLED;
-	    break;
-	  }
-	  trap = exec_fpop(s, pc, inst, op3 == 0x35);
-	  break;
-	case 0x36: case 0x37:                                             /* CPop */
-	  trap = TT_CP_DISABLED;
-	  break;
-	case 0x38: {                                                      /* jmpl */
-	  uint32_t tgt = a + b;
-	  if(tgt & 3) {
-	    trap = TT_UNALIGNED;
-	    break;
-	  }
-	  wr(rd, pc);
-	  new_npc = tgt;
-	  break;
-	}
-	case 0x39: {                                                      /* rett */
-	  uint32_t tgt = a + b;
-	  uint32_t ncwp = (s->cwp + 1) % NWINDOWS;
-	  if(s->et) {
-	    trap = s->s ? TT_ILLEGAL : TT_PRIVILEGED;
-	    break;
-	  }
-	  /* ET=0: any of these is a trap with ET=0, i.e. error mode */
-	  if(not s->s) {
-	    trap = TT_PRIVILEGED;
-	    break;
-	  }
-	  if((s->wim >> ncwp) & 1) {
-	    trap = TT_WIN_UNDERFLOW;
-	    break;
-	  }
-	  if(tgt & 3) {
-	    trap = TT_UNALIGNED;
-	    break;
-	  }
-	  s->cwp = ncwp;
-	  s->et = true;
-	  s->set_s(s->ps);
-	  new_npc = tgt;
-	  break;
-	}
-	case 0x3a:                                                        /* ticc */
-	  if(eval_icc(s, (inst >> 25) & 15)) {
-	    trap = TT_TRAP_INSN_BASE + ((a + b) & 0x7f);
-	  }
-	  break;
-	case 0x3b:                                                        /* flush: no I-cache to keep coherent */
-	  break;
-	case 0x3c: case 0x3d: {                                           /* save restore */
-	  bool is_save = (op3 == 0x3c);
-	  uint32_t ncwp = is_save ? (s->cwp + NWINDOWS - 1) % NWINDOWS : (s->cwp + 1) % NWINDOWS;
-	  if((s->wim >> ncwp) & 1) {
-	    if(not s->user_emu) {
-	      trap = is_save ? TT_WIN_OVERFLOW : TT_WIN_UNDERFLOW;
-	      break;
-	    }
-	    if(is_save) {
-	      emu_spill(s);
-	    }
-	    else {
-	      emu_fill(s);
-	    }
-	  }
-	  /* sources read in the old window, rd written in the new one */
-	  s->cwp = ncwp;
-	  wr(rd, a + b);
-	  break;
-	}
-	default:
-	  trap = TT_ILLEGAL;
-	  break;
-	}
-      break;
-    }
-    case 3: {
-      const uint32_t a = s->gpr(rs1);
-      if(op3 == 0x3c) {
-	/* casa [rs1] asi, rs2, rd: LEON3's V8 CASA in V9's encoding (decode_sparc.sv
-	 * S_CASA, l1d.sv MEM_CAS).  The word at [rs1] is compared with rs2; if they
-	 * are equal rd is written there; either way rd gets the old word.  Kodiak:
-	 *   - supervisor only, except ASI 0xa (user data) with i = 0, as LEON3
-	 *     (gcc -mcpu=leon3 -muser-mode)
-	 *   - i = 1 (V9's %asi form) or a non-memory ASI is illegal
-	 *   - cacheable memory only: the memory side does ldstub/swap blind and
-	 *     cannot compare, so an uncached casa takes data_access_error with no
-	 *     access and no fault-status record */
-	const uint32_t asi = (inst >> 5) & 0xff;
-	if(not s->s and (imm or asi != 0xa)) {
-	  trap = TT_PRIVILEGED;
-	  break;
-	}
-	if(imm or not asi_is_memory(asi)) {
-	  trap = TT_ILLEGAL;
-	  break;
-	}
-	if(a & 3) {
-	  trap = TT_UNALIGNED;
-	  break;
-	}
-	uint64_t pa = 0;
-	if(mmu_xlate(s, asi, a, acc_t::store, &pa) != FT_NONE) {
-	  if(not (s->mmu_ctrl & MCR_NF)) {
-	    trap = TT_DACCESS;
-	  }
-	  break;
-	}
-	if(not g_xlate_cached) {
-	  trap = TT_DACCESS_ERROR;
-	  break;
-	}
-	const uint32_t old = ld_phys<uint32_t>(s, pa);
-	const uint32_t nv = (old == s->gpr(inst & 31)) ? s->gpr(rd) : old;
-	/* the l1d writes the word back even when the compare fails */
-	st_phys<uint32_t>(s, pa, nv);
-#ifdef STORE_CHECK
-	if(g_store_check and (pa < s->ram_size)) {
-	  g_iss_stores.emplace_back(static_cast<uint64_t>(s->pc), pa, nv);
-	}
-#endif
-	wr(rd, old);
-	break;
-      }
-      const uint32_t addr = a + (imm ? simm13 : s->gpr(inst & 31));
-      uint32_t asi = s->s ? 0xb : 0xa;
-      const bool is_int = (op3 < 0x20);
-      const bool is_alt = is_int and (op3 & 0x10);
-      if(is_alt) {                            /* alternate space */
-	if(not s->s) {
-	  trap = TT_PRIVILEGED;
-	  break;
-	}
-	if(imm) {
-	  trap = TT_ILLEGAL;
-	  break;
-	}
-	asi = (inst >> 5) & 0xff;
-      }
-      if(not is_int) {
-	if(op3 >= 0x30) {
-	  bool cp = (op3 <= 0x37) and (op3 != 0x32);
-	  trap = cp ? TT_CP_DISABLED : TT_ILLEGAL;
-	  break;
-	}
-	if(op3 == 0x22 or op3 >= 0x28) {
-	  trap = TT_ILLEGAL;
-	  break;
-	}
-	if(op3 == 0x26 and not s->s) {           /* stdfq is privileged */
-	  trap = TT_PRIVILEGED;
-	  break;
-	}
-	if(not s->ef) {
-	  trap = TT_FP_DISABLED;
-	  break;
-	}
-      }
-      const uint32_t base_op = is_int ? (op3 & 0xf) : op3;
-      uint32_t sz = 4;
-      switch(base_op)
-	{
-	case 0x01: case 0x05: case 0x09: case 0x0d:
-	  sz = 1;
-	  break;
-	case 0x02: case 0x06: case 0x0a:
-	  sz = 2;
-	  break;
-	case 0x03: case 0x07: case 0x23: case 0x26: case 0x27:
-	  sz = 8;
-	  break;
-	default:
-	  break;
-	}
-      if(is_int and (base_op == 0x08 or base_op == 0x0b or base_op == 0x0c or base_op == 0x0e)) {
-	trap = TT_ILLEGAL;                    /* V9 ldsw/ldx/stx/casa encodings */
-	break;
-      }
-      if(is_int and (base_op == 0x03 or base_op == 0x07) and (rd & 1)) {
-	trap = TT_ILLEGAL;                    /* ldd/std with an odd rd */
-	break;
-      }
-      if(addr & (sz - 1)) {
-	trap = TT_UNALIGNED;
-	break;
-      }
-      const bool is_store = (base_op == 0x04 or base_op == 0x05 or base_op == 0x06 or base_op == 0x07 or
-			     base_op == 0x0d or base_op == 0x0f or (base_op >= 0x24 and base_op <= 0x27));
-      const bool mem = asi_is_memory(asi);
-      uint64_t pa = 0;
-      if(mem and mmu_xlate(s, asi, addr, is_store ? acc_t::store : acc_t::load, &pa) != FT_NONE) {
-	/* MCR.NF: the fault is recorded but does not trap (the access is dropped) */
-	if(not (s->mmu_ctrl & MCR_NF)) {
-	  trap = TT_DACCESS;
-	}
-	break;
-      }
-      /* what a load may write, for a bus error's precise trap (below) */
-      const uint32_t sv_r0 = s->gpr(rd), sv_r1 = s->gpr(rd ^ 1u);
-      const uint32_t sv_f0 = s->f[rd], sv_f1 = s->f[rd ^ 1u], sv_fsr = s->fsr;
-      /* off = byte offset within the (single-page, naturally aligned) access */
-      auto ld32 = [&](uint32_t off) -> uint32_t {
-	return mem ? ld_phys<uint32_t>(s, pa + off) : asi_load(s, asi, addr + off);
-      };
-      auto st32 = [&](uint32_t off, uint32_t v) {
-	if(mem) {
-	  st_phys<uint32_t>(s, pa + off, v);
-	}
-	else {
-	  asi_store(s, asi, addr + off, v);
-	}
-      };
-      auto ld8 = [&]() -> uint8_t {
-	return mem ? ld_phys<uint8_t>(s, pa) : static_cast<uint8_t>(asi_load(s, asi, addr));
-      };
-      auto ld16 = [&]() -> uint16_t {
-	return mem ? ld_phys<uint16_t>(s, pa) : static_cast<uint16_t>(asi_load(s, asi, addr));
-      };
-      auto st8 = [&](uint8_t v) {
-	if(mem) {
-	  st_phys<uint8_t>(s, pa, v);
-	}
-	else {
-	  asi_store(s, asi, addr, v);
-	}
-      };
-      auto st16 = [&](uint16_t v) {
-	if(mem) {
-	  st_phys<uint16_t>(s, pa, v);
-	}
-	else {
-	  asi_store(s, asi, addr, v);
-	}
-      };
-#ifdef STORE_CHECK
-      /* the value the store writes, read before the op (swap overwrites rd) */
-      uint64_t st_data = 0;
-      switch(base_op)
-	{
-	case 0x04: case 0x0f: st_data = s->gpr(rd); break;
-	case 0x05: st_data = s->gpr(rd) & 0xffu; break;
-	case 0x06: st_data = s->gpr(rd) & 0xffffu; break;
-	case 0x07: st_data = (static_cast<uint64_t>(s->gpr(rd)) << 32) | s->gpr(rd + 1); break;
-	case 0x0d: st_data = 0xff; break;
-	case 0x24: st_data = s->f[rd]; break;
-	case 0x25: st_data = s->fsr; break;
-	case 0x26: st_data = (static_cast<uint64_t>(s->fq_addr) << 32) | s->fq_insn; break;
-	case 0x27: st_data = (static_cast<uint64_t>(s->f[rd & ~1u]) << 32) | s->f[rd | 1u]; break;
+	case 33: s->gpr(rd) = ld_mem<uint32_t>(s, ea); break;
+	case 35: s->gpr(rd) = ld_mem<uint8_t>(s, ea); break;
+	case 41: s->gpr(rd) = ld_mem<uint16_t>(s, ea); break;
+	case 43: s->gpr(rd) = sext16(ld_mem<uint16_t>(s, ea)); break;
+	case 37: st_mem<uint32_t>(s, ea, vs); break;
+	case 39: st_mem<uint8_t>(s, ea, static_cast<uint8_t>(vs)); break;
+	case 45: st_mem<uint16_t>(s, ea, static_cast<uint16_t>(vs)); break;
 	default: break;
 	}
-#endif
-      switch(base_op)
-	{
-	case 0x00: wr(rd, ld32(0)); break;                                                 /* ld   */
-	case 0x01: wr(rd, ld8()); break;                                                   /* ldub */
-	case 0x02: wr(rd, ld16()); break;                                                  /* lduh */
-	case 0x09: wr(rd, static_cast<uint32_t>(static_cast<int8_t>(ld8()))); break;       /* ldsb */
-	case 0x0a: wr(rd, static_cast<uint32_t>(static_cast<int16_t>(ld16()))); break;     /* ldsh */
-	case 0x03: {                                                                       /* ldd  */
-	  uint32_t hi = ld32(0);
-	  uint32_t lo = ld32(4);
-	  wr(rd, hi);
-	  wr(rd + 1, lo);
-	  break;
-	}
-	case 0x04: st32(0, s->gpr(rd)); break;                                             /* st   */
-	case 0x05: st8(static_cast<uint8_t>(s->gpr(rd))); break;                           /* stb  */
-	case 0x06: st16(static_cast<uint16_t>(s->gpr(rd))); break;                         /* sth  */
-	case 0x07:                                                                         /* std  */
-	  st32(0, s->gpr(rd));
-	  st32(4, s->gpr(rd + 1));
-	  break;
-	case 0x0d: {                                                                       /* ldstub */
-	  uint8_t v = ld8();
-	  st8(0xff);
-	  wr(rd, v);
-	  break;
-	}
-	case 0x0f: {                                                                       /* swap */
-	  uint32_t v = ld32(0);
-	  st32(0, s->gpr(rd));
-	  wr(rd, v);
-	  break;
-	}
-	case 0x20: s->f[rd] = ld32(0); break;                                              /* ldf   */
-	case 0x21: {                                                                       /* ldfsr */
-	  uint32_t v = ld32(0);
-	  s->fsr = (s->fsr & ~FSR_LDFSR_MASK) | (v & FSR_LDFSR_MASK);
-	  break;
-	}
-	case 0x23:                                                                         /* lddf  */
-	  set_d(s, rd, (static_cast<uint64_t>(ld32(0)) << 32) | ld32(4));
-	  break;
-	case 0x24: st32(0, s->f[rd]); break;                                               /* stf   */
-	case 0x25: st32(0, s->fsr); break;                                                 /* stfsr */
-	case 0x26:                                                                         /* stdfq */
-	  st32(0, s->fq_addr);
-	  st32(4, s->fq_insn);
-	  s->fsr &= ~FSR_QNE;
-	  break;
-	case 0x27:                                                                         /* stdf  */
-	  st32(0, s->f[rd & ~1u]);
-	  st32(4, s->f[rd | 1u]);
-	  break;
-	default:
-	  trap = TT_ILLEGAL;
-	  break;
-	}
-#ifdef STORE_CHECK
-      if(g_store_check and is_store and mem and (trap == NO_TRAP) and g_xlate_cached and (pa < s->ram_size)) {
-	g_iss_stores.emplace_back(static_cast<uint64_t>(s->pc), pa, st_data);
+      s->gpr(ra) = ea;
+      break;
+    }
+    case 46: {  /* lmw: rA in the range rD..r31 is an invalid form, rA = 0 included */
+      if(ra >= rd) {
+	halt_error(s, "invalid lmw (rA in range)", insn);
+	break;
       }
-#endif
-      if(s->bus_error and mmu_bus_error(s, pa, is_store, false, is_alt)) {
-	/* data_access_error is precise: the trapping load writes no register
-	 * (qemu raises it before the write-back; the RTL never retires it).  The
-	 * op ran with the faulting part reading 0, so put back what it wrote; a
-	 * device store that bus-errors was dropped by the device */
-	if(rd != 0) {
-	  s->gpr(rd) = sv_r0;
-	}
-	if((rd ^ 1u) != 0) {
-	  s->gpr(rd ^ 1u) = sv_r1;
-	}
-	s->f[rd] = sv_f0;
-	s->f[rd ^ 1u] = sv_f1;
-	s->fsr = sv_fsr;
-	trap = TT_DACCESS_ERROR;
+      uint32_t ea = a0 + simm;
+      for(uint32_t r = rd; r < 32; r++, ea += 4) {
+	s->gpr(r) = ld_mem<uint32_t>(s, ea);
       }
       break;
     }
+    case 47: {  /* stmw */
+      uint32_t ea = a0 + simm;
+      for(uint32_t r = rd; r < 32; r++, ea += 4) {
+	st_mem<uint32_t>(s, ea, s->gpr(r));
+      }
+      break;
     }
 
-  if(trap != NO_TRAP) {
-    /* s->pc/npc still name the trapping insn: %l1/%l2 get PC/nPC of it */
-    if(s->user_emu and trap == TT_TRAP_INSN_BASE + 0x10) {
-      s->icnt++;
-      emu_syscall(s);
-      return;
+      /* FP loads/stores, D-form */
+    case 48: case 49: case 50: case 51:
+    case 52: case 53: case 54: case 55: {
+      const bool upd = (opcd & 1) != 0;
+      if(upd and ra == 0) {
+	halt_error(s, "invalid update form", insn);
+	break;
+      }
+      const uint32_t ea = (upd ? va : a0) + simm;
+      switch(opcd & ~1u)
+	{
+	case 48: {   /* lfs */
+	  const uint32_t w = ld_mem<uint32_t>(s, ea);
+	  float fv;
+	  memcpy(&fv, &w, 4);
+	  const double dv = fv;
+	  memcpy(&s->f[rd], &dv, 8);
+	  break;
+	}
+	case 50:     /* lfd */
+	  s->f[rd] = ld_mem<uint64_t>(s, ea);
+	  break;
+	case 52: {   /* stfs */
+	  double dv;
+	  memcpy(&dv, &s->f[rd], 8);
+	  const float fv = static_cast<float>(dv);
+	  uint32_t w;
+	  memcpy(&w, &fv, 4);
+	  st_mem<uint32_t>(s, ea, w);
+	  break;
+	}
+	case 54:     /* stfd */
+	  st_mem<uint64_t>(s, ea, s->f[rd]);
+	  break;
+	default:
+	  break;
+	}
+      if(upd) {
+	s->gpr(ra) = ea;
+      }
+      break;
     }
-    take_trap(s, trap);
-    return;
+    default:
+      ok = false;
+      break;
+    }
+
+  if(not ok) {
+    halt_error(s, "unimplemented instruction", insn);
   }
+  if(s->error_mode) {
+    return;   /* the pc stays on the offending instruction */
+  }
+  s->pc = npc;
   s->icnt++;
-  s->pc = new_pc;
-  s->npc = new_npc;
 }

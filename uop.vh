@@ -213,7 +213,7 @@ typedef enum logic [8:0]
     *   alone (core.sv: its second register takes the second slot's allocator);
     *   std is the 64-bit SD: data {R[srcB] = rd, R[srcD] = rd+1}, the two read
     *   through the one store-data port on consecutive cycles (exec.sv).
-    * Register specifiers are flat windowed arch indices (machine.vh NWINDOWS). */
+    * Register specifiers are flat arch indices (machine.vh N_INT_ARCH_REGS). */
    S_ADD,
    S_ADDCC,
    S_ADDX,
@@ -251,8 +251,6 @@ typedef enum logic [8:0]
    S_UDIVCC,
    S_SDIVCC,
    S_SETHI,      /* rd = {jmp_imm, imm} */
-   S_SAVE,       /* rd (new window) = rs1 + op2 (old window); CWP-1 */
-   S_RESTORE,    /* CWP+1 */
    /* state registers: all but RDY/WRY are serializing */
    S_RDY,
    S_WRY,
@@ -280,23 +278,64 @@ typedef enum logic [8:0]
    S_FSMULD,
    S_FCMPS,      /* imm[6] = fcmpe (signal on unordered) */
    S_FCMPD,
-   /* SPARC trap entry (core.sv): injected ahead of the handler, they write the
-    * trapped instruction's PC to %l1 and nPC to %l2 of the new window (the value
-    * in {jmp_imm, imm}, executed as a sethi).  TRAP_L2 retires as the trapped
-    * instruction (its pc); TRAP_L1 is not an architectural retirement. */
-   TRAP_L1,
-   TRAP_L2,
-   /* core.sv: an instruction that names a register of a non-resident window
-    * group (machine.vh WIN_RESIDENT_GROUPS), folded and faulted at alloc: imm
-    * [7:0] = the groups it needs, imm[8] = it was TRAP_L1/L2 (re-inject the trap) */
-   WMISS,
    /* rd %asr16-19, the PMU (user readable): imm[1:0] selects cycles [31:0],
     * cycles [63:32], retired instructions [31:0], retired instructions [63:32] */
    S_RDASR,
    /* casa [rs1] asi, rs2, rd (LEON3's V8 CASA): one l1d RMW like S_SWAP;
     * store-buffer data {rd = swap value, rs2 = compare value} (decode_sparc.sv) */
-   S_CASA
+   S_CASA,
+   /* ---- somerset: 32-bit PowerPC (decode_ppc.sv).  Conventions:
+    *   operand 2 = srcB_valid ? R[srcB] : the 32-bit immediate in {jmp_imm, imm};
+    *   the plain loads/stores and S_ADD/S_AND/S_OR/S_XOR/S_ANDN/S_ORN/S_XNOR are
+    *   shared with SPARC;
+    *   flag registers (the icc machinery, one source and one destination per
+    *   uop): fsrc/fdst name the field, 0..7 = CR0..CR7, 8 = XER[CA].  A flag
+    *   writer always has dst_valid (a dummy arch-0 dst when it writes no GPR);
+    *   ppc[PPC_REC]: the flag result is CR0 from the int result (LT/GT/EQ, SO =
+    *   ppc[PPC_SO]) instead of the op's own flag output. */
+   P_SUBF,      /* ~srcA + op2 + 1 (subf, neg) */
+   P_ADDC,      /* srcA + op2, CA out (addc, addic) */
+   P_ADDE,      /* srcA + op2 + CA, CA out (adde, addze op2 0, addme op2 -1) */
+   P_SUBFC,     /* ~srcA + op2 + 1, CA out (subfc, subfic) */
+   P_SUBFE,     /* ~srcA + op2 + CA, CA out (subfe, subfze 0, subfme -1) */
+   P_NAND,
+   P_NOR,
+   P_SLW,       /* shift amount op2[5:0]: >= 32 gives 0 */
+   P_SRW,
+   P_SRAW,      /* CA out (srawi: op2 = the immediate) */
+   P_CNTLZW,
+   P_EXTSB,
+   P_EXTSH,
+   P_RLWINM,    /* rotl(srcA, sh) & MASK(mb, me): imm[14:10] sh, [9:5] mb, [4:0] me;
+		 * rlwnm: srcB_valid, sh = R[srcB][4:0] */
+   P_RLWIMI,    /* (rotl(srcA, sh) & m) | (op2 = old rA & ~m) */
+   P_CMP,       /* signed srcA vs op2 -> the CR field {LT, GT, EQ, SO} */
+   P_CMPL,      /* unsigned */
+   P_REC,       /* CR0 of R[srcA] (uop1 of a cracked record form) */
+   P_MULLW,
+   P_MULHW,
+   P_MULHWU,
+   P_DIVW,      /* x/0 and INT_MIN/-1 give 0 (interpret.cc) */
+   P_DIVWU,
+   P_CRLOG,     /* one field: fsrc = fdst; imm[8:6] op, [5:4] ba, [3:2] bb, [1:0] bt bit
+		 * (bit 0 = the field's MSB, LT) */
+   P_MTCRF1,    /* one field from R[srcA]: imm[2:0] = the field; imm[15] (mcrf): the
+		 * flag source's value instead */
+   P_MFXER,     /* rd = {jmp_imm, imm} (XER without CA, committed) | CA << 29 */
+   P_B,         /* target = (ppc[PPC_AA] ? 0 : pc) + {jmp_imm, imm}; LK: rd = pc + 4 */
+   P_BC,        /* BO[4:1] in cond, BI bit in ppc[PPC_BI]; decrement: srcA = CTR, rd = CTR - 1 */
+   P_BCLR,      /* target R[srcA] = LR & ~3 */
+   P_BCCTR      /* target R[srcA] = CTR & ~3 */
    } opcode_t;
+
+/* uop.ppc bits */
+`define PPC_SO 0
+`define PPC_BI 2:1
+`define PPC_AA 3
+`define PPC_LK 4
+`define PPC_REC 7
+/* flag register numbers (uop.fsrc / uop.fdst) */
+`define FLAG_CA 4'd8
 
 function logic is_mult(opcode_t op);
    logic     x;
@@ -308,6 +347,12 @@ function logic is_mult(opcode_t op);
      S_UMULCC:
        x = 1'b1;
      S_SMULCC:
+       x = 1'b1;
+     P_MULLW:
+       x = 1'b1;
+     P_MULHW:
+       x = 1'b1;
+     P_MULHWU:
        x = 1'b1;
      default:
        x = 1'b0;
@@ -340,6 +385,10 @@ function logic is_div(opcode_t op);
      S_UDIVCC:
        x = 1'b1;
      S_SDIVCC:
+       x = 1'b1;
+     P_DIVW:
+       x = 1'b1;
+     P_DIVWU:
        x = 1'b1;
      default:
        x = 1'b0;
@@ -442,7 +491,11 @@ typedef struct packed {
    logic 			    fcr_src_valid;
    logic 			    flags_src_valid;   /* SPARC: srcC is the icc (flags RAT) */
    logic 			    flags_dst_valid;   /* SPARC: dst also takes icc */
-   logic [3:0] 		    cond;              /* SPARC Bicc/FBfcc/Ticc condition */
+   logic [3:0] 		    cond;              /* SPARC Bicc/FBfcc/Ticc condition; PPC bc: BO[4:1] */
+   logic [3:0] 		    fsrc;              /* PPC: the flag register flags_src_valid reads */
+   logic [3:0] 		    fdst;              /* PPC: the flag register flags_dst_valid writes */
+   logic [7:0] 		    ppc;               /* PPC: PPC_* bits */
+   logic 		    crack0;            /* uop0 of a cracked instruction: not an architectural retirement */
    logic 			    is_call;           /* SPARC call / jmpl rd=%o7 (return stack push) */
    logic 			    is_ret;            /* SPARC ret / retl: jmpl %i7+8 / %o7+8, rd %g0 */
      

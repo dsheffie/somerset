@@ -38,6 +38,7 @@ import "DPI-C" function void record_ds_restart(input int delay_cycles);
 import "DPI-C" function int check_insn_bytes(input longint pc, input int data);
 /* the co-sim checker's copy of the FP retire RAT (top.cc: the FP register compare) */
 import "DPI-C" function void fp_rrat_wr(input int arch, input int preg);
+import "DPI-C" function void flag_rrat_wr(input int arch, input int preg);
 
 
 `endif
@@ -314,7 +315,7 @@ module core(clk,
    input logic [1:0] mem_color_busy;       /* l1d: a memory op of color c is still in flight */
    input logic       mem_quiet;            /* l1d: nothing accepted is still in flight */
 
-   output logic [`LG_PRF_ENTRIES-1:0] 	  retire_reg_ptr;   /* flat windowed arch index */
+   output logic [`LG_PRF_ENTRIES-1:0] 	  retire_reg_ptr;   /* flat arch index */
    output logic [`M_WIDTH-1:0]		  retire_reg_data;
    output logic 			  retire_reg_valid;
 
@@ -427,10 +428,6 @@ module core(clk,
    localparam N_FP_PRF_ENTRIES = (1<<`LG_FP_PRF_ENTRIES);   /* machine.vh: a bank holds 16 arch pairs + the ROB */
    localparam N_INT_ARCH = `N_INT_ARCH_REGS;
 
-   /* the physical register holding arch register a at reset.  The PRF is two
-    * clusters (prf_pool_split: ALU = the low half, MEM = the high half) and a
-    * writer allocates from its own, so the arch registers are split between
-    * them: identity-mapping all 136 would fill the ALU cluster and starve it. */
    /* the flat arch register index (0..N_INT_ARCH-1) rides in PRF-width uop fields;
     * narrow it to index the integer RATs */
    localparam LG_N_INT_ARCH = $clog2(`N_INT_ARCH_REGS);
@@ -440,124 +437,6 @@ module core(clk,
       end
    endfunction // arch_idx
 
-   function automatic logic [`LG_PRF_ENTRIES-1:0] reset_preg(input integer a);
-      begin
-	 integer t;
-	 /* only the globals hold physical registers at reset: every window group
-	  * starts absent (exec.sv's backing RF holds it) and is filled on first use */
-	 t = (a < 8) ? a : 0;
-	 reset_preg = t[`LG_PRF_ENTRIES-1:0];
-      end
-   endfunction // reset_preg
-
-   /* is physical register p a reset mapping (other than the pinned p0)? */
-   function automatic logic reset_mapped(input integer p);
-      begin
-	 reset_mapped = (p >= 1) && (p < 8);
-      end
-   endfunction // reset_mapped
-
-   /* ---- window residency (machine.vh WIN_RESIDENT_GROUPS) ----
-    * group g = flat arch registers 8 + 16g .. 8 + 16g + 15 */
-   function automatic logic [7:0] wm_grp(input logic [`LG_PRF_ENTRIES-1:0] f);
-      logic [`LG_PRF_ENTRIES-1:0] t;
-      begin
-	 t = f - 'd8;
-	 wm_grp = (f < 'd8) ? 8'd0 : (8'd1 << t[6:4]);
-      end
-   endfunction // wm_grp
-   /* the groups an instruction's integer registers fall in */
-   function automatic logic [7:0] wm_need(input uop_t u);
-      logic [7:0] n;
-      begin
-	 n = 8'd0;
-	 if(u.srcA_valid)
-	   begin
-	      n = n | wm_grp(u.srcA);
-	   end
-	 if(u.srcB_valid)
-	   begin
-	      n = n | wm_grp(u.srcB);
-	   end
-	 if(u.srcC_valid && !u.flags_src_valid)
-	   begin
-	      n = n | wm_grp(u.srcC);
-	   end
-	 if(u.srcD_valid)
-	   begin
-	      n = n | wm_grp(u.srcD);
-	   end
-	 if(u.dst_valid)
-	   begin
-	      n = n | wm_grp(u.dst);
-	   end
-	 if(u.dst2_valid)
-	   begin
-	      n = n | wm_grp(u.dst2);
-	   end
-	 wm_need = n;
-      end
-   endfunction // wm_need
-   /* at the dq push: an instruction naming an absent group becomes a WMISS */
-   function automatic uop_t wm_xform(input uop_t u, input logic [7:0] res);
-      uop_t w;
-      logic [7:0] need;
-      begin
-	 need = wm_need(u);
-	 if((need & ~res) != 8'd0)
-	   begin
-	      w = '0;
-	      w.op = WMISS;
-	      w.pc = u.pc;
-	      w.imm = {7'd0, (u.op == TRAP_L1) | (u.op == TRAP_L2), need};
-	      wm_xform = w;
-	   end
-	 else
-	   begin
-	      wm_xform = u;
-	   end
-      end
-   endfunction // wm_xform
-   function automatic logic [3:0] wm_popcnt(input logic [7:0] m);
-      begin
-	 wm_popcnt = 4'(m[0]) + 4'(m[1]) + 4'(m[2]) + 4'(m[3]) +
-		     4'(m[4]) + 4'(m[5]) + 4'(m[6]) + 4'(m[7]);
-      end
-   endfunction // wm_popcnt
-   function automatic logic [2:0] wm_lowest(input logic [7:0] m);
-      logic [2:0] g;
-      begin
-	 g = 3'd0;
-	 for(integer i = 7; i >= 0; i = i - 1)
-	   begin
-	      if(m[i])
-		begin
-		   g = 3'(i);
-		end
-	   end
-	 wm_lowest = g;
-      end
-   endfunction // wm_lowest
-   /* the eviction victim: the candidate group farthest (circularly) from c */
-   function automatic logic [2:0] wm_victim(input logic [7:0] cand, input logic [2:0] c);
-      logic [2:0] g, d0, d1, d, best_d;
-      begin
-	 g = 3'd0;
-	 best_d = 3'd0;
-	 for(integer i = 0; i < 8; i = i + 1)
-	   begin
-	      d0 = 3'(i) - c;
-	      d1 = c - 3'(i);
-	      d = (d0 < d1) ? d0 : d1;
-	      if(cand[i] && (d >= best_d))
-		begin
-		   g = 3'(i);
-		   best_d = d;
-		end
-	   end
-	 wm_victim = g;
-      end
-   endfunction // wm_victim
    /* N_ROB_ENTRIES = pointer index space (masks/ports indexed by rob_ptr stay 2^LG);
     * ROB_ENTRIES = real capacity (storage arrays, pointer wrap) */
    localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);
@@ -652,6 +531,8 @@ module core(clk,
       r.valid_flags_dst = e.valid_flags_dst;
       r.icc_pdst = e.icc_pdst;
       r.old_icc_pdst = e.old_icc_pdst;
+      r.fdst = e.fdst;
+      r.crack0 = e.crack0;
       r.valid_dst2 = e.valid_dst2;
       r.pdst2 = e.pdst2;
       r.old_pdst2 = e.old_pdst2;
@@ -683,7 +564,6 @@ module core(clk,
       crob_entry_t r;
       r.faulted = e.faulted;
       r.is_ii = e.is_ii;
-      r.is_wmiss = e.is_wmiss;
       r.is_fpe = e.is_fpe;
       r.fp_set_flags = e.fp_set_flags;
       r.overflow = e.overflow;
@@ -714,7 +594,6 @@ module core(clk,
        * so a restart from the CTI's own outcome is the only safe way on */
       r.faulted = c.faulted | m.dcti;
       r.is_ii = c.is_ii;
-      r.is_wmiss = c.is_wmiss;
       r.is_fpe = c.is_fpe;
       r.fp_set_flags = c.fp_set_flags;
       r.overflow = c.overflow;
@@ -738,6 +617,8 @@ module core(clk,
       r.valid_flags_dst = m.valid_flags_dst;
       r.icc_pdst = m.icc_pdst;
       r.old_icc_pdst = m.old_icc_pdst;
+      r.fdst = m.fdst;
+      r.crack0 = m.crack0;
       r.valid_dst2 = m.valid_dst2;
       r.pdst2 = m.pdst2;
       r.old_pdst2 = m.old_pdst2;
@@ -879,13 +760,12 @@ module core(clk,
    
       
          
-   /* indexed by the flat windowed arch index (decode_sparc.sv widx) */
+   /* indexed by the flat arch index (machine.vh N_INT_ARCH_REGS) */
    logic [`LG_PRF_ENTRIES-1:0] r_alloc_rat[`N_INT_ARCH_REGS-1:0];
    logic [`LG_PRF_ENTRIES-1:0] n_alloc_rat[`N_INT_ARCH_REGS-1:0];
    /* two write ports on each integer RAT.  Alloc: port 1 is an ldd's rd+1 or
-    * slot 2's rd (an ldd allocates alone).  Retire: port 0 is the head's rd or
-    * a WMISS_SEQ spill/fill (no retire in WMISS_SEQ), port 1 is an ldd's rd+1
-    * or the second retiree's rd (an ldd retires alone). */
+    * slot 2's rd (an ldd allocates alone).  Retire: port 0 is the head's rd,
+    * port 1 is an ldd's rd+1 or the second retiree's rd (an ldd retires alone). */
    logic 		       t_rat_wr1;
    logic 		       t_rrat_wr0, t_rrat_wr1;
    logic [LG_N_INT_ARCH-1:0]   t_rrat_idx0, t_rrat_idx1;
@@ -898,8 +778,10 @@ module core(clk,
     * lists; two writers can rename in one cycle (the lowest free version for
     * the first, the highest for the second) */
    localparam N_ICC_PRF_ENTRIES = (1<<`LG_ICC_PRF_ENTRIES);
-   logic [`LG_ICC_PRF_ENTRIES-1:0] r_icc_alloc_rat, n_icc_alloc_rat;
-   logic [`LG_ICC_PRF_ENTRIES-1:0] r_icc_retire_rat, n_icc_retire_rat;
+   /* somerset: one entry per flag register (uop.vh FLAG_*: CR0..CR7, CA) */
+   localparam N_FLAG_REGS = 9;
+   logic [`LG_ICC_PRF_ENTRIES-1:0] r_icc_alloc_rat[N_FLAG_REGS-1:0], n_icc_alloc_rat[N_FLAG_REGS-1:0];
+   logic [`LG_ICC_PRF_ENTRIES-1:0] r_icc_retire_rat[N_FLAG_REGS-1:0], n_icc_retire_rat[N_FLAG_REGS-1:0];
    logic [N_ICC_PRF_ENTRIES-1:0]   r_icc_prf_free, n_icc_prf_free;
    logic [N_ICC_PRF_ENTRIES-1:0]   r_retire_icc_prf_free, n_retire_icc_prf_free;
    wire [`LG_ICC_PRF_ENTRIES:0]    w_icc_ffs_lo, w_icc_ffs_hi_rev;
@@ -1134,7 +1016,6 @@ module core(clk,
 			     WAIT_FOR_SERIALIZE_IN_FAULTED_DELAY_SLOT = 'd13,
 			     CACHE_FLUSH = 'd14, // serializing CACHE op: nuke L1I/L1D/L2, then restart
 			     DEAD = 'd15,
-			     WMISS_SEQ = 'd16,  // a window miss: spill/fill groups (exec.sv backing RF), then restart
 			     FAULTED_DS_FLUSH = 'd17   // a flush in a mispredicted branch's slot: its L1I line, then ACTIVE
 			     } state_t;
    
@@ -1815,6 +1696,9 @@ module core(clk,
    
    uop_t t_uop, t_dec_uop, t_alloc_uop;
    uop_t t_uop2, t_dec_uop2, t_alloc_uop2;
+   /* somerset: a cracked instruction's second uop (decode_ppc uop_b) */
+   uop_t t_dec_uop_b, t_dec_uop2_b;
+   wire w_dec0_crack, w_dec1_crack;
 
    /* integer RAT read ports: 4 rename reads, 2 displaced-mapping reads.  A uop
     * that reads more than srcA/srcB from the GPRs (srcC: a reg+reg address
@@ -1832,13 +1716,16 @@ module core(clk,
    wire [`LG_PRF_ENTRIES-1:0] w_rat_rd3 = r_alloc_rat[w_rat_rp3];
    wire [`LG_PRF_ENTRIES-1:0] w_rat_old0 = r_alloc_rat[arch_idx(t_uop.dst)];
    wire [`LG_PRF_ENTRIES-1:0] w_rat_old1 = r_alloc_rat[w_rat_op1];
-   uop_t t_dq_push_uop, t_dq_push_uop2;   /* what the decode queue takes: decoded, or a trap's pair */
+   uop_t t_dq_push_uop, t_dq_push_uop2;   /* what the decode queue takes: decoded, or an NF skip's NOP */
       
-   assign insn_ack = !t_dq_full && insn_valid && (r_state == ACTIVE) && !r_oldest_first_pending && !r_trap_inj && !w_dec_hold;
+   /* a cracked instruction takes both decode-queue slots: insn_two waits */
+   assign insn_ack = !t_dq_full && insn_valid && (r_state == ACTIVE) && !r_oldest_first_pending && !r_nf_inj && !w_dec_hold &&
+		     !(w_dec0_crack && t_dq_next_full);
    assign insn_ack_two = !t_dq_full &&
 			 insn_valid &&
 			 !t_dq_next_full &&
-			 insn_valid_two && (r_state == ACTIVE) && !r_oldest_first_pending && !r_trap_inj && !w_dec_hold;
+			 insn_valid_two && (r_state == ACTIVE) && !r_oldest_first_pending && !r_nf_inj && !w_dec_hold &&
+			 !w_dec0_crack && !w_dec1_crack;
    
    assign restart_pc = r_restart_pc;
    assign restart_npc = r_restart_npc;
@@ -2120,10 +2007,8 @@ module core(clk,
    	      * but is NOT an architectural instruction -- it replaced the insn at .pc,
    	      * which the restart re-executes -- so it must not count as retired (an IRQ
    	      * uop never retires either: it commits through the fault path). */
-   	     /* TRAP_L1 is not an architectural instruction; TRAP_L2 retires as the
-   	      * trapped one (its pc), so the checker steps the ISS through the trap
-   	      * once, after both %l1 and %l2 are written */
-   	     retire_valid <= t_retire & !is_xflush(t_rob_head.opcode) & (t_rob_head.opcode != TRAP_L1);
+   	     /* somerset: a cracked instruction's uop0 neither (its uop1 retires it) */
+   	     retire_valid <= t_retire & !is_xflush(t_rob_head.opcode) & !t_rob_head.crack0;
 	     retire_two_valid <= t_retire_two;
    	     retire_pc <= t_rob_head.pc;
 	     retire_two_pc <= t_rob_next_head.pc;
@@ -2379,13 +2264,11 @@ module core(clk,
 	
 	t_fold_uop = (t_uop.op == NOP |
 		      t_uop.op == IRQ |
-		      t_uop.op == II |
-		      t_uop.op == WMISS);
+		      t_uop.op == II);
 
 	t_fold_uop2 = (t_uop2.op == NOP |
 		      t_uop2.op == IRQ |
-		      t_uop2.op == II |
-		      t_uop2.op == WMISS);
+		      t_uop2.op == II);
 	
 	n_ds_done = r_ds_done;
 	n_flush_req_l1d = 1'b0;
@@ -2460,7 +2343,6 @@ module core(clk,
 
 	t_arch_fault = t_rob_head.faulted & 
 		       (t_rob_head.is_ii |
-			t_rob_head.is_wmiss |
 			t_rob_head.is_fpe |
 			t_rob_head.is_bad_addr |
 			t_rob_head.mmu.fault |
@@ -2615,8 +2497,8 @@ module core(clk,
 				    * already excluded above, which covers the restart / drain paths
 				    * and a not-taken branch-likely. */
 				   & (t_rob_head.is_br ? !t_rob_next_head.is_br : 1'b1)
-				   /* TRAP_L1 retires alone (TRAP_L2 must report in slot 0) */
-				   & (t_rob_head.opcode != TRAP_L1)
+				   & !t_rob_head.crack0   /* somerset: uop0 of a cracked instruction retires alone too */
+				   & !t_rob_next_head.crack0
 				   /* an ldd retires alone: rd+1 takes the second register port */
 				   & !t_rob_head.valid_dst2
 				   & !t_rob_next_head.valid_dst2
@@ -2827,15 +2709,6 @@ module core(clk,
 	       //memq_empty, r_rob_inflight);
 	       if(((r_rob_inflight & ~r_rob_is_mem) == 'd0) && !w_next_color_busy && t_divide_ready && w_drain_min_ok)
 		 begin
-		    /* drained: a window miss now moves registers (no ALU result can
-		     * still land on the PRF's ALU port, which the fills use) */
-		    n_state = r_wm_active ? WMISS_SEQ : RAT;
-		 end
-	    end
-	  WMISS_SEQ:
-	    begin
-	       if(t_wm_done)
-		 begin
 		    n_state = RAT;
 		 end
 	    end
@@ -3042,15 +2915,13 @@ module core(clk,
 	    end
 	  ARCH_FAULT:
 	    begin
-	       /* SPARC trap (interpret.cc take_trap), at the ROB head: the trapping
-		* instruction does not retire.  ET=1: the trap is taken (w_take_trap
-		* moves the committed state; WRITE_EPC restarts at the trap table and
-		* TRAP_L1/L2 write %l1/%l2).  ET=0: error mode, which halts. */
+	       /* a fault at the ROB head: the faulting instruction does not retire.
+		* ET=1: the trap is taken (w_take_trap moves the committed PSR/TBR;
+		* WRITE_EPC restarts at the trap table).  ET=0 (always, somerset's
+		* first cut): error mode, which halts. */
 	       n_epc = t_rob_head.pc;
 	       t_bump_rob_head = 1'b1;
-	       /* a window miss (WMISS) is no trap, whatever ET: WRITE_EPC restarts at
-		* it once WMISS_SEQ has made its groups resident */
-	       if(r_psr_et | w_nf_skip | t_rob_head.is_wmiss)
+	       if(r_psr_et | w_nf_skip)
 		 begin
 		    n_state = WRITE_EPC;
 		 end
@@ -3070,23 +2941,14 @@ module core(clk,
 	       
 	       n_machine_clr = 1'b1;
 	       
-	       /* a trap: TBR, tt just written; an NF skip: the skipped instruction's npc;
-		* a window miss: the instruction itself (a missed TRAP_L1/L2: the trap
-		* vector again, the pair re-injected) */
-	       n_restart_pc = (r_wm_active & !r_wm_trap) ? r_wm_pc :
-			      r_nf_inj ? r_trap_npc : {r_tbr_tba, r_tbr_tt, 4'd0};
+	       /* a trap: TBR, tt just written; an NF skip: the skipped instruction's npc */
+	       n_restart_pc = r_nf_inj ? r_nf_npc : {r_tbr_tba, r_tbr_tt, 4'd0};
 	       n_restart_src_pc = 'd0;
 	       n_restart_why = RST_WHY_EXCEPTION;
 	       n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
 	       n_restart_src_is_indirect = 1'b0;
 	       n_restart_valid = 1'b1;
 	       n_restart_npc_valid = 1'b0;
-	       if(r_wm_active & !r_wm_trap & r_wm_ds)
-		 begin
-		    /* a missed delay-slot instruction: then its branch's target */
-		    n_restart_npc = r_wm_npc;
-		    n_restart_npc_valid = 1'b1;
-		 end
 
 	       n_got_break = 1'b0;
 	       n_got_ud = 1'b0;
@@ -3245,20 +3107,25 @@ module core(clk,
 
    always_ff@(posedge clk)
      begin
-	if(reset)
+	/* flag register k starts in version k */
+	for(integer k = 0; k < N_FLAG_REGS; k = k + 1)
 	  begin
-	     r_icc_alloc_rat <= 'd0;
-	     r_icc_retire_rat <= 'd0;
-	  end
-	else
-	  begin
-	     r_icc_alloc_rat <= t_rat_copy ? r_icc_retire_rat : n_icc_alloc_rat;
-	     r_icc_retire_rat <= n_icc_retire_rat;
+	     if(reset)
+	       begin
+		  r_icc_alloc_rat[k] <= k[`LG_ICC_PRF_ENTRIES-1:0];
+		  r_icc_retire_rat[k] <= k[`LG_ICC_PRF_ENTRIES-1:0];
+	       end
+	     else
+	       begin
+		  r_icc_alloc_rat[k] <= t_rat_copy ? r_icc_retire_rat[k] : n_icc_alloc_rat[k];
+		  r_icc_retire_rat[k] <= n_icc_retire_rat[k];
+	       end
 	  end
      end // always_ff@ (posedge clk)
 
-   /* per entry: a reset loop over 136 (256) unpacked entries is past what
-    * Verilator unrolls */
+   /* per entry; reset is the identity map (arch i -> physreg i, as r9999):
+    * arch 0 is the zero register on the never-written physreg 0, and the
+    * free lists (int_fl SKIP) leave physregs 1..N_INT_ARCH-1 out */
    generate
       for(genvar i = 0; i < N_INT_ARCH; i = i + 1)
 	begin : int_rat
@@ -3266,8 +3133,8 @@ module core(clk,
 	     begin
 		if(reset)
 		  begin
-		     r_alloc_rat[i] <= reset_preg(i);
-		     r_retire_rat[i] <= reset_preg(i);
+		     r_alloc_rat[i] <= `LG_PRF_ENTRIES'(i);
+		     r_retire_rat[i] <= `LG_PRF_ENTRIES'(i);
 		  end
 		else
 		  begin
@@ -3306,6 +3173,14 @@ module core(clk,
 		  if(n_fp_retire_rat[i] != r_fp_retire_rat[i])
 		    begin
 		       fp_rrat_wr(i, 32'(n_fp_retire_rat[i]));
+		    end
+	       end
+	     /* somerset: the flag registers' committed versions (top.cc mirror) */
+	     for(integer i = 0; i < N_FLAG_REGS; i = i + 1)
+	       begin
+		  if(n_icc_retire_rat[i] != r_icc_retire_rat[i])
+		    begin
+		       flag_rrat_wr(i, 32'(n_icc_retire_rat[i]));
 		    end
 	       end
 	  end
@@ -3381,7 +3256,7 @@ module core(clk,
 	/* an icc reader takes the youngest icc version (srcC carries nothing) */
 	if(t_uop.flags_src_valid)
 	  begin
-	     t_alloc_uop.icc_src = r_icc_alloc_rat;
+	     t_alloc_uop.icc_src = r_icc_alloc_rat[t_uop.fsrc];
 	     t_alloc_uop.srcC_valid = 1'b0;
 	  end
 	else if(t_uop.srcC_valid)
@@ -3423,7 +3298,8 @@ module core(clk,
 	 * from slot 1 */
 	if(t_uop2.flags_src_valid)
 	  begin
-	     t_alloc_uop2.icc_src = t_uop.flags_dst_valid ? w_icc_entry : r_icc_alloc_rat;
+	     t_alloc_uop2.icc_src = (t_uop.flags_dst_valid && (t_uop.fdst == t_uop2.fsrc)) ? w_icc_entry :
+				    r_icc_alloc_rat[t_uop2.fsrc];
 	     t_alloc_uop2.srcC_valid = 1'b0;
 	  end
 
@@ -3455,7 +3331,7 @@ module core(clk,
 		    end
 		  if(t_uop.flags_dst_valid)
 		    begin
-		       n_icc_alloc_rat = w_icc_entry;
+		       n_icc_alloc_rat[t_uop.fdst] = w_icc_entry;
 		       t_alloc_uop.icc_dst = w_icc_entry;
 		    end
 		  t_alloc_uop.dst = n_prf_entry;
@@ -3495,7 +3371,7 @@ module core(clk,
 		    end
 		  if(t_uop2.flags_dst_valid)
 		    begin
-		       n_icc_alloc_rat = w_icc_entry2;
+		       n_icc_alloc_rat[t_uop2.fdst] = w_icc_entry2;
 		       t_alloc_uop2.icc_dst = w_icc_entry2;
 		    end
 		  t_alloc_uop2.dst = n_prf_entry2;
@@ -3524,9 +3400,9 @@ module core(clk,
    always_comb
      begin
 	n_retire_rat = r_retire_rat;
-	t_rrat_wr0 = t_wm_spill | t_wm_fill;
-	t_rrat_idx0 = w_wm_flat;
-	t_rrat_val0 = t_wm_fill ? t_wm_preg : 'd0;   /* a spilled group maps nothing (p0 is pinned) */
+	t_rrat_wr0 = 1'b0;
+	t_rrat_idx0 = 'd0;
+	t_rrat_val0 = 'd0;
 	t_rrat_wr1 = 1'b0;
 	t_rrat_idx1 = 'd0;
 	t_rrat_val1 = 'd0;
@@ -3571,7 +3447,7 @@ module core(clk,
 		    end
 		  if(t_rob_head.valid_flags_dst)
 		    begin
-		       n_icc_retire_rat = t_rob_head.icc_pdst;
+		       n_icc_retire_rat[t_rob_head.fdst] = t_rob_head.icc_pdst;
 		    end
 		  if(t_rob_head.valid_dst2)
 		    begin
@@ -3616,7 +3492,7 @@ module core(clk,
 		    end
 		  if(t_rob_next_head.valid_flags_dst)
 		    begin
-		       n_icc_retire_rat = t_rob_next_head.icc_pdst;
+		       n_icc_retire_rat[t_rob_next_head.fdst] = t_rob_next_head.icc_pdst;
 		    end
 	       end
 	     else if(t_retire_two && t_rob_next_head.valid_fp_dst)
@@ -3665,6 +3541,8 @@ module core(clk,
 	t_rob_tail.valid_flags_dst = 1'b0;
 	t_rob_tail.icc_pdst = 'd0;
 	t_rob_tail.old_icc_pdst = 'd0;
+	t_rob_tail.fdst = t_uop.fdst;
+	t_rob_tail.crack0 = t_uop.crack0;
 	t_rob_tail.valid_dst2 = 1'b0;
 	t_rob_tail.pdst2 = 'd0;
 	t_rob_tail.old_pdst2 = 'd0;
@@ -3687,7 +3565,6 @@ module core(clk,
 	t_rob_tail.is_indirect = (t_alloc_uop.op == S_JMPL);
 	
 	t_rob_tail.is_ii = 1'b0;
-	t_rob_tail.is_wmiss = 1'b0;
 	t_rob_tail.is_fpe = 1'b0;
 	t_rob_tail.fp_set_flags = 1'b0;
 	t_rob_tail.overflow = 1'b0;
@@ -3721,6 +3598,8 @@ module core(clk,
 	t_rob_next_tail.valid_flags_dst = 1'b0;
 	t_rob_next_tail.icc_pdst = 'd0;
 	t_rob_next_tail.old_icc_pdst = 'd0;
+	t_rob_next_tail.fdst = t_uop2.fdst;
+	t_rob_next_tail.crack0 = t_uop2.crack0;
 	t_rob_next_tail.valid_dst2 = 1'b0;
 	t_rob_next_tail.pdst2 = 'd0;
 	t_rob_next_tail.old_pdst2 = 'd0;
@@ -3745,7 +3624,6 @@ module core(clk,
 	t_rob_next_tail.trap = 1'b0;
 	
 	t_rob_next_tail.is_ii = 1'b0;
-	t_rob_next_tail.is_wmiss = 1'b0;
 	t_rob_next_tail.is_bad_addr = 1'b0;
 	t_rob_next_tail.mmu = '0;
 	t_rob_next_tail.is_bus_err = 1'b0;
@@ -3794,7 +3672,7 @@ module core(clk,
 		  t_rob_tail.old_pdst = w_rat_old0;
 		  t_rob_tail.valid_flags_dst = t_uop.flags_dst_valid;
 		  t_rob_tail.icc_pdst = w_icc_entry;
-		  t_rob_tail.old_icc_pdst = r_icc_alloc_rat;
+		  t_rob_tail.old_icc_pdst = r_icc_alloc_rat[t_uop.fdst];
 		  t_rob_tail.valid_dst2 = t_uop.dst2_valid;
 		  t_rob_tail.pdst2 = n_prf_entry2;
 		  t_rob_tail.old_pdst2 = w_rat_old1;   /* slot 2's port (an ldd allocates alone) */
@@ -3835,12 +3713,6 @@ module core(clk,
 		    begin
 		       t_rob_tail.faulted = 1'b1;
 		    end
-		  else if(t_uop.op == WMISS)
-		    begin
-		       t_rob_tail.faulted = 1'b1;
-		       t_rob_tail.is_wmiss = 1'b1;
-		       t_rob_tail.data = `MEM_WIDTH'(t_uop.imm[8:0]);   /* {re-inject trap, needed groups} */
-		    end
 	       end
 	     
 	  end // if (t_alloc)
@@ -3870,7 +3742,8 @@ module core(clk,
 					     t_rob_tail.pdst : w_rat_old1;
 		  t_rob_next_tail.valid_flags_dst = t_uop2.flags_dst_valid;
 		  t_rob_next_tail.icc_pdst = w_icc_entry2;
-		  t_rob_next_tail.old_icc_pdst = t_uop.flags_dst_valid ? w_icc_entry : r_icc_alloc_rat;
+		  t_rob_next_tail.old_icc_pdst = (t_uop.flags_dst_valid && (t_uop.fdst == t_uop2.fdst)) ? w_icc_entry :
+						 r_icc_alloc_rat[t_uop2.fdst];
 	       end
 	     else if(t_uop2.fp_dst_valid)
 	       begin
@@ -3898,12 +3771,6 @@ module core(clk,
 		  else if(t_uop2.op == IRQ)
 		    begin
 		       t_rob_next_tail.faulted = 1'b1;
-		    end
-		  else if(t_uop2.op == WMISS)
-		    begin
-		       t_rob_next_tail.faulted = 1'b1;
-		       t_rob_next_tail.is_wmiss = 1'b1;
-		       t_rob_next_tail.data = `MEM_WIDTH'(t_uop2.imm[8:0]);
 		    end
 	       end // if (t_fold_uop2)
 	  end // if (t_alloc_two)
@@ -4605,8 +4472,7 @@ module core(clk,
 
    /* integer frees at retire (r9999's scheme): a GPR writer frees the register it
     * displaces (old_pdst; an ldd's rd+1 old_pdst2); one whose rd is %g0 (an
-    * icc-only writer such as cmp) frees its own pdst, which nothing maps.  A
-    * window spill (WMISS_SEQ) frees the group's registers, a fill takes them. */
+    * icc-only writer such as cmp) frees its own pdst, which nothing maps. */
    wire w_ret0 = t_retire & t_rob_head.valid_dst;
    wire w_ret0_gpr = w_ret0 & (t_rob_head.ldst != 'd0);
    wire w_ret0_dst2 = w_ret0 & t_rob_head.valid_dst2;   /* ldd: always retires as the head */
@@ -4614,11 +4480,11 @@ module core(clk,
    wire w_ret1_gpr = w_ret1 & (t_rob_next_head.ldst != 'd0);
    wire [`LG_PRF_ENTRIES-1:0] w_free0 = w_ret0_gpr ? t_rob_head.old_pdst : t_rob_head.pdst;
    wire [`LG_PRF_ENTRIES-1:0] w_free1 = w_ret1_gpr ? t_rob_next_head.old_pdst : t_rob_next_head.pdst;
-   /* two free ports, as the retire RAT: port 0 is the head or a WMISS_SEQ spill
-    * (no retire in WMISS_SEQ), port 1 an ldd's rd+1 or the second retiree (an
-    * ldd retires alone).  Port 1 pushes after port 0. */
-   wire w_fp0_set = w_ret0 | t_wm_spill;
-   wire [`LG_PRF_ENTRIES-1:0] w_fp0_set_idx = t_wm_spill ? t_wm_preg : w_free0;
+   /* two free ports, as the retire RAT: port 0 is the head, port 1 an ldd's
+    * rd+1 or the second retiree (an ldd retires alone).  Port 1 pushes after
+    * port 0. */
+   wire w_fp0_set = w_ret0;
+   wire [`LG_PRF_ENTRIES-1:0] w_fp0_set_idx = w_free0;
    wire w_fp1_set = w_ret0_dst2 | w_ret1;
    wire [`LG_PRF_ENTRIES-1:0] w_fp1_set_idx = w_ret0_dst2 ? t_rob_head.old_pdst2 : w_free1;
 
@@ -4627,8 +4493,8 @@ module core(clk,
     * ALU(0)/MEM(1) half, p[0] the parity; pool index {half, parity}.  Rename pops
     * at most one register per pool per cycle (slot 2 takes the other parity);
     * retire pushes the registers it frees and commits the ones it allocated;
-    * recovery (t_rat_copy, and all of WMISS_SEQ, which follows a flush) returns
-    * the in-flight allocations by moving each head back to its retire head. */
+    * recovery (t_rat_copy) returns the in-flight allocations by moving each
+    * head back to its retire head. */
    localparam N_POOL = N_PRF_ENTRIES/4;
    localparam LG_N_POOL = `LG_PRF_ENTRIES-2;
 
@@ -4639,9 +4505,9 @@ module core(clk,
    endfunction // gpr_pool
 
    /* after reset each pool is filled two entries a cycle (N_POOL/2 cycles; the
-    * pools read empty until then, which stalls rename and a window fill).  Pool
-    * entry j is physical register {half, j, parity}; the ALU pools skip j < 4,
-    * p0..p7 (p0 is pinned, p1..p7 are the reset mappings of %g1..%g7). */
+    * pools read empty until then, which stalls rename).  Pool entry j is
+    * physical register {half, j, parity}; the ALU pools skip j < N_INT_ARCH/2,
+    * p0..p(N_INT_ARCH-1): p0 is pinned, the rest are the identity reset map. */
    logic 		     r_fl_init;
    logic [LG_N_POOL-2:0]     r_fl_idx;
    always_ff@(posedge clk)
@@ -4663,7 +4529,7 @@ module core(clk,
    wire w_push1_ok = w_fp1_set & (w_fp1_set_idx != 'd0);
    wire w_pop1 = t_alloc & t_uop.dst_valid;
    wire w_pop2 = (t_alloc_two & t_uop2.dst_valid) | (t_alloc & t_uop.dst2_valid);
-   wire w_fl_recover = t_rat_copy | (r_state == WMISS_SEQ);
+   wire w_fl_recover = t_rat_copy;
 
    logic [`LG_PRF_ENTRIES-1:0] w_fl_head[3:0];
    logic 		       w_fl_empty[3:0];
@@ -4674,7 +4540,7 @@ module core(clk,
 	begin : int_fl
 	   localparam logic HALF = q[1];
 	   localparam logic PAR = q[0];
-	   localparam integer SKIP = HALF ? 0 : 4;
+	   localparam integer SKIP = HALF ? 0 : (N_INT_ARCH / 2);
 	   wire [LG_N_POOL-1:0] w_k0 = {r_fl_idx, 1'b0};
 	   wire [LG_N_POOL-1:0] w_k1 = {r_fl_idx, 1'b1};
 	   wire [LG_N_POOL-1:0] w_j0 = w_k0 + LG_N_POOL'(SKIP);
@@ -4683,12 +4549,10 @@ module core(clk,
 	   wire w_init1 = r_fl_init & (32'(w_k1) < (N_POOL - SKIP));
 	   wire w_c0 = w_push0_ok & (gpr_pool(w_fp0_set_idx) == q);
 	   wire w_c1 = w_push1_ok & (gpr_pool(w_fp1_set_idx) == q);
-	   wire w_pop = (w_pop1 & (t_gpr_pool == q)) | (w_pop2 & (t_gpr_pool2 == q)) |
-			(t_wm_fill & (gpr_pool(t_wm_preg) == q));
+	   wire w_pop = (w_pop1 & (t_gpr_pool == q)) | (w_pop2 & (t_gpr_pool2 == q));
 	   wire [1:0] w_commit = {1'b0, w_ret0 & (gpr_pool(t_rob_head.pdst) == q)} +
 				 {1'b0, w_ret0_dst2 & (gpr_pool(t_rob_head.pdst2) == q)} +
-				 {1'b0, w_ret1 & (gpr_pool(t_rob_next_head.pdst) == q)} +
-				 {1'b0, t_wm_fill & (gpr_pool(t_wm_preg) == q)};
+				 {1'b0, w_ret1 & (gpr_pool(t_rob_next_head.pdst) == q)};
 	   free_fifo #(.LG_Q(LG_N_POOL), .W(`LG_PRF_ENTRIES))
 	   fl (.clk(clk),
 	       .reset(reset),
@@ -4747,9 +4611,9 @@ module core(clk,
      begin
 	if(reset)
 	  begin
-	     /* version 0 holds the reset (or checkpoint) icc */
-	     r_icc_prf_free <= {{(N_ICC_PRF_ENTRIES-1){1'b1}}, 1'b0};
-	     r_retire_icc_prf_free <= {{(N_ICC_PRF_ENTRIES-1){1'b1}}, 1'b0};
+	     /* versions 0..8 hold the flag registers' reset values */
+	     r_icc_prf_free <= {{(N_ICC_PRF_ENTRIES-N_FLAG_REGS){1'b1}}, {N_FLAG_REGS{1'b0}}};
+	     r_retire_icc_prf_free <= {{(N_ICC_PRF_ENTRIES-N_FLAG_REGS){1'b1}}, {N_FLAG_REGS{1'b0}}};
 	  end
 	else
 	  begin
@@ -4846,28 +4710,20 @@ module core(clk,
    
 
    /* SPARC state outside the renamed registers (icc rides in the integer PRF,
-    * Y on the HILO rename).  Committed values, changed at retire: SAVE/RESTORE
-    * move CWP; WRPSR/WRWIM/WRTBR and RETT are serializing, so nothing younger
-    * has decoded against the old values when they retire. */
+    * Y on the HILO rename).  Committed values, changed at retire: WRPSR/WRTBR
+    * and RETT are serializing, so nothing younger has decoded against the old
+    * values when they retire. */
    logic		  r_psr_s, n_psr_s;
    assign psr_s = r_psr_s;
    logic		  r_psr_ps, n_psr_ps;
    logic		  r_psr_et, n_psr_et;
    logic		  r_psr_ef, n_psr_ef;
    logic [3:0]		  r_psr_pil, n_psr_pil;
-   logic [`LG_NWINDOWS-1:0] r_arch_cwp, n_arch_cwp;
-   logic [`NWINDOWS-1:0]  r_wim, n_wim;
    logic [31:12] 	  r_tbr_tba, n_tbr_tba;
    logic [7:0] 		  r_tbr_tt, n_tbr_tt;   /* written when a trap is taken */
-   /* the decode-time (speculative) CWP: the window the next decoded instruction
-    * names its registers in.  Reloaded from the committed CWP whenever the decode
-    * queue is cleared (every restart path clears it) or a CWP-writing serializing
-    * op retires. */
-   logic [`LG_NWINDOWS-1:0] r_dec_cwp, n_dec_cwp;
-   wire [`LG_NWINDOWS-1:0] w_dec0_next_cwp, w_dec1_next_cwp;
 
 `ifdef VERILATOR
-   /* checkpoint resume: the state registers at reset (0 = PSR, 1 = WIM, 2 = TBR) */
+   /* checkpoint resume: the state registers at reset (0 = PSR, 2 = TBR) */
    import "DPI-C" function int have_checkpoint();
    import "DPI-C" function int ckpt_sreg(input int id);
 `endif
@@ -4896,23 +4752,22 @@ module core(clk,
 	  end
 	if(!reset && (r_stall_dbg == 32'd5000))
 	  begin
-	     $display("[STALL] cyc %0d state %0d: dq head pc %x op %0d ser %b ii %b | rob_full %b uq_full %b iprf %b hlprf %b fprf %b fcrprf %b trap_inj %b dec_hold %b ds %b",
+	     $display("[STALL] cyc %0d state %0d: dq head pc %x op %0d ser %b ii %b | rob_full %b uq_full %b iprf %b hlprf %b fprf %b fcrprf %b nf_inj %b dec_hold %b ds %b",
 		      r_cycle, r_state, t_uop.pc, t_uop.op, t_uop.serializing_op, (t_uop.op == II), t_rob_full, t_uq_full,
-		      t_enough_iprfs, t_enough_hlprfs, t_enough_fprfs, t_enough_fcrprfs, r_trap_inj, w_dec_hold, r_ds_done);
+		      t_enough_iprfs, t_enough_hlprfs, t_enough_fprfs, t_enough_fcrprfs, r_nf_inj, w_dec_hold, r_ds_done);
 	  end
      end
 `endif
 
 `ifdef VERILATOR
-   /* the committed PSR fields, CWP and WIM after each retire cycle, for the
-    * checker (top.cc compares them with the ISS's: hidden window state otherwise
-    * shows only at the next window trap that goes differently) */
+   /* the committed PSR fields after each retire cycle, for the checker (the
+    * CWP field and the WIM argument are 0: no register windows) */
    import "DPI-C" function void rtl_sregs(input int psr, input int wim);
    always_ff@(posedge clk)
      begin
 	if(!reset && t_retire)
 	  begin
-	     rtl_sregs(int'({n_psr_ef, n_psr_pil, n_psr_s, n_psr_ps, n_psr_et, 5'(n_arch_cwp)}), int'(n_wim));
+	     rtl_sregs(int'({n_psr_ef, n_psr_pil, n_psr_s, n_psr_ps, n_psr_et, 5'd0}), 0);
 	  end
      end
 `endif
@@ -4937,7 +4792,7 @@ module core(clk,
     * was never made, a load's rd keeps its value -- and execution goes on at its
     * npc (interpret.cc: "the access is dropped") */
    wire w_nf_skip = (r_state == ARCH_FAULT) & t_rob_head.mmu.fault & mmu_ctrl_nf;
-   wire w_take_trap = (r_state == ARCH_FAULT) & r_psr_et & !w_nf_skip & !t_rob_head.is_wmiss;
+   wire w_take_trap = (r_state == ARCH_FAULT) & r_psr_et & !w_nf_skip;
    /* an fp_exception's ftt: an FPop the FPU punted (a denormal operand or a tiny
     * result: unfinished_FPop) or one with an enabled IEEE exception (exec.sv
     * w_fp_fault), or an unimplemented FPop (decode: II with tt 8) */
@@ -4970,164 +4825,21 @@ module core(clk,
 	  end
      end
 `endif
-   logic r_trap_inj, n_trap_inj;
-   /* the injection is an NF skip's single NOP (w_nf_uop), not a trap's TRAP_L1/L2 */
+   /* an NF skip injects a single NOP (w_nf_uop) after its restart */
    logic r_nf_inj, n_nf_inj;
-   logic [`M_WIDTH-1:0] r_trap_pc, r_trap_npc;
+   logic [`M_WIDTH-1:0] r_nf_pc, r_nf_npc;
    always_ff@(posedge clk)
      begin
-	r_trap_inj <= reset ? 1'b0 : n_trap_inj;
 	r_nf_inj <= reset ? 1'b0 : n_nf_inj;
-	if(w_take_trap | w_nf_skip)
+	if(w_nf_skip)
 	  begin
-	     r_trap_pc <= t_rob_head.pc;
-	     r_trap_npc <= w_trap_npc;
+	     r_nf_pc <= t_rob_head.pc;
+	     r_nf_npc <= w_trap_npc;
 	  end
      end
 
 
-   /* ---- window-miss sequencer (WMISS_SEQ) ----
-    * With the machine drained (only committed state left: alloc RAT == retire
-    * RAT once RAT copies it), make the missing instruction's groups resident:
-    * while more than WIN_RESIDENT_GROUPS would be, spill the resident group
-    * farthest from it (16 cycles: PRF -> backing RF through exec's store-data
-    * read port, release each register); then fill each missing group (16
-    * cycles: backing RF -> a fresh ALU-half register through the ALU write
-    * port).  Then RAT, and the restart at the instruction. */
-   logic [7:0] 		r_grp_res, n_grp_res;   /* resident window groups */
-   logic 		r_wm_active;            /* a window miss, ARCH_FAULT .. WMISS_SEQ */
-   logic [7:0] 		r_wm_need;
-   logic 		r_wm_trap, r_wm_ds;
-   logic [`M_WIDTH-1:0] r_wm_pc, r_wm_npc;
-   logic [1:0] 		r_wm_phase, n_wm_phase;   /* 0 decide, 1 spill, 2 fill, 3 settle */
-   logic [2:0] 		r_wm_grp, n_wm_grp;
-   logic [4:0] 		r_wm_idx, n_wm_idx;
-   logic 		t_wm_spill, t_wm_fill, t_wm_done;
-   logic [`LG_PRF_ENTRIES-1:0] t_wm_preg;
-   wire [LG_N_INT_ARCH-1:0] w_wm_flat = LG_N_INT_ARCH'(8) + LG_N_INT_ARCH'({r_wm_grp, r_wm_idx[3:0]});
-   wire w_wm_start = (r_state == ARCH_FAULT) & t_rob_head.is_wmiss;
-
-   always_comb
-     begin
-	n_grp_res = r_grp_res;
-	n_wm_phase = r_wm_phase;
-	n_wm_grp = r_wm_grp;
-	n_wm_idx = r_wm_idx;
-	t_wm_spill = 1'b0;
-	t_wm_fill = 1'b0;
-	t_wm_done = 1'b0;
-	t_wm_preg = r_retire_rat[w_wm_flat];
-	if(r_state == WMISS_SEQ)
-	  begin
-	     case(r_wm_phase)
-	       2'd0:
-		 begin
-		    n_wm_idx = 'd0;
-		    if(wm_popcnt(r_grp_res | r_wm_need) > 4'(`WIN_RESIDENT_GROUPS))
-		      begin
-			 n_wm_grp = wm_victim(r_grp_res & ~r_wm_need, wm_lowest(r_wm_need));
-			 n_wm_phase = 2'd1;
-		      end
-		    else if((r_wm_need & ~r_grp_res) != 8'd0)
-		      begin
-			 n_wm_grp = wm_lowest(r_wm_need & ~r_grp_res);
-			 n_wm_phase = 2'd2;
-		      end
-		    else
-		      begin
-			 n_wm_phase = 2'd3;
-		      end
-		 end
-	       2'd1:
-		 begin
-		    t_wm_spill = 1'b1;
-		    n_wm_idx = r_wm_idx + 'd1;
-		    if(r_wm_idx == 'd15)
-		      begin
-			 n_grp_res[r_wm_grp] = 1'b0;
-			 n_wm_phase = 2'd0;
-		      end
-		 end
-	       2'd2:
-		 begin
-		    /* waits for a free ALU-half register (the pools fill after reset) */
-		    if(!(w_alu_even_full && w_alu_odd_full))
-		      begin
-			 t_wm_fill = 1'b1;
-			 t_wm_preg = !w_alu_even_full ? w_ffs_alu_even[`LG_PRF_ENTRIES-1:0] :
-				     w_ffs_alu_odd[`LG_PRF_ENTRIES-1:0];
-			 n_wm_idx = r_wm_idx + 'd1;
-			 if(r_wm_idx == 'd15)
-			   begin
-			      n_grp_res[r_wm_grp] = 1'b1;
-			      n_wm_phase = 2'd0;
-			   end
-		      end
-		 end
-	       default:
-		 begin
-		    /* two cycles for exec's last backing-RF read and PRF write */
-		    n_wm_idx = r_wm_idx + 'd1;
-		    if(r_wm_idx == 'd2)
-		      begin
-			 t_wm_done = 1'b1;
-			 n_wm_phase = 2'd0;
-			 n_wm_idx = 'd0;
-		      end
-		 end
-	     endcase // case (r_wm_phase)
-	  end
-     end // always_comb
-
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_grp_res <= 8'd0;
-	     r_wm_active <= 1'b0;
-	     r_wm_phase <= 2'd0;
-	     r_wm_grp <= 3'd0;
-	     r_wm_idx <= 5'd0;
-	  end
-	else
-	  begin
-	     r_grp_res <= n_grp_res;
-	     r_wm_active <= w_wm_start ? 1'b1 : (t_wm_done ? 1'b0 : r_wm_active);
-	     r_wm_phase <= n_wm_phase;
-	     r_wm_grp <= n_wm_grp;
-	     r_wm_idx <= n_wm_idx;
-	  end
-	if(w_wm_start)
-	  begin
-	     r_wm_need <= t_rob_head.data[7:0];
-	     r_wm_trap <= t_rob_head.data[8];
-	     r_wm_pc <= t_rob_head.pc;
-	     r_wm_npc <= w_trap_npc;
-	     r_wm_ds <= t_rob_head.in_delay_slot;
-	  end
-     end // always_ff@ (posedge clk)
 `ifdef VERILATOR
-   /* window-miss statistics */
-   logic [63:0] r_wm_dbg_miss, r_wm_dbg_spill, r_wm_dbg_fill;
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_wm_dbg_miss <= 'd0;
-	     r_wm_dbg_spill <= 'd0;
-	     r_wm_dbg_fill <= 'd0;
-	  end
-	else
-	  begin
-	     r_wm_dbg_miss <= r_wm_dbg_miss + {63'd0, w_wm_start};
-	     r_wm_dbg_spill <= r_wm_dbg_spill + {63'd0, t_wm_spill && (r_wm_idx == 'd15)};
-	     r_wm_dbg_fill <= r_wm_dbg_fill + {63'd0, t_wm_fill && (r_wm_idx == 'd15)};
-	  end
-     end
-   final
-     begin
-	$display("[WMISS] window misses %0d, group spills %0d, group fills %0d", r_wm_dbg_miss, r_wm_dbg_spill, r_wm_dbg_fill);
-     end
    /* debug only: free-list ownership.  With the ROB empty and the core ACTIVE
     * nothing is in flight, so every physical register but p0 is either free
     * (in one pool between head and tail) or mapped in the retire RAT --
@@ -5178,34 +4890,6 @@ module core(clk,
      end
 `endif
 
-   /* flat arch index of r in window w (decode_sparc.sv widx) */
-   function automatic logic [`LG_PRF_ENTRIES-1:0] arch_widx(input logic [`LG_NWINDOWS-1:0] w, input logic [4:0] r);
-      logic [`LG_NWINDOWS+3:0] t;
-      begin
-	 t = {w, 4'b0000} + {{(`LG_NWINDOWS-1){1'b0}}, r - 5'd8};
-	 arch_widx = 'd8 + `LG_PRF_ENTRIES'(t);
-      end
-   endfunction // arch_widx
-
-   /* TRAP_L1 / TRAP_L2: "sethi" the trapped pc / npc into %l1 / %l2 (r17 / r18)
-    * of the new window, pushed into the empty decode queue ahead of the handler */
-   function automatic uop_t trap_uop(input opcode_t op, input logic [`LG_PRF_ENTRIES-1:0] dst,
-				     input logic [`M_WIDTH-1:0] v, input logic [`M_WIDTH-1:0] pc);
-      uop_t u;
-      begin
-	 u = '0;
-	 u.op = op;
-	 u.dst = dst;
-	 u.dst_valid = 1'b1;
-	 u.is_int = 1'b1;
-	 u.imm = v[15:0];
-	 u.jmp_imm = v[31:16];
-	 u.pc = pc;
-	 trap_uop = u;
-      end
-   endfunction // trap_uop
-   wire uop_t w_trap_uop1 = trap_uop(TRAP_L1, arch_widx(r_arch_cwp, 5'd17), r_trap_pc, r_trap_pc);
-   wire uop_t w_trap_uop2 = trap_uop(TRAP_L2, arch_widx(r_arch_cwp, 5'd18), r_trap_npc, r_trap_pc);
    /* an NF skip's stand-in for the skipped instruction: a NOP at its pc, which
     * retires in its place (so the checker steps it) with no architectural effect */
    function automatic uop_t nf_uop(input logic [`M_WIDTH-1:0] pc);
@@ -5217,31 +4901,20 @@ module core(clk,
 	 nf_uop = u;
       end
    endfunction // nf_uop
-   wire uop_t w_nf_uop = nf_uop(r_trap_pc);
-   wire w_trap_push = r_trap_inj & (r_state == ACTIVE) & !t_clr_dq;
-   /* decode waits out a serializing CWP/PSR/WIM writer at the ROB head */
-   wire w_dec_hold = !t_rob_empty & retire_writes_cwp(t_rob_head.opcode);
+   wire uop_t w_nf_uop = nf_uop(r_nf_pc);
+   wire w_nf_push = r_nf_inj & (r_state == ACTIVE) & !t_clr_dq;
+   /* decode waits out a serializing PSR writer at the ROB head */
+   wire w_dec_hold = !t_rob_empty & retire_writes_psr(t_rob_head.opcode);
 
-   /* serializing ops whose retirement changes what decode reads (CWP, PSR.S/ET/EF,
-    * WIM).  They restart the front end once COMPLETE but retire a cycle or more
-    * later, so decode holds while one is at the ROB head (it is then alone in the
-    * machine) and reloads its CWP when it retires. */
-   function automatic logic retire_writes_cwp(input logic [8:0] op);
+   /* serializing ops whose retirement changes what decode reads (PSR.S/ET/EF).
+    * They restart the front end once COMPLETE but retire a cycle or more later,
+    * so decode holds while one is at the ROB head (it is then alone in the
+    * machine). */
+   function automatic logic retire_writes_psr(input logic [8:0] op);
       begin
-	 retire_writes_cwp = (op == S_WRPSR) | (op == S_RETT) | (op == S_WRWIM);
+	 retire_writes_psr = (op == S_WRPSR) | (op == S_RETT);
       end
-   endfunction // retire_writes_cwp
-
-   /* the CWP change of one retiring op */
-   function automatic logic [`LG_NWINDOWS-1:0] retire_cwp(input logic [`LG_NWINDOWS-1:0] cwp,
-							  input rob_entry_t e);
-      begin
-	 retire_cwp = (e.opcode == S_SAVE) ? (cwp - 'd1) :
-		      ((e.opcode == S_RESTORE) || (e.opcode == S_RETT)) ? (cwp + 'd1) :
-		      (e.opcode == S_WRPSR) ? e.data[`LG_NWINDOWS-1:0] :
-		      cwp;
-      end
-   endfunction // retire_cwp
+   endfunction // retire_writes_psr
 
    always_comb
      begin
@@ -5250,17 +4923,10 @@ module core(clk,
 	n_psr_et = r_psr_et;
 	n_psr_ef = r_psr_ef;
 	n_psr_pil = r_psr_pil;
-	n_wim = r_wim;
 	n_tbr_tba = r_tbr_tba;
 	n_tbr_tt = r_tbr_tt;
-	n_arch_cwp = r_arch_cwp;
 	if(t_retire)
 	  begin
-	     n_arch_cwp = retire_cwp(r_arch_cwp, t_rob_head);
-	     if(t_retire_two)
-	       begin
-		  n_arch_cwp = retire_cwp(n_arch_cwp, t_rob_next_head);
-	       end
 	     /* the serializing writers (never in the second retire slot) */
 	     if(t_rob_head.opcode == S_WRPSR)
 	       begin
@@ -5279,54 +4945,23 @@ module core(clk,
 		  n_psr_s = r_psr_ps;
 		  n_psr_et = 1'b1;
 	       end
-	     else if(t_rob_head.opcode == S_WRWIM)
-	       begin
-		  n_wim = t_rob_head.data[`NWINDOWS-1:0];
-	       end
 	     else if(t_rob_head.opcode == S_WRTBR)
 	       begin
 		  n_tbr_tba = t_rob_head.data[31:12];
 	       end
 	  end // if (t_retire)
-	/* trap entry (ARCH_FAULT, ET=1) */
-	n_trap_inj = r_trap_inj & !w_trap_push;
-	n_nf_inj = r_nf_inj & !w_trap_push;
+	/* an NF skip's NOP injection; trap entry (ARCH_FAULT, ET=1) */
+	n_nf_inj = r_nf_inj & !w_nf_push;
 	if(w_nf_skip)
 	  begin
-	     n_trap_inj = 1'b1;
 	     n_nf_inj = 1'b1;
-	  end
-	if((r_state == ARCH_FAULT) & t_rob_head.is_wmiss & t_rob_head.data[8])
-	  begin
-	     /* a missed TRAP_L1/L2: inject the pair again after the restart */
-	     n_trap_inj = 1'b1;
 	  end
 	if(w_take_trap)
 	  begin
 	     n_psr_ps = r_psr_s;
 	     n_psr_s = 1'b1;
 	     n_psr_et = 1'b0;
-	     n_arch_cwp = r_arch_cwp - 'd1;
 	     n_tbr_tt = w_trap_tt;
-	     n_trap_inj = 1'b1;
-	  end
-
-	n_dec_cwp = r_dec_cwp;
-	if(t_clr_dq | t_clr_rob | (t_retire & retire_writes_cwp(t_rob_head.opcode)))
-	  begin
-	     n_dec_cwp = n_arch_cwp;
-	  end
-	else if(w_trap_push)
-	  begin
-	     /* the injected pair is not decoded: CWP stays */
-	  end
-	else if(t_push_dq_two)
-	  begin
-	     n_dec_cwp = w_dec1_next_cwp;
-	  end
-	else if(t_push_dq_one)
-	  begin
-	     n_dec_cwp = w_dec0_next_cwp;
 	  end
      end // always_comb
 
@@ -5344,15 +4979,12 @@ module core(clk,
 	     r_psr_ef <= 1'b1;
 `endif
 	     r_psr_pil <= 4'd0;
-	     r_arch_cwp <= 'd0;
-	     r_dec_cwp <= 'd0;
-	     r_wim <= 'd0;
 	     r_tbr_tba <= 'd0;
 	     r_tbr_tt <= 'd0;
 `ifdef VERILATOR
 	     if(have_checkpoint() != 0)
 	       begin
-		  /* resume a checkpoint: PSR (S, PS, ET, EF, PIL, CWP), WIM, TBR */
+		  /* resume a checkpoint: PSR (S, PS, ET, EF, PIL), TBR */
 		  r_psr_s <= 1'((ckpt_sreg(0) >> 7) & 1);
 		  r_psr_ps <= 1'((ckpt_sreg(0) >> 6) & 1);
 		  r_psr_et <= 1'((ckpt_sreg(0) >> 5) & 1);
@@ -5362,9 +4994,6 @@ module core(clk,
 		  r_psr_ef <= 1'((ckpt_sreg(0) >> 12) & 1);
 `endif
 		  r_psr_pil <= 4'((ckpt_sreg(0) >> 8) & 15);
-		  r_arch_cwp <= `LG_NWINDOWS'(ckpt_sreg(0) & 31);
-		  r_dec_cwp <= `LG_NWINDOWS'(ckpt_sreg(0) & 31);
-		  r_wim <= `NWINDOWS'(ckpt_sreg(1));
 		  r_tbr_tba <= 20'(ckpt_sreg(2) >> 12);
 		  r_tbr_tt <= 8'((ckpt_sreg(2) >> 4) & 255);
 	       end
@@ -5377,61 +5006,50 @@ module core(clk,
 	     r_psr_et <= n_psr_et;
 	     r_psr_ef <= n_psr_ef;
 	     r_psr_pil <= n_psr_pil;
-	     r_arch_cwp <= n_arch_cwp;
-	     r_dec_cwp <= n_dec_cwp;
-	     r_wim <= n_wim;
 	     r_tbr_tba <= n_tbr_tba;
 	     r_tbr_tt <= n_tbr_tt;
 	  end
      end // always_ff@ (posedge clk)
 
-   decode_sparc dec0 (
-		      .s(r_psr_s),
-		      .et(r_psr_et),
-		      .ef(r_psr_ef),
-		      .cwp(r_dec_cwp),
-		      .wim(r_wim),
-		      .irq(w_irq),
-		      .irq_level(irl),
-		      .xflush(r_xflush_pend & (t_dec0_in_delay_slot == 1'b0)),
-		      .xflush_op(w_xflush_op),
-		      .iacc_exc(insn.tlb_miss | insn.bad_va),
-		      .iacc_mmu(insn.mmu),
-		      .iacc_err(1'b0),
-		      .insn(insn.data),
-		      .pc(insn.pc),
-		      .insn_pred(insn.pred),
-		      .bpu_idx(insn.bpu_idx),
-		      .insn_pred_target(insn.pred_target),
+   decode_ppc dec0 (
+		    .xer(32'd0),   /* no XER SO/OV/count writers yet */
+		    .irq(w_irq),
+		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
+		    .xflush_op(w_xflush_op),
+		    .iacc_exc(insn.tlb_miss | insn.bad_va),
+		    .iacc_mmu(insn.mmu),
+		    .iacc_err(1'b0),
+		    .insn(insn.data),
+		    .pc(insn.pc),
+		    .insn_pred(insn.pred),
+		    .bpu_idx(insn.bpu_idx),
+		    .insn_pred_target(insn.pred_target),
 `ifdef ENABLE_CYCLE_ACCOUNTING
-		      .fetch_cycle(insn.fetch_cycle),
+		    .fetch_cycle(insn.fetch_cycle),
 `endif
-		      .uop(t_dec_uop),
-		      .next_cwp(w_dec0_next_cwp));
+		    .uop(t_dec_uop),
+		    .uop_b(t_dec_uop_b),
+		    .crack(w_dec0_crack));
 
-   decode_sparc dec1 (
-		      .s(r_psr_s),
-		      .et(r_psr_et),
-		      .ef(r_psr_ef),
-		      .cwp(w_dec0_next_cwp),
-		      .wim(r_wim),
-		      .irq(w_irq),
-		      .irq_level(irl),
-		      .xflush(r_xflush_pend & (t_dec1_in_delay_slot == 1'b0)),
-		      .xflush_op(w_xflush_op),
-		      .iacc_exc(insn_two.tlb_miss | insn_two.bad_va),
-		      .iacc_mmu(insn_two.mmu),
-		      .iacc_err(1'b0),
-		      .insn(insn_two.data),
-		      .pc(insn_two.pc),
-		      .insn_pred(insn_two.pred),
-		      .bpu_idx(insn_two.bpu_idx),
-		      .insn_pred_target(insn_two.pred_target),
+   decode_ppc dec1 (
+		    .xer(32'd0),
+		    .irq(w_irq),
+		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
+		    .xflush_op(w_xflush_op),
+		    .iacc_exc(insn_two.tlb_miss | insn_two.bad_va),
+		    .iacc_mmu(insn_two.mmu),
+		    .iacc_err(1'b0),
+		    .insn(insn_two.data),
+		    .pc(insn_two.pc),
+		    .insn_pred(insn_two.pred),
+		    .bpu_idx(insn_two.bpu_idx),
+		    .insn_pred_target(insn_two.pred_target),
 `ifdef ENABLE_CYCLE_ACCOUNTING
-		      .fetch_cycle(insn_two.fetch_cycle),
+		    .fetch_cycle(insn_two.fetch_cycle),
 `endif
-		      .uop(t_dec_uop2),
-		      .next_cwp(w_dec1_next_cwp));
+		    .uop(t_dec_uop2),
+		    .uop_b(t_dec_uop2_b),
+		    .crack(w_dec1_crack));
 
 
    
@@ -5460,14 +5078,9 @@ module core(clk,
      end // always_ff@ (posedge clk)
 
    exec e (
-	   .win_spill_valid(t_wm_spill),
-	   .win_fill_valid(t_wm_fill),
-	   .win_preg(t_wm_preg),
-	   .win_bidx({r_wm_grp, r_wm_idx[3:0]}),
 	   .ldd_lo_done(w_ldd_lo_done),
 	   .ldd_lo_rob(w_ldd_lo_rob),
 	   .sparc_psr({8'h41, 4'd0, 6'd0, 1'b0, r_psr_ef, r_psr_pil, r_psr_s, r_psr_ps, r_psr_et, 5'd0}),
-	   .sparc_wim(32'(r_wim)),
 	   .sparc_tbr({r_tbr_tba, r_tbr_tt, 4'd0}),
 	   .retired_insns(r_pmu_retired),
 	   .dbg_exec_snap(w_dbg_exec_snap),
@@ -5619,7 +5232,7 @@ module core(clk,
 	t_uop2 = r_dq[r_dq_next_head_ptr[`LG_DQ_ENTRIES-1:0]];
 	
 	t_dq_push_uop = t_dec_uop;
-	t_dq_push_uop2 = t_dec_uop2;
+	t_dq_push_uop2 = w_dec0_crack ? t_dec_uop_b : t_dec_uop2;
 	if(t_clr_dq)
 	  begin
 	     n_dq_tail_ptr = 'd0;
@@ -5630,7 +5243,7 @@ module core(clk,
 	  end
 	else
 	  begin
-	     if(w_trap_push & r_nf_inj)
+	     if(w_nf_push)
 	       begin
 		  /* the queue is empty right after the NF skip's restart */
 		  t_push_dq_one = 1'b1;
@@ -5639,26 +5252,26 @@ module core(clk,
 		  n_dq_next_tail_ptr = r_dq_next_tail_ptr + 'd1;
 		  n_dq_cnt = n_dq_cnt + 'd1;
 	       end
-	     else if(w_trap_push)
+	     else if(insn_valid && w_dec0_crack && !t_dq_full && !t_dq_next_full && !r_oldest_first_pending && !w_dec_hold)
 	       begin
-		  /* the queue is empty right after the trap's restart */
+		  /* one cracked instruction: its two uops */
 		  t_push_dq_one = 1'b1;
 		  t_push_dq_two = 1'b1;
-		  t_dq_push_uop = w_trap_uop1;
-		  t_dq_push_uop2 = w_trap_uop2;
 		  n_dq_tail_ptr = r_dq_tail_ptr + 'd2;
 		  n_dq_next_tail_ptr = r_dq_next_tail_ptr + 'd2;
 		  n_dq_cnt = n_dq_cnt + 'd2;
 	       end
-	     else if(insn_valid && !t_dq_full && !(!t_dq_next_full && insn_valid_two) && !r_oldest_first_pending && !w_dec_hold)
+	     else if(insn_valid && !w_dec0_crack && !t_dq_full && !(!t_dq_next_full && insn_valid_two && !w_dec1_crack) &&
+		     !r_oldest_first_pending && !w_dec_hold)
 	       begin
-		  //push one instruction
+		  //push one instruction (a cracked second one waits)
 		  t_push_dq_one = 1'b1;
 		  n_dq_tail_ptr = r_dq_tail_ptr + 'd1;
 		  n_dq_next_tail_ptr = r_dq_next_tail_ptr + 'd1;
 		  n_dq_cnt = n_dq_cnt + 'd1;
 	       end
-	     else if(insn_valid && !t_dq_full && !t_dq_next_full && insn_valid_two && !r_oldest_first_pending && !w_dec_hold)
+	     else if(insn_valid && !w_dec0_crack && !t_dq_full && !t_dq_next_full && insn_valid_two && !w_dec1_crack &&
+		     !r_oldest_first_pending && !w_dec_hold)
 	       begin
 		  //push two instructions
 		  t_push_dq_one = 1'b1;
@@ -5667,12 +5280,6 @@ module core(clk,
 		  n_dq_next_tail_ptr = r_dq_next_tail_ptr + 'd2;
 		  n_dq_cnt = n_dq_cnt + 'd2;
 	       end
-	     
-	     /* window residency: an instruction that names a register of an absent
-	      * group is queued as a WMISS (the residency only changes in WMISS_SEQ,
-	      * which empties the queue) */
-	     t_dq_push_uop = wm_xform(t_dq_push_uop, r_grp_res);
-	     t_dq_push_uop2 = wm_xform(t_dq_push_uop2, r_grp_res);
 
 	     if(t_alloc && !t_alloc_two)
 	       begin

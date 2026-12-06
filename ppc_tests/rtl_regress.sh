@@ -1,0 +1,22 @@
+#!/bin/bash
+# rtl_regress.sh: build the bare-metal tests and run each on ooo_core with the
+# co-sim checker; every one must end "PASS: RTL and ISS halt in error mode".
+cd "$(dirname "$0")"
+B=build; mkdir -p $B
+CF="-target powerpc-unknown-linux-gnu -O2 -fno-pic -fno-pie -ffreestanding -fno-builtin -nostdlib -static -fuse-ld=lld -Wl,-Ttext=0x10000"
+for t in smoke br isa_rtl; do
+  clang -target powerpc-unknown-linux-gnu -c $t.S -o $B/$t.o && ld.lld -static -e _start -Ttext=0x10000 $B/$t.o -o $B/$t.elf || exit 1
+done
+for t in fib sort; do
+  clang $CF -DBARE $t.c -o $B/${t}_bare.elf || exit 1
+done
+rc=0
+for t in smoke br isa_rtl sort_bare fib_bare; do
+  timeout 1800 ../ooo_core -f $B/$t.elf > $B/$t.rtl 2>&1
+  if grep -q '^PASS' $B/$t.rtl; then
+    echo "PASS $t ($(grep -o 'instructions retired = [0-9]*, cycles = [0-9]*' $B/$t.rtl))"
+  else
+    echo "FAIL $t"; grep -E 'FAIL|does not match|DESYNC|no retire' $B/$t.rtl | head -3; rc=1
+  fi
+done
+exit $rc

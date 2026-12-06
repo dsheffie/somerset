@@ -1000,9 +1000,9 @@ endfunction
 	t_gb_target1 = t_gb_pc1 + t_gb_simm1;
 	/* a b<cond>,a (2) pairs only when predicted taken: predicted not taken, it
 	 * skips its slot, which the branch-alone path below does */
-	t_gb_ok1 = (t_first_branch == 'd1) && (t_insn_idx <= 2'd2) && !fq_full2 &&
-		   ((t_gb_pd1 == 4'd1) || ((t_gb_pd1 == 4'd2) && t_pred_vec[t_insn_idx + 2'd1]) ||
-		    (t_gb_pd1 == 4'd3) || (t_gb_pd1 == 4'd8));
+	/* somerset: no delay slots, so no [insn, branch] pair whose slot follows --
+	 * a taken branch is pushed alone and the target looked up next */
+	t_gb_ok1 = 1'b0;
 
 	t_branch_cnt = {2'd0, select_pd(t_jump_out, 'd0) != 4'd0} +
 		       {2'd0, select_pd(t_jump_out, 'd1) != 4'd0} +
@@ -1010,8 +1010,9 @@ endfunction
 		       {2'd0, select_pd(t_jump_out, 'd3) != 4'd0};
 	
 		
-	/* SPARC Bicc/FBfcc: the byte displacement sext(disp22)*4, from the branch's own pc */
-	t_simm = {{(`M_WIDTH-24){t_insn_data[21]}}, t_insn_data[21:0], 2'd0};
+	/* somerset PowerPC: b/bl's LI (opcode 18) or bc's BD, from the branch's own pc */
+	t_simm = (t_insn_data[31:26] == 6'd18) ? {{(`M_WIDTH-26){t_insn_data[25]}}, t_insn_data[25:2], 2'd0} :
+		 {{(`M_WIDTH-16){t_insn_data[15]}}, t_insn_data[15:2], 2'd0};
 	t_clear_fq = 1'b0;
 	t_push_insn = 1'b0;
 	t_push_insn2 = 1'b0;
@@ -1151,15 +1152,17 @@ endfunction
 		    t_cnt_acc = 1'b1;
 		    t_cnt_hit = 1'b1;
 		    t_update_spec_hist = (t_pd != 4'd0);
-		    if(t_pd == 4'd5 || t_pd == 4'd3)
+		    /* somerset: no delay slots.  Every predicted-taken case goes
+		     * straight to its target and drops the sequential read already
+		     * in flight (n_req = 0), as ba,a did on SPARC */
+		    if(t_pd == 4'd5)
 		      begin
+			 /* bl: pc + LI, pushes the return stack */
 			 t_is_cflow = 1'b1;
-			 n_delay_slot = 1'b1;
 			 t_take_br = 1'b1;
-			 t_is_call = (t_pd == 4'd5);
-			 //if(t_is_call) $display("predict jal at %x will return to %x",
-			 //r_cache_pc, r_cache_pc+'d8);
-			 n_pc = r_cache_pc + {t_insn_data[29:0], 2'd0};   /* call: pc + disp30*4 */
+			 t_is_call = 1'b1;
+			 n_pc = r_cache_pc + t_simm;
+			 n_req = 1'b0;
 		      end
 		    else if(t_pd == 4'd10)
 		      begin
@@ -1174,14 +1177,7 @@ endfunction
 			 n_pc = r_cache_pc + t_simm;
 			 n_req = 1'b0;
 		      end
-		    else if(t_pd == 4'd8)
-		      begin
-			 t_is_cflow = 1'b1;			 
-			 n_delay_slot = 1'b1;
-			 t_take_br = 1'b1;
-			 n_pc = r_cache_pc + t_simm;
-		      end
-		    else if(t_pd == 4'd2)
+		    else if(1'b0 && (t_pd == 4'd2))   /* somerset: not used (SPARC b<cond>,a) */
 		      begin
 			 /* b<cond>,a: predicted by the PHT like a=0 conditionals.  Taken:
 			  * the slot, then the target.  Not taken, the slot is annulled:
@@ -1203,7 +1199,7 @@ endfunction
 			      n_req = 1'b0;
 			   end
 		      end
-		    else if(t_pd == 4'd9)
+		    else if(1'b0 && (t_pd == 4'd9))   /* somerset: not used (MIPS REGIMM and-link) */
 		      begin
 			 /* REGIMM branch-and-link: rt 16 BLTZAL / 17 BGEZAL / 18 BLTZALL /
 			  * 19 BGEZALL.  The rs==$zero shortcut below means "this is the
@@ -1224,10 +1220,10 @@ endfunction
 		      end
 		    else if(t_pd == 4'd1 && t_pht_out[1])
 		      begin
-			 t_is_cflow = 1'b1;			 
-			 n_delay_slot = 1'b1;
+			 t_is_cflow = 1'b1;
 			 t_take_br = 1'b1;
 			 n_pc = r_cache_pc + t_simm;
+			 n_req = 1'b0;
 			 //if(t_insn_idx != 'd3 && !fq_full2)
 			 //begin
 			 //t_push_insn2 = 1'b1;
@@ -1239,17 +1235,17 @@ endfunction
 		      begin
 			 t_is_cflow = 1'b1;
 			 t_is_ret = 1'b1;
-			 n_delay_slot = 1'b1;
 			 t_take_br = 1'b1;
 			 n_pc = r_spec_return_stack[t_next_spec_rs_tos];
+			 n_req = 1'b0;
 		      end // if (t_pd == 4'd7)
 		    else if(t_pd == 4'd4 || t_pd == 4'd6)
 		      begin
-			 t_is_cflow = 1'b1;			 
-			 n_delay_slot = 1'b1;
+			 t_is_cflow = 1'b1;
 			 t_take_br = 1'b1;
 			 t_is_call = (t_pd == 4'd6);
 			 n_pc = t_itt_hit ? r_itt_out[`M_WIDTH-1:0] : r_btb_pc;
+			 n_req = 1'b0;
 			 //$display("predicted target for %x is %x", r_cache_pc, n_pc);			 
 		      end
 		    
@@ -1550,8 +1546,7 @@ endfunction
 	t_insn.pred_target = n_pc;
 	t_insn.pred = t_take_br;
 	t_insn.bpu_idx = r_bpu_idx;
-	t_insn.is_branch = (t_pd != 4'd0) && (t_pd != 4'd10) &&   /* a delay slot follows */
-			   !((t_pd == 4'd2) && !t_take_br);         /* (not a skipped b<cond>,a slot) */
+	t_insn.is_branch = 1'b0;   /* somerset: no delay slot ever follows */
 `ifdef	ENABLE_CYCLE_ACCOUNTING
 	t_insn.fetch_cycle = r_cycle;
 `endif
@@ -1569,8 +1564,7 @@ endfunction
 	 * predicted-taken grouping they can, and they then trained entry 0 -- 2.85
 	 * -> 18.8 mispredicts/kiloinsn. */
 	t_insn2.bpu_idx = r_bpu_idx;
-	t_insn2.is_branch = (select_pd(t_jump_out, t_insn_idx + 2'd1) != 4'd0) &&
-			    (select_pd(t_jump_out, t_insn_idx + 2'd1) != 4'd10);
+	t_insn2.is_branch = 1'b0;
 `ifdef	ENABLE_CYCLE_ACCOUNTING
 	t_insn2.fetch_cycle = r_cycle;
 `endif
@@ -2143,7 +2137,7 @@ endfunction
      begin
 	if(t_is_call)
 	  begin
-	     r_spec_return_stack[r_spec_rs_tos] <= r_cache_pc + 'd8;
+	     r_spec_return_stack[r_spec_rs_tos] <= r_cache_pc + 'd4;   /* somerset: LR = pc + 4 */
 	  end
 	else if(n_restart_ack)
 	  begin
@@ -2151,17 +2145,17 @@ endfunction
 	     /* the mispredicted call's own arch push lands this same cycle */
 	     if(retire_reg_valid && retire_valid && retired_call)
 	       begin
-		  r_spec_return_stack[r_arch_rs_tos] <= retire_reg_data + 'd8;
+		  r_spec_return_stack[r_arch_rs_tos] <= retire_reg_data;   /* LR */
 	       end
 	  end
      end // always_ff@ (posedge clk)
    
    always_ff@(posedge clk)
      begin
-	/* a SPARC call links its OWN pc (%o7); ret / retl go to %o7 + 8 */
+	/* somerset: the link (LR) is the return address itself */
 	if(retire_reg_valid && retire_valid && retired_call)
 	  begin
-	     r_arch_return_stack[r_arch_rs_tos] <= retire_reg_data + 'd8;
+	     r_arch_return_stack[r_arch_rs_tos] <= retire_reg_data;
 	  end
      end
    always_comb

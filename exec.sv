@@ -17,14 +17,9 @@ import "DPI-C" function void report_exec(input int int_valid,
 `endif
 
 module exec(clk, 
-	    win_spill_valid,
-	    win_fill_valid,
-	    win_preg,
-	    win_bidx,
 	    ldd_lo_done,
 	    ldd_lo_rob,
 	    sparc_psr,
-	    sparc_wim,
 	    sparc_tbr,
 	    retired_insns,
 	    reset,
@@ -98,10 +93,9 @@ module exec(clk,
 	    );
    input logic clk;
    input logic reset;
-   /* SPARC committed state for rdpsr/rdwim/rdtbr (core.sv): the PSR with its icc
+   /* SPARC committed state for rdpsr/rdtbr (core.sv): the PSR with its icc
     * and CWP fields zero -- icc comes from the flags register, CWP from the uop */
    input logic [31:0] sparc_psr;
-   input logic [31:0] sparc_wim;
    input logic [31:0] sparc_tbr;
    /* the PMU's retired-instruction count (core.sv), read by S_RDASR with r_cycle */
    input logic [63:0] retired_insns;
@@ -190,13 +184,6 @@ module exec(clk,
     * a block parks it with a code; a wakeup makes it issuable again */
    input logic 			     mem_rsp_valid;
    input logic 			     mem_rsp_lsu_hold;
-   /* core.sv WMISS_SEQ: move one register of a window group between the PRF and
-    * the backing RF (spill: PRF[win_preg] -> backing[win_bidx]; fill: the
-    * reverse).  Only while the machine is drained. */
-   input logic 			     win_spill_valid;
-   input logic 			     win_fill_valid;
-   input logic [`LG_PRF_ENTRIES-1:0] win_preg;
-   input logic [6:0] 		     win_bidx;
    input logic [`LG_MEM_SCHED_ENTRIES-1:0] mem_rsp_lsu_idx;
    input logic 			     mem_blk_valid;
    input 			     blk_code_t mem_blk_code;
@@ -996,6 +983,7 @@ module exec(clk,
 `ifdef VERILATOR
    /* checkpoint resume: icc, Y and the FSR come from the harness at reset (top.cc) */
    import "DPI-C" function int have_checkpoint();
+   import "DPI-C" function void flag_prf_wr(input int ptr, input int data);
    import "DPI-C" function int ckpt_sreg(input int id);
 `endif
    logic [3:0] 			   t_icc_out;
@@ -1520,7 +1508,8 @@ module exec(clk,
    mul #(.W(`M_WIDTH)) m(
 			 .clk(clk),
 			 .reset(reset),
-			 .is_signed((int_uop.op == S_SMUL) || (int_uop.op == S_SMULCC)),
+			 .is_signed((int_uop.op == S_SMUL) || (int_uop.op == S_SMULCC) ||
+				    (int_uop.op == P_MULLW) || (int_uop.op == P_MULHW)),
 			 .go(t_start_mul&r_start_int),
 			 .src_A(t_srcA),
 			 .src_B(w_s_op2),
@@ -1530,6 +1519,7 @@ module exec(clk,
 			 .dst_val_in(int_uop.dst_valid),
 			 .cc_in(int_uop.flags_dst_valid),
 			 .icc_ptr_in(int_uop.icc_dst),
+			 .hi_in((int_uop.op == P_MULHW) || (int_uop.op == P_MULHWU)),
 			 .y(t_mul_result),
 			 .complete(t_mul_complete),
 			 .rob_ptr_out(t_rob_ptr_out),
@@ -1538,7 +1528,8 @@ module exec(clk,
 			 .dst_ptr_out(w_mul_dst),
 			 .dst_val_out(w_mul_dst_val),
 			 .cc_out(w_mul_cc),
-			 .icc_ptr_out(w_mul_icc_dst)
+			 .icc_ptr_out(w_mul_icc_dst),
+			 .hi_out(w_mul_hi)
 	 );
 
    /* ---- SPARC multiply / divide writeback ----
@@ -1551,6 +1542,12 @@ module exec(clk,
    logic [`LG_ICC_PRF_ENTRIES-1:0] r_div_icc_dst;
    wire [`LG_ICC_PRF_ENTRIES-1:0] w_mul_icc_dst;
    logic 		       r_div_dst_val, r_div_cc, r_div_signed, r_div_min_m1;
+   wire 		       w_mul_hi;
+   /* somerset divw/divwu: the dividend's high word is rA's sign (or 0), not Y */
+   wire 		       w_div_ppc = (int_uop.op == P_DIVW) | (int_uop.op == P_DIVWU);
+   wire [31:0] 		       w_div_hi = !w_div_ppc ? t_src_hilo :
+			       (int_uop.op == P_DIVW) ? {32{t_srcA[31]}} : 32'd0;
+   logic 		       r_div_ppc;
    always_ff@(posedge clk)
      begin
 	if(t_start_div)
@@ -1560,15 +1557,19 @@ module exec(clk,
 	     r_div_cc <= int_uop.flags_dst_valid;
 	     r_div_icc_dst <= int_uop.icc_dst;
 	     r_div_signed <= t_signed_div;
-	     /* INT64_MIN / -1: the only quotient past int64 (interpret.cc) */
-	     r_div_min_m1 <= ({t_src_hilo, t_srcA[31:0]} == 64'h8000000000000000) &&
+	     r_div_ppc <= w_div_ppc;
+	     /* INT64_MIN / -1: the only quotient past int64 (interpret.cc); divw:
+	      * INT_MIN / -1 */
+	     r_div_min_m1 <= (w_div_ppc ? ({w_div_hi, t_srcA[31:0]} == 64'hffffffff80000000) :
+			      ({t_src_hilo, t_srcA[31:0]} == 64'h8000000000000000)) &&
 			     (w_s_op2 == 32'hffffffff);
 	  end
      end // always_ff@ (posedge clk)
    wire [63:0] w_div_q = w_div_y[63:0];
    wire        w_div_ovf = r_div_signed ? (r_div_min_m1 | (w_div_q[63:31] != {33{w_div_q[63]}})) :
 		 (w_div_q[63:32] != 32'd0);
-   wire [31:0] w_div_rd = !w_div_ovf ? w_div_q[31:0] :
+   wire [31:0] w_div_rd = r_div_ppc ? (r_div_min_m1 ? 32'd0 : w_div_q[31:0]) :   /* divw: undefined -> 0 */
+		 !w_div_ovf ? w_div_q[31:0] :
 		 !r_div_signed ? 32'hffffffff :
 		 (r_div_min_m1 | !w_div_q[63]) ? 32'h7fffffff :
 		 32'h80000000;
@@ -1582,7 +1583,8 @@ module exec(clk,
      begin
 	t_iwb = (r_start_int & t_wr_int_prf) | w_mul_wb | w_div_wb;
 	t_iwb_dst = w_mul_wb ? w_mul_dst : w_div_wb ? r_div_dst : int_uop.dst;
-	t_iwb_data = w_mul_wb ? t_mul_result[`M_WIDTH-1:0] : w_div_wb ? w_div_rd : t_result;
+	t_iwb_data = w_mul_wb ? (w_mul_hi ? `M_WIDTH'(t_mul_result[63:32]) : t_mul_result[`M_WIDTH-1:0]) :
+		     w_div_wb ? w_div_rd : t_result;
 	t_iwb_flags = w_mul_wb ? w_mul_cc : w_div_wb ? r_div_cc : int_uop.flags_dst_valid;
 	t_iwb_icc_dst = w_mul_wb ? w_mul_icc_dst : w_div_wb ? r_div_icc_dst : int_uop.icc_dst;
 	t_iwb_icc = w_mul_wb ? {t_mul_result[31], (t_mul_result[31:0] == 32'd0), 2'b00} :
@@ -1624,7 +1626,7 @@ module exec(clk,
        .wb_slot_used(t_hilo_prf_ptr_val_out | r_start_int),
        .is_32b(1'b0),
        /* {Y, rs1} by operand 2, sign- or zero-extended */
-       .srcA({t_src_hilo, t_srcA[31:0]}),
+       .srcA({w_div_hi, t_srcA[31:0]}),
        .srcB(t_signed_div ? {{32{w_s_op2[31]}}, w_s_op2} : {32'd0, w_s_op2}),
        .rob_ptr_in(int_uop.rob_ptr),
        .hilo_prf_ptr_in(int_uop.hilo_dst),
@@ -1883,10 +1885,6 @@ module exec(clk,
 	if(t_iwb)
 	  begin
 	     n_prf_inflight[t_iwb_dst] = 1'b0;
-	  end
-	if(r_wfl_valid)
-	  begin
-	     n_prf_inflight[r_wfl_preg] = 1'b0;   /* a window fill */
 	  end
      end // always_comb
 
@@ -2550,6 +2548,67 @@ module exec(clk,
    wire [31:0] w_s_branch_target = r_int_pc[31:0] + {r_int_jmp_imm[15:0], int_uop.imm};
    wire [31:0] w_s_pc8 = r_int_pc[31:0] + 32'd8;
 
+   /* ---- somerset PowerPC datapath (the P_* ops, uop.vh) ---- */
+   wire [31:0] w_p_imm = {r_int_jmp_imm[15:0], int_uop.imm};
+   /* add/subtract with carry: (~)srcA + operand 2 + cin */
+   wire        w_p_inv = (int_uop.op == P_SUBF) | (int_uop.op == P_SUBFC) | (int_uop.op == P_SUBFE);
+   wire        w_p_cin = ((int_uop.op == P_SUBF) | (int_uop.op == P_SUBFC)) ? 1'b1 :
+		 ((int_uop.op == P_ADDE) | (int_uop.op == P_SUBFE)) ? w_s_icc[0] : 1'b0;
+   wire [32:0] w_p_sum = {1'b0, (w_p_inv ? ~t_srcA[31:0] : t_srcA[31:0])} + {1'b0, w_s_op2} + {32'd0, w_p_cin};
+   /* shifts: the amount is operand 2's low six bits */
+   wire [5:0]  w_p_sh = w_s_op2[5:0];
+   wire [31:0] w_p_sraw = 32'($signed(t_srcA[31:0]) >>> w_p_sh[4:0]);
+   wire [31:0] w_p_sraw_lost = t_srcA[31:0] & ~(32'hffffffff << w_p_sh[4:0]);
+   /* rotate and mask: imm = {sh, mb, me}; rlwnm takes sh from operand 2 */
+   wire [4:0]  w_p_rot_n = (int_uop.op == P_RLWINM && int_uop.srcB_valid) ? w_s_op2[4:0] : int_uop.imm[14:10];
+   wire [4:0]  w_p_mb = int_uop.imm[9:5];
+   wire [4:0]  w_p_me = int_uop.imm[4:0];
+   wire [63:0] w_p_rot2 = {t_srcA[31:0], t_srcA[31:0]} << w_p_rot_n;
+   wire [31:0] w_p_rot = w_p_rot2[63:32];
+   wire [31:0] w_p_mask_a = 32'hffffffff >> w_p_mb;
+   wire [31:0] w_p_mask_b = 32'hffffffff << (5'd31 - w_p_me);
+   wire [31:0] w_p_mask = (w_p_mb <= w_p_me) ? (w_p_mask_a & w_p_mask_b) : (w_p_mask_a | w_p_mask_b);
+   /* compares: the CR field {LT, GT, EQ, SO} */
+   wire        w_p_slt = $signed(t_srcA[31:0]) < $signed(w_s_op2);
+   wire        w_p_sgt = $signed(t_srcA[31:0]) > $signed(w_s_op2);
+   wire        w_p_ult = t_srcA[31:0] < w_s_op2;
+   wire        w_p_ugt = t_srcA[31:0] > w_s_op2;
+   wire        w_p_eq = (t_srcA[31:0] == w_s_op2);
+   /* cntlzw */
+   logic [5:0] t_p_clz;
+   always_comb
+     begin
+	t_p_clz = 6'd32;
+	for(integer k = 0; k < 32; k = k + 1)
+	  begin
+	     if(t_srcA[k])
+	       begin
+		  t_p_clz = 6'(31 - k);
+	       end
+	  end
+     end // always_comb
+   /* CR logical, one field (bit i of a field is field[3 - i]): imm = {op, ba, bb, bt} */
+   wire [2:0]  w_p_crop = int_uop.imm[8:6];
+   wire        w_p_cra = w_s_icc[2'd3 - int_uop.imm[5:4]];
+   wire        w_p_crb = w_s_icc[2'd3 - int_uop.imm[3:2]];
+   wire        w_p_crr = (w_p_crop == 3'd0) ? (w_p_cra & w_p_crb) :
+		 (w_p_crop == 3'd1) ? (w_p_cra | w_p_crb) :
+		 (w_p_crop == 3'd2) ? (w_p_cra ^ w_p_crb) :
+		 (w_p_crop == 3'd3) ? !(w_p_cra & w_p_crb) :
+		 (w_p_crop == 3'd4) ? !(w_p_cra | w_p_crb) :
+		 (w_p_crop == 3'd5) ? !(w_p_cra ^ w_p_crb) :
+		 (w_p_crop == 3'd6) ? (w_p_cra & !w_p_crb) :
+		 (w_p_cra | !w_p_crb);
+   wire [3:0]  w_p_crbit = 4'b1000 >> int_uop.imm[1:0];
+   /* branches: BO[4:1] in cond -- [3] ignore the CR bit, [2] its taken value,
+    * [1] do not decrement CTR, [0] taken on CTR == 0 */
+   wire [31:0] w_p_ctr = t_srcA[31:0] - 32'd1;
+   wire        w_p_cr_ok = int_uop.cond[3] | (w_s_icc[2'd3 - int_uop.ppc[`PPC_BI]] == int_uop.cond[2]);
+   wire        w_p_ctr_ok = int_uop.cond[1] | ((w_p_ctr != 32'd0) ^ int_uop.cond[0]);
+   wire [31:0] w_p_pc4 = r_int_pc[31:0] + 32'd4;
+   wire [31:0] w_p_target = (int_uop.ppc[`PPC_AA] ? 32'd0 : r_int_pc[31:0]) + w_p_imm;
+   wire [31:0] w_p_reg_target = {t_srcA[31:2], 2'b00};
+
    /* Bicc / Ticc condition on {N, Z, V, C} (interpret.cc eval_icc) */
    function automatic logic eval_icc(input logic [3:0] c, input logic [3:0] icc);
       logic r;
@@ -2793,17 +2852,9 @@ module exec(clk,
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
-	  S_SETHI, TRAP_L1, TRAP_L2:
+	  S_SETHI:
 	    begin
 	       t_result = `M_WIDTH'({r_int_jmp_imm[15:0], int_uop.imm});
-	       t_wr_int_prf = int_uop.dst_valid;
-	       t_alu_valid = 1'b1;
-	    end
-	  S_SAVE, S_RESTORE:
-	    begin
-	       /* rs1 + operand 2 in the old window, into rd in the new one (decode
-		* already named rd in the new window and checked WIM) */
-	       t_result = `M_WIDTH'(w_s_add[31:0]);
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
@@ -2864,12 +2915,6 @@ module exec(clk,
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
-	  S_RDWIM:
-	    begin
-	       t_result = `M_WIDTH'(sparc_wim);
-	       t_wr_int_prf = int_uop.dst_valid;
-	       t_alu_valid = 1'b1;
-	    end
 	  S_RDASR:
 	    begin
 	       /* the PMU, as rv64core's RDCYCLE/RDINSTRET: read when it executes */
@@ -2892,14 +2937,117 @@ module exec(clk,
 		* data).  WRPSR's icc also lands in its flags register. */
 	       t_result = `M_WIDTH'(t_srcA[31:0] ^ w_s_op2);
 	       t_icc_out = t_result[23:20];
-	       /* WRPSR with CWP >= NWINDOWS: illegal_instruction (tt 0x02) */
-	       t_trap = (int_uop.op == S_WRPSR) & (t_result[4:0] >= `NWINDOWS);
-	       t_fault = t_trap;
-	       if(t_trap)
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  /* ---- somerset PowerPC ---- */
+	  P_SUBF, P_ADDC, P_ADDE, P_SUBFC, P_SUBFE:
+	    begin
+	       t_result = `M_WIDTH'(w_p_sum[31:0]);
+	       t_icc_out = {3'd0, w_p_sum[32]};   /* CA (the flag writers only) */
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_NAND, P_NOR, P_SLW, P_SRW, P_CNTLZW, P_EXTSB, P_EXTSH, P_RLWINM, P_RLWIMI, P_REC:
+	    begin
+	       case(int_uop.op)
+		 P_NAND: t_result = `M_WIDTH'(~(t_srcA[31:0] & w_s_op2));
+		 P_NOR: t_result = `M_WIDTH'(~(t_srcA[31:0] | w_s_op2));
+		 P_SLW: t_result = w_p_sh[5] ? 'd0 : `M_WIDTH'(t_srcA[31:0] << w_p_sh[4:0]);
+		 P_SRW: t_result = w_p_sh[5] ? 'd0 : `M_WIDTH'(t_srcA[31:0] >> w_p_sh[4:0]);
+		 P_CNTLZW: t_result = `M_WIDTH'(t_p_clz);
+		 P_EXTSB: t_result = `M_WIDTH'({{24{t_srcA[7]}}, t_srcA[7:0]});
+		 P_EXTSH: t_result = `M_WIDTH'({{16{t_srcA[15]}}, t_srcA[15:0]});
+		 P_RLWINM: t_result = `M_WIDTH'(w_p_rot & w_p_mask);
+		 P_RLWIMI: t_result = `M_WIDTH'((w_p_rot & w_p_mask) | (w_s_op2 & ~w_p_mask));
+		 default: t_result = `M_WIDTH'(t_srcA[31:0]);   /* P_REC: CR0 below */
+	       endcase
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_SRAW:
+	    begin
+	       t_result = w_p_sh[5] ? `M_WIDTH'({32{t_srcA[31]}}) : `M_WIDTH'(w_p_sraw);
+	       /* CA: a negative source shifted 1s out */
+	       t_icc_out = {3'd0, t_srcA[31] & (w_p_sh[5] | (w_p_sraw_lost != 32'd0))};
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_CMP, P_CMPL:
+	    begin
+	       t_icc_out = (int_uop.op == P_CMP) ? {w_p_slt, w_p_sgt, w_p_eq, int_uop.ppc[`PPC_SO]} :
+			   {w_p_ult, w_p_ugt, w_p_eq, int_uop.ppc[`PPC_SO]};
+	       t_result = 'd0;
+	       t_wr_int_prf = int_uop.dst_valid;   /* the flag rides the dummy register's write */
+	       t_alu_valid = 1'b1;
+	    end
+	  P_CRLOG:
+	    begin
+	       t_icc_out = w_p_crr ? (w_s_icc | w_p_crbit) : (w_s_icc & ~w_p_crbit);
+	       t_result = 'd0;
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_MTCRF1:
+	    begin
+	       /* imm[15] (mcrf): the flag source; else field imm[2:0] of srcA */
+	       t_icc_out = int_uop.imm[15] ? w_s_icc : 4'(t_srcA[31:0] >> (5'd28 - {int_uop.imm[2:0], 2'b00}));
+	       t_result = 'd0;
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_MFXER:
+	    begin
+	       t_result = `M_WIDTH'(w_p_imm | {2'b00, w_s_icc[0], 29'd0});
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_MULLW, P_MULHW, P_MULHWU:
+	    begin
+	       /* rd at the multiplier's completion (t_iwb; mulhw* take the high word) */
+	       t_start_mul = r_start_int & !ds_done;
+	    end
+	  P_DIVW, P_DIVWU:
+	    begin
+	       /* x / 0 is undefined: 0 here, no divide (interpret.cc) */
+	       if(w_s_op2 == 32'd0)
 		 begin
-		    t_result = `M_WIDTH'(8'h02);
+		    t_result = 'd0;
+		    t_wr_int_prf = int_uop.dst_valid;
+		    t_alu_valid = 1'b1;
 		 end
-	       t_wr_int_prf = int_uop.dst_valid & !t_trap;
+	       else
+		 begin
+		    t_signed_div = (int_uop.op == P_DIVW);
+		    t_start_div = r_start_int & !ds_done;
+		 end
+	    end
+	  P_B:
+	    begin
+	       t_take_br = 1'b1;
+	       t_mispred_br = !int_uop.br_pred;
+	       t_pc = `M_WIDTH'(w_p_target);
+	       t_result = `M_WIDTH'(w_p_pc4);   /* LR */
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_BC:
+	    begin
+	       t_take_br = w_p_ctr_ok & w_p_cr_ok;
+	       t_mispred_br = (int_uop.br_pred != t_take_br);
+	       t_pc = `M_WIDTH'(t_take_br ? w_p_target : w_p_pc4);
+	       /* the decremented CTR, or (bcl) LR */
+	       t_result = int_uop.cond[1] ? `M_WIDTH'(w_p_pc4) : `M_WIDTH'(w_p_ctr);
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_BCLR, P_BCCTR:
+	    begin
+	       t_take_br = w_p_cr_ok;
+	       t_pc = `M_WIDTH'(t_take_br ? w_p_reg_target : w_p_pc4);
+	       t_mispred_br = int_uop.br_pred ? (t_pc != int_uop.pred_target) : t_take_br;
+	       t_result = `M_WIDTH'(w_p_pc4);   /* LR */
+	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
 	  S_FLUSH:
@@ -2928,7 +3076,12 @@ module exec(clk,
 	       t_alu_valid = 1'b1;
 	    end
 	endcase // case (int_uop.op)
-
+	/* somerset record form: the flag result is CR0 of the int result */
+	if(int_uop.ppc[`PPC_REC])
+	  begin
+	     t_icc_out = {t_result[31], !t_result[31] && (t_result[31:0] != 32'd0), (t_result[31:0] == 32'd0),
+			  int_uop.ppc[`PPC_SO]};
+	  end
 	
      end // always_comb
 
@@ -3781,11 +3934,6 @@ module exec(clk,
 	       begin
 		  r_prf_zero[mem_rsp_dst_ptr] <= (w_mem_rsp_int_data == 'd0);
 	       end
-	     /* a window fill (core.sv WMISS_SEQ) writes the PRF too */
-	     if(r_wfl_valid)
-	       begin
-		  r_prf_zero[r_wfl_preg] <= (r_wfl_data == 'd0);
-	       end
 	  end
      end // always_ff@ (posedge clk)
 `endif
@@ -3809,6 +3957,10 @@ module exec(clk,
 	else if(t_iwb && t_iwb_flags)
 	  begin
 	     r_icc_prf[t_iwb_icc_dst] <= t_iwb_icc;
+`ifdef VERILATOR
+	     /* somerset: the co-sim checker's mirror of the flag registers */
+	     flag_prf_wr(32'(t_iwb_icc_dst), 32'(t_iwb_icc));
+`endif
 	  end
      end // always_ff@ (posedge clk)
 
@@ -3842,66 +3994,23 @@ module exec(clk,
 	  end
      end
 
-   /* backing RF of the non-resident window groups (core.sv WMISS_SEQ): flat arch
-    * register 8 + i at entry i.  1R/1W.  A spill reads the PRF through the
-    * store-data port (rdptr3, idle while drained) and writes the next cycle; a
-    * fill reads here and writes the PRF through the ALU port the next cycle. */
-   logic [`M_WIDTH-1:0] r_wbk[127:0];
-   logic 		r_wsp_valid, r_wfl_valid;
-   logic [6:0] 		r_wsp_bidx;
-   logic [`LG_PRF_ENTRIES-1:0] r_wfl_preg;
-   logic [`M_WIDTH-1:0] r_wfl_data;
-`ifdef VERILATOR
-   import "DPI-C" function longint loadgpr(input int regid);
-   logic [6:0] 		r_wbk_seed;
-`endif
-   always_ff@(posedge clk)
-     begin
-	r_wsp_valid <= reset ? 1'b0 : win_spill_valid;
-	r_wfl_valid <= reset ? 1'b0 : win_fill_valid;
-	r_wsp_bidx <= win_bidx;
-	r_wfl_preg <= win_preg;
-	r_wfl_data <= r_wbk[win_bidx];
-`ifdef VERILATOR
-	/* at reset: the checkpoint's window registers (or 0), one per cycle (the
-	 * harness holds reset for at least 128 cycles) */
-	r_wbk_seed <= reset ? (r_wbk_seed + 7'd1) : 7'd0;
-	if(reset)
-	  begin
-	     r_wbk[r_wbk_seed] <= `M_WIDTH'(loadgpr(32'd8 + 32'(r_wbk_seed)));
-	  end
-	else
-`endif
-	if(r_wsp_valid)
-	  begin
-	     r_wbk[r_wsp_bidx] <= w_mem_srcB;
-	  end
-     end
-`ifdef VERILATOR
-   always_ff@(negedge clk)
-     begin
-	if(!reset && r_wfl_valid && t_iwb)
-	  $display("[WMISS] window fill and an ALU writeback share the PRF's ALU port");
-     end
-`endif
-
    rf4r2w #(.WIDTH(`M_WIDTH), .LG_DEPTH(`LG_PRF_ENTRIES))
    intprf (.clk(clk),
 	   .reset(reset),
 	   .rdptr0(t_picked_uop.srcA),
 	   .rdptr1(t_picked_uop.srcB),
 	   .rdptr2(t_picked_mem_uop.srcA),
-	   .rdptr3(win_spill_valid ? win_preg : t_sd_src),
+	   .rdptr3(t_sd_src),
 `ifdef ENABLE_INT_SRCC
 	   .rdptr4(t_picked_mem_uop.srcC),
 `else
 	   .rdptr4('d0),
 `endif
-	   .wrptr0(r_wfl_valid ? r_wfl_preg : t_iwb_dst),
+	   .wrptr0(t_iwb_dst),
 	   .wrptr1(mem_rsp_dst_ptr),
-	   .wen0(t_iwb | r_wfl_valid),
+	   .wen0(t_iwb),
 	   .wen1(mem_rsp_dst_valid & ~mem_rsp_fp_dst),
-	   .wr0(r_wfl_valid ? r_wfl_data : t_iwb_data),
+	   .wr0(t_iwb_data),
 	   .wr1(w_mem_rsp_int_data),
 	   .rd0(w_srcA),
 	   .rd1(w_srcB),
@@ -4031,7 +4140,9 @@ module exec(clk,
 	     complete_bundle_1.overflow <= 1'b0;
 	     complete_bundle_1.trap <= 1'b0;
 	     /* {Y, rd}: the core reports data[63:32] as Y (retire_y_data) */
-	     complete_bundle_1.data <= t_mul_complete ? `MEM_WIDTH'(t_mul_result) : `MEM_WIDTH'(w_div_rd);
+	     /* somerset mulhw/mulhwu: the high word is the result (the checker's retire value) */
+	     complete_bundle_1.data <= t_mul_complete ? (w_mul_hi ? `MEM_WIDTH'(t_mul_result[63:32]) : `MEM_WIDTH'(t_mul_result)) :
+				       `MEM_WIDTH'(w_div_rd);
 	     complete_bundle_1.fwd_sel <= 2'b00;
 	     complete_bundle_1.fwd_selB <= 2'b00;
 	     complete_bundle_1.srcB_val <= 32'd0;
@@ -4127,11 +4238,6 @@ module exec(clk,
 		  r_vchk_shadow[mem_rsp_dst_ptr] <= w_mem_rsp_int_data;
 		  r_vchk_valid[mem_rsp_dst_ptr]  <= 1'b1;
 	       end
-	     if(r_wfl_valid)
-	       begin
-		  r_vchk_shadow[r_wfl_preg] <= r_wfl_data;   /* a window fill */
-		  r_vchk_valid[r_wfl_preg]  <= 1'b1;
-	       end
 
 	     if(w_vchk_read & (t_srcA != t_vchk_expect))
 	       begin
@@ -4197,11 +4303,6 @@ module exec(clk,
 	     if(uq_push_two && uq_uop_two.dst_valid)
 	       begin
 		  r_rd_seen[uq_uop_two.dst] <= 1'b0;
-	       end
-	     /* a window fill (core.sv WMISS_SEQ) gives the physreg a new value too */
-	     if(r_wfl_valid)
-	       begin
-		  r_rd_seen[r_wfl_preg] <= 1'b0;
 	       end
 
 	     if(w_rda_valid)
