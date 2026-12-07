@@ -697,9 +697,8 @@ module core(clk,
    /* somerset: one entry per flag register (uop.vh FLAG_*: CR0..CR7, CA) */
    localparam N_FLAG_REGS = 9;
    /* the flag retire RAT for exec's serializing ops (in-place committed
-    * flags), and exec's committed XER (SO, OV, byte count) for decode */
+    * flags) */
    wire [N_FLAG_REGS*`LG_ICC_PRF_ENTRIES-1:0] w_flag_rrat;
-   wire [31:0] 			       w_xer;
    generate
       for(genvar k = 0; k < N_FLAG_REGS; k = k + 1)
 	begin : flag_rrat_pack
@@ -3987,7 +3986,6 @@ module core(clk,
 `endif
 
    decode_ppc dec0 (
-		    .xer(w_xer),
 		    .irq(1'b0),   /* no interrupts yet */
 		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
 		    .xflush_op(w_xflush_op),
@@ -4008,7 +4006,6 @@ module core(clk,
 		    .multi(w_dec0_multi));
 
    decode_ppc dec1 (
-		    .xer(w_xer),
 		    .irq(1'b0),   /* no interrupts yet */
 		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
 		    .xflush_op(w_xflush_op),
@@ -4058,7 +4055,6 @@ module core(clk,
 `endif
 	   .ds_done(r_ds_done),
 	   .flag_rrat(w_flag_rrat),
-	   .xer(w_xer),
 	   .restart_complete(t_restart_complete),
 	   .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	   .head_of_rob_ptr(head_of_rob_ptr),

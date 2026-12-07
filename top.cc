@@ -20,20 +20,16 @@ static state_t *s = nullptr;
 static state_t *ss = nullptr;
 
 /* ---- checker mirrors of the registers that do not leave through the retire
- * ports: the flag registers (CR fields, CA: exec.sv flag_prf_wr, core.sv
+ * ports: the flag registers (CR fields, XER {SO, OV, CA}: exec.sv flag_prf_wr, core.sv
  * flag_rrat_wr) and the FP registers (fp_regfile.sv, core.sv) ---- */
 static uint32_t g_flag_prf[64] = {0};
 static uint32_t g_flag_rrat[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
-static uint32_t g_xer = 0;   /* exec.sv r_xer (xer_wr): XER without CA */
 static uint64_t g_rtl_fp_prf[1024] = {0};
 static uint32_t g_rtl_fp_rrat[32] = {0};
 
 extern "C" {
   void flag_prf_wr(int ptr, int data) {
     g_flag_prf[ptr & 63] = static_cast<uint32_t>(data);
-  }
-  void xer_wr(int data) {
-    g_xer = static_cast<uint32_t>(data);
   }
   void flag_rrat_wr(int arch, int preg) {
     if(arch >= 0 and arch < 9) {
@@ -94,8 +90,11 @@ static void sync_flags(state_t *st) {
   for(uint32_t f = 0; f < 8; f++) {
     st->r[AR_CR0 + f] = g_flag_prf[g_flag_rrat[f] & 63] & 0xf;
   }
-  st->r[AR_CA] = g_flag_prf[g_flag_rrat[8] & 63] & 1;
-  st->r[AR_XER] = g_xer;
+  /* flag register 8 = XER {SO, OV, CA, 0}; the byte count is the integer
+   * register AR_XER itself (mtxer's retire writes it) */
+  const uint32_t xf = g_flag_prf[g_flag_rrat[8] & 63];
+  st->r[AR_CA] = (xf >> 1) & 1;
+  st->r[AR_XER] = (st->r[AR_XER] & XER_BC_MASK) | ((xf & 8) ? XER_SO : 0) | ((xf & 4) ? XER_OV : 0);
 }
 
 static uint32_t perform_word_load(state_t *st, uint32_t addr, uint16_t m) {

@@ -37,18 +37,24 @@ destination (as icc).  Entries grow from 16 to 32 (9 are always committed).
 * crXXX/mcrf whose fields fit one source (ba, bb, bt in one field, or mcrf)
   -> flag src + flag dst.  Anything wider -> serializing slow path.
 
-### XER SO/OV/BC: not renamed
-Every writer of SO/OV/BC (the OE=1 forms, mtxer, mcrxr) is serializing and
-writes a committed core flop r_xer in place.  Decode takes r_xer as an input
-(like the SPARC PSR bits): record forms and compares get SO as a constant,
-lswx/stswx the byte count.  mfxer = r_xer constant | the CA flag source.
+### XER: renamed (2026-12-06)
+Flag register 8 is XER {SO, OV, CA, 0} (FLAG_XER; XER's bit order, so mcrxr
+is a copy).  Every XER writer reads it for the bits it keeps: CA writers pass
+SO/OV through, the OE=1 ALU forms set OV and OR it into SO (CA passed through
+unless they write it).  Compares and record forms take SO from it as their
+flag source (a record form's flag source rides srcC like any other).  The byte
+count is the integer arch register 42: mtxer writes it (and FLAG_XER from
+rS[31:29]), mfxer reads it plus FLAG_XER.  mcrxr cracks: CRn = FLAG_XER (as
+mcrf), then FLAG_XER = 0.  Only mullwo/divwo/divwuo still serialize (OV and
+CR0 written in place when the unit completes; divide by 0 at execute).
+lswx/stswx (later) drain the machine and read the committed byte count.
 
 ### Serializing slow path (committed state in place)
 A serializing op is alone in the machine (core.sv: allocates only into an
 empty ROB, the front end restarts after it), so the alloc RATs equal the
 retire RATs and it may read and write the committed flag registers in place
 through the retire RAT: mfcr, multi-field mtcrf, multi-field CR logical ops,
-mcrxr, mtxer, the OE=1 forms.
+and mullwo/divwo/divwuo (the other XER writers are renamed, above).
 
 ### Cracking (slot 0 only)
 decode may split one instruction into two uops; core pushes both DQ slots from
@@ -131,7 +137,13 @@ forwarding/disambiguation stay word-granular and a page split gets two
 translations.  ppc_tests/misld.S.
 Known gap: snoop replay (core.sv r_ld_line) records only the line of the
 half last issued, so a DMA snoop to the first half's line between the halves
-is not caught.  Stores still trap when misaligned.
+is not caught.  Stores still trap when misaligned.  A fault on either half
+(once the MMU is on) needs fault-ordering work (user, 2026-12-06).
+
+## Renamed XER (2026-12-06)
+See "XER: renamed" above.  ppc_tests/xer.S (OE/carry/compare/record mix with
+random mtxer/mcrxr and SO-dependent branches); rtl_regress.sh 9 tests.  The
+committed r_xer, decode's xer input and the xer_wr DPI are gone.
 
 ## Deferred (user, 2026-12-06)
 Misaligned and cache-line-crossing accesses: still trap (as the SPARC LSU did)

@@ -8,19 +8,19 @@
  *
  * Architectural indices (interpret.hh arch_reg): 0 the zero register (the
  * "(rA|0)" operand), GPR n = 1 + n, LR 43, CTR 44.  The CR fields and XER[CA]
- * are flag registers (fsrc/fdst 0..7, 8).  XER's SO/OV/byte count are not
- * renamed: their writers serialize, and decode takes the committed value.
+ * are flag registers (fsrc/fdst 0..7); flag register 8 is XER's {SO, OV, CA, 0}
+ * (FLAG_XER), so every CA writer, OE=1 form, compare and record form reads it
+ * (SO, and the bits it keeps) as its flag source.  XER's byte count is the
+ * integer arch register 42 (mtxer writes it, mfxer reads it).
  *
  * The case arms only set the t_* shape below; uop and uop_b are assembled from
  * it at the end.
  *
- * First cut: anything not handled here (FP, the OE=1 forms, load/store
- * multiple and string, lwarx/stwcx., byte-reversed accesses, dcbz, mfcr,
+ * First cut: anything not handled here (FP, string ops, lwarx/stwcx., byte-reversed accesses, dcbz, mfcr,
  * multi-field mtcrf and CR ops, tw/twi, sc, decrementing bclr, bcl with a
  * decrement) is op II: with PSR.ET = 0 the core halts in error mode at it. */
 
 module decode_ppc(
-		  xer,
 		  irq,
 		  xflush,
 		  xflush_op,
@@ -39,7 +39,6 @@ module decode_ppc(
 		  uop_b,
 		  crack,
 		  multi);
-   input logic [31:0]		xer;   /* committed XER without CA: SO 31, OV 30, byte count 6:0 */
    input logic			irq;
    input logic			xflush;
    input opcode_t		xflush_op;
@@ -64,6 +63,7 @@ module decode_ppc(
    localparam LGP = `LG_PRF_ENTRIES;
    localparam logic [LGP-1:0] AR_LR = 'd43;
    localparam logic [LGP-1:0] AR_CTR = 'd44;
+   localparam logic [LGP-1:0] AR_XER = 'd42;   /* XER's byte count */
 
    generate
       if((1 << `LG_PRF_ENTRIES) < 48)
@@ -82,7 +82,6 @@ module decode_ppc(
    wire [8:0]			xo9 = insn[9:1];
    wire [2:0]			crfd = insn[25:23];
    wire [2:0]			crfs = insn[20:18];
-   wire				so = xer[31];
 
    /* GPR n's architectural index */
    wire [LGP-1:0]		w_rd = {{(LGP-5){1'b0}}, rd} + 'd1;
@@ -98,6 +97,8 @@ module decode_ppc(
    /* update forms: rA != 0, and a load's rA != rD */
    wire				w_upd_ok_ld = (ra != 5'd0) & (ra != rd);
    wire				w_upd_ok_st = (ra != 5'd0);
+   /* mullw divw divwu: the XO forms on the multiplier / divider */
+   wire				w_xo_mdu = (xo9 == 9'd235) | (xo9 == 9'd491) | (xo9 == 9'd459);
 
    /* the CR logical ops' 3-bit code (P_CRLOG imm[8:6]) */
    logic [2:0]			t_crlog_code;
@@ -148,6 +149,7 @@ module decode_ppc(
    logic			t_b_srcB_v;
    logic [31:0]			t_b_imm32;
    logic			t_b_rec;
+   logic			t_b_fdst_v;   /* uop_b writes FLAG_XER (mcrxr's clear) */
 
    always_comb
      begin
@@ -184,6 +186,7 @@ module decode_ppc(
 	t_b_srcB_v = 1'b0;
 	t_b_imm32 = 32'd0;
 	t_b_rec = 1'b0;
+	t_b_fdst_v = 1'b0;
 
 	if(irq)
 	  begin
@@ -226,8 +229,10 @@ module decode_ppc(
 		    t_imm32 = w_simm;
 		    t_dst = w_rd;
 		    t_dst_v = 1'b1;
+		    t_fsrc_v = 1'b1;
+		    t_fsrc = `FLAG_XER;
 		    t_fdst_v = 1'b1;
-		    t_fdst = `FLAG_CA;
+		    t_fdst = `FLAG_XER;
 		 end
 	       6'd10, 6'd11: /* cmpli cmpi (L must be 0) */
 		 begin
@@ -239,9 +244,10 @@ module decode_ppc(
 			 t_srcA_v = 1'b1;
 			 t_imm32 = opcd[0] ? w_simm : w_uimm;
 			 t_dst_v = 1'b1;   /* the flag writer's dummy register */
+			 t_fsrc_v = 1'b1;   /* SO */
+			 t_fsrc = `FLAG_XER;
 			 t_fdst_v = 1'b1;
 			 t_fdst = {1'b0, crfd};
-			 t_ppc[`PPC_SO] = so;
 		      end
 		 end
 	       6'd12, 6'd13: /* addic addic. */
@@ -253,8 +259,10 @@ module decode_ppc(
 		    t_imm32 = w_simm;
 		    t_dst = w_rd;
 		    t_dst_v = 1'b1;
+		    t_fsrc_v = 1'b1;
+		    t_fsrc = `FLAG_XER;
 		    t_fdst_v = 1'b1;
-		    t_fdst = `FLAG_CA;
+		    t_fdst = `FLAG_XER;
 		    if(opcd[0])
 		      begin
 			 t_crack = 1'b1;
@@ -417,7 +425,8 @@ module decode_ppc(
 		 begin
 		    case(xo9)
 		      /* XO-form arithmetic.  OE = 1 (not mulhw/mulhwu, which have none):
-		       * serializing, OV/SO and CA/CR0 written in place by exec */
+		       * renamed through FLAG_XER in the ALU; mullwo/divwo/divwuo
+		       * serialize and write OV/SO (and CR0) in place at completion */
 		      9'd266, 9'd40, 9'd104, 9'd10, 9'd8, 9'd138, 9'd136, 9'd202, 9'd234, 9'd200, 9'd232,
 		      9'd235, 9'd75, 9'd11, 9'd491, 9'd459:
 			begin
@@ -460,21 +469,19 @@ module decode_ppc(
 				     t_srcB_v = 1'b0;
 				     t_imm32 = 32'hffffffff;
 				  end
-				/* CA writers and readers */
+				/* XER writers (CA, or OV/SO): read it for the bits they keep */
 				t_fdst_v = (xo9 == 9'd10) | (xo9 == 9'd8) | (xo9 == 9'd138) | (xo9 == 9'd136) |
-					   (xo9 == 9'd202) | (xo9 == 9'd234) | (xo9 == 9'd200) | (xo9 == 9'd232);
-				t_fdst = `FLAG_CA;
-				t_fsrc_v = (xo9 == 9'd138) | (xo9 == 9'd136) | (xo9 == 9'd202) | (xo9 == 9'd234) |
-					   (xo9 == 9'd200) | (xo9 == 9'd232);
-				t_fsrc = `FLAG_CA;
-				if(oe)
+					   (xo9 == 9'd202) | (xo9 == 9'd234) | (xo9 == 9'd200) | (xo9 == 9'd232) |
+					   (oe & !w_xo_mdu);
+				t_fdst = `FLAG_XER;
+				t_fsrc_v = t_fdst_v;
+				t_fsrc = `FLAG_XER;
+				t_ppc[`PPC_OE] = oe;
+				if(oe && w_xo_mdu)
 				  begin
 				     t_ser = 1'b1;
-				     t_ppc[`PPC_OE] = 1'b1;
 				     t_ppc[`PPC_RC] = rc;
 				     t_rec = 1'b0;
-				     t_fdst_v = 1'b0;
-				     t_fsrc_v = 1'b0;
 				  end
 			     end
 			end
@@ -492,9 +499,10 @@ module decode_ppc(
 				       t_srcB = w_rb;
 				       t_srcB_v = 1'b1;
 				       t_dst_v = 1'b1;
+				       t_fsrc_v = 1'b1;   /* SO */
+				       t_fsrc = `FLAG_XER;
 				       t_fdst_v = 1'b1;
 				       t_fdst = {1'b0, crfd};
-				       t_ppc[`PPC_SO] = so;
 				    end
 			       end
 			     /* logical and shifts: rS in the rd field, the result in rA */
@@ -532,7 +540,9 @@ module decode_ppc(
 				       t_imm32 = {27'd0, rb};
 				    end
 				  t_fdst_v = (xo == 10'd792) | (xo == 10'd824);
-				  t_fdst = `FLAG_CA;
+				  t_fdst = `FLAG_XER;
+				  t_fsrc_v = t_fdst_v;
+				  t_fsrc = `FLAG_XER;
 			       end
 			     10'd19: /* mfcr: serializing, the committed fields */
 			       begin
@@ -542,12 +552,19 @@ module decode_ppc(
 				  t_dst = w_rd;
 				  t_dst_v = 1'b1;
 			       end
-			     10'd512: /* mcrxr: serializing */
+			     10'd512: /* mcrxr: CRn = XER {SO, OV, CA, 0} (as mcrf), then XER flags = 0 */
 			       begin
-				  t_op = P_MCRXR;
+				  t_op = P_MTCRF1;
 				  t_int = 1'b1;
-				  t_ser = 1'b1;
-				  t_imm32 = {29'd0, crfd};
+				  t_imm32 = 32'h8000;
+				  t_dst_v = 1'b1;
+				  t_fsrc_v = 1'b1;
+				  t_fsrc = `FLAG_XER;
+				  t_fdst_v = 1'b1;
+				  t_fdst = {1'b0, crfd};
+				  t_crack = 1'b1;
+				  t_b_op = P_MTCRF1;   /* field 0 of the zero register */
+				  t_b_fdst_v = 1'b1;
 			       end
 			     10'd144: /* mtcrf: one field renamed; several serialize */
 			       begin
@@ -588,22 +605,26 @@ module decode_ppc(
 				    begin
 				       t_op = P_MFXER;
 				       t_int = 1'b1;
-				       t_imm32 = xer & 32'hc000007f;
+				       t_srcA = AR_XER;
+				       t_srcA_v = 1'b1;
 				       t_dst = w_rd;
 				       t_dst_v = 1'b1;
 				       t_fsrc_v = 1'b1;
-				       t_fsrc = `FLAG_CA;
+				       t_fsrc = `FLAG_XER;
 				    end
 			       end
-			     10'd467: /* mtspr: LR, CTR; XER serializes */
+			     10'd467: /* mtspr: XER, LR, CTR */
 			       begin
 				  if(w_spr == 10'd1)
 				    begin
 				       t_op = P_MTXER;
 				       t_int = 1'b1;
-				       t_ser = 1'b1;
 				       t_srcA = w_rd;
 				       t_srcA_v = 1'b1;
+				       t_dst = AR_XER;
+				       t_dst_v = 1'b1;
+				       t_fdst_v = 1'b1;
+				       t_fdst = `FLAG_XER;
 				    end
 				  else if((w_spr == 10'd8) || (w_spr == 10'd9))
 				    begin
@@ -802,19 +823,16 @@ module decode_ppc(
 	uop.srcB = t_srcB;
 	uop.srcB_valid = t_srcB_v;
 	uop.srcC = t_srcC;
-	uop.srcC_valid = t_srcC_v | t_fsrc_v;   /* a flag reader rides srcC (as icc) */
+	/* a flag reader rides srcC (as icc); a record form reads XER for SO */
+	uop.srcC_valid = t_srcC_v | t_fsrc_v | t_rec;
 	uop.dst = t_dst;
 	uop.dst_valid = t_dst_v | t_fdst_v | t_rec;   /* a flag writer keeps a dst */
-	uop.flags_src_valid = t_fsrc_v;
-	uop.fsrc = t_fsrc;
+	uop.flags_src_valid = t_fsrc_v | t_rec;
+	uop.fsrc = t_rec ? `FLAG_XER : t_fsrc;
 	uop.flags_dst_valid = t_fdst_v | t_rec;
 	uop.fdst = t_rec ? 4'd0 : t_fdst;
 	uop.ppc = t_ppc;
 	uop.ppc[`PPC_REC] = t_rec;
-	if(t_rec)
-	  begin
-	     uop.ppc[`PPC_SO] = so;
-	  end
 	uop.cond = t_cond;
 	uop.imm = t_imm32[15:0];
 	uop.jmp_imm = w_imm_hi;
@@ -852,12 +870,14 @@ module decode_ppc(
 	uop_b.srcA_valid = 1'b1;
 	uop_b.srcB = t_b_srcB;
 	uop_b.srcB_valid = t_b_srcB_v;
+	uop_b.srcC_valid = t_b_rec;   /* P_REC: SO from FLAG_XER */
+	uop_b.flags_src_valid = t_b_rec;
+	uop_b.fsrc = `FLAG_XER;
 	uop_b.dst = t_b_dst;
 	uop_b.dst_valid = 1'b1;
-	uop_b.flags_dst_valid = t_b_rec;
-	uop_b.fdst = 4'd0;
+	uop_b.flags_dst_valid = t_b_rec | t_b_fdst_v;
+	uop_b.fdst = t_b_fdst_v ? `FLAG_XER : 4'd0;
 	uop_b.ppc[`PPC_REC] = t_b_rec;
-	uop_b.ppc[`PPC_SO] = so;
 	uop_b.imm = t_b_imm32[15:0];
 	uop_b.jmp_imm = w_b_imm_hi;
 	uop_b.pc = pc;
