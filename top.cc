@@ -5,8 +5,8 @@
  * s = the architectural state the RTL's retire stream writes back (and the
  * memory image the RTL's memory port serves); ss = the checker ISS
  * (interpret.cc), stepped once per retired instruction.  The run ends when the
- * RTL halts in error mode (a trap with PSR.ET = 0: `sc', an illegal or not-yet-
- * implemented instruction); the ISS must halt at the same pc with the same
+ * RTL halts in error mode (any fault: `sc', an illegal or not-yet-implemented
+ * instruction); the ISS must halt at the same pc with the same
  * memory.  The SPARC testbench (devices, checkpoints, snoop storms) is in
  * superdupersparc's top.cc. */
 
@@ -43,19 +43,13 @@ extern "C" {
     g_rtl_fp_rrat[arch & 31] = static_cast<uint32_t>(preg);
   }
 
-  /* no checkpoints: every register starts at 0 on both sides */
-  int have_checkpoint(void) { return 0; }
-  int have_ckpt_t(void) { return 0; }
-  long long loadgpr(int) { return 0; }
+  /* no checkpoints: every register starts at 0 on both sides (fp_regfile.sv) */
   long long loadfpr(int) { return 0; }
-  long long loadprf(int, int) { return 0; }
-  int ckpt_sreg(int) { return 0; }
   /* the SRMMU control register the RTL resets to: MBus mode, data cache on
    * (DE), MMU-off accesses cacheable (AC) -- the RTL caches only with them */
   int mmu_preload(int regid) { return (regid == 0) ? 0x8900 : 0; }
   void mmu_set_ref(long long, int) {}
   void tlb_fill(int, int, int, int, int, int, int) {}
-  void rtl_sregs(int, int) {}
   void l1i_fill_chk(long long, int, int, int, int, int, int) {}
 
   /* debug / perf hooks the RTL calls: nothing to do here yet */
@@ -214,7 +208,6 @@ int main(int argc, char **argv) {
   globals::cycle = 0;
   tb->single_step = 0;
   tb->step = 0;
-  tb->irl = 0;
   const double t0 = timestamp();
 
   while(!Verilated::gotFinish() && (globals::cycle < max_cycle) && (insns_retired < max_icnt)) {

@@ -16,19 +16,10 @@ typedef struct packed {
    logic       is_bus_err;   /* the memory response came back bad: DBE (cause 7) */
    logic       is_ret;
    logic       is_call;
-   logic       is_irq;
    logic       is_store;
    logic       valid_dst;
-   logic       valid_hilo_dst;
    logic       valid_fp_dst;   /* dst is an FP physical reg (free into the FP free list at retire) */
-   logic       valid_fcr_dst;  /* dst is an FCR (FP cond-code) physical reg; pdst/old_pdst hold the FCR ptr */
-   logic       has_delay_slot;
-   logic       has_nullifying_delay_slot;
-   logic       annul_skip;   /* uop.vh: a b<cond>,a whose slot fetch skipped */
-   logic       in_delay_slot;
-   logic       dcti;   /* a CTI in another CTI's delay slot: retires as a mispredict (core.sv) */
    logic       valid_flags_dst;   /* SPARC: writes icc (icc_pdst, the icc rename) */
-   logic       valid_dst2;        /* SPARC ldd: pdst2 is rd+1 (arch ldst+1) */
    logic [(`LG_PRF_ENTRIES-1):0] ldst;   /* int: the flat windowed arch index */
 
    /* Renamed srcA pointer + its architectural name, captured at ALLOC.  With pdst
@@ -45,11 +36,6 @@ typedef struct packed {
    logic [(`LG_ICC_PRF_ENTRIES-1):0] old_icc_pdst;   /* the icc RAT's previous version */
    logic [3:0] fdst;     /* somerset: the flag register icc_pdst maps (uop.vh FLAG_*) */
    logic crack0;         /* somerset: uop0 of a cracked instruction (no architectural retirement) */
-   logic [(`LG_PRF_ENTRIES-1):0] pdst2;
-   logic [(`LG_PRF_ENTRIES-1):0] old_pdst2;
-   /* SPARC Y (the HILO rename), its own fields: a multiply writes rd AND Y */
-   logic [(`LG_HILO_PRF_ENTRIES-1):0] hilo_pdst;
-   logic [(`LG_HILO_PRF_ENTRIES-1):0] old_hilo_pdst;
    logic [(`M_WIDTH-1):0] 	 pc;
    logic [(`M_WIDTH-1):0] 	 target_pc;
    logic 			 is_br;
@@ -100,19 +86,10 @@ typedef struct packed {
 typedef struct packed {
    logic is_ret;
    logic is_call;
-   logic is_irq;
    logic is_store;
    logic valid_dst;
-   logic valid_hilo_dst;
    logic valid_fp_dst;
-   logic valid_fcr_dst;
-   logic has_delay_slot;
-   logic has_nullifying_delay_slot;
-   logic annul_skip;
-   logic in_delay_slot;
-   logic dcti;
    logic valid_flags_dst;
-   logic valid_dst2;
    logic [(`LG_PRF_ENTRIES-1):0] ldst;
    logic [(`LG_PRF_ENTRIES-1):0] srcA_ptr;
    logic [(`LG_PRF_ENTRIES-1):0] srcA_arch;
@@ -122,10 +99,6 @@ typedef struct packed {
    logic [(`LG_ICC_PRF_ENTRIES-1):0] old_icc_pdst;
    logic [3:0] fdst;
    logic crack0;
-   logic [(`LG_PRF_ENTRIES-1):0] pdst2;
-   logic [(`LG_PRF_ENTRIES-1):0] old_pdst2;
-   logic [(`LG_HILO_PRF_ENTRIES-1):0] hilo_pdst;
-   logic [(`LG_HILO_PRF_ENTRIES-1):0] old_hilo_pdst;
    logic [(`M_WIDTH-1):0] pc;
    logic is_br;
    logic is_indirect;

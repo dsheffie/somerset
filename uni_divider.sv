@@ -43,14 +43,12 @@ module uni_divider(clk,
 		   srcB,
 		   is_32b,
 		   rob_ptr_in,
-		   hilo_prf_ptr_in,
 		   is_signed_div,
 		   start_div,
 		   start_div_next,
 		   fp_start_next,
 		   y,
 		   rob_ptr_out,
-		   hilo_prf_ptr_out,
 		   ready,
 		   div_ok,
 		   complete,
@@ -92,7 +90,6 @@ module uni_divider(clk,
    input logic [W-1:0] srcB;
    input logic	       is_32b;
    input logic [`LG_ROB_ENTRIES-1:0] rob_ptr_in;
-   input logic [`LG_HILO_PRF_ENTRIES-1:0] hilo_prf_ptr_in;
    input logic 	      is_signed_div;
    input logic 	      start_div;
    /* div_ok: `ready` one cycle early, as a FLOP, so the core's ALU select does not see
@@ -105,7 +102,6 @@ module uni_divider(clk,
    input logic 	      fp_start_next;
    output logic [W2-1:0] y;
    output logic [`LG_ROB_ENTRIES-1:0] rob_ptr_out;
-   output logic [`LG_HILO_PRF_ENTRIES-1:0] hilo_prf_ptr_out;
    output logic        ready;
    output logic        div_ok;
    output logic        complete;
@@ -163,7 +159,6 @@ module uni_divider(clk,
    logic [`LG_ROB_ENTRIES-1:0] 	     r_rob_ptr, n_rob_ptr;
 
    /* ---- integer metadata ---- */
-   logic [`LG_HILO_PRF_ENTRIES-1:0]  r_hilo_prf_ptr, n_hilo_prf_ptr;
    logic 			     r_is_signed, n_is_signed;
    logic 			     r_sign, n_sign;
    logic 			     r_rem_sign, n_rem_sign;
@@ -379,7 +374,6 @@ module uni_divider(clk,
 	r_is_fp <= n_is_fp;
 	r_is_sqrt <= n_is_sqrt;
 	r_rob_ptr <= n_rob_ptr;
-	r_hilo_prf_ptr <= n_hilo_prf_ptr;
 	r_is_signed <= n_is_signed;
 	r_sign <= n_sign;
 	r_rem_sign <= n_rem_sign;
@@ -415,7 +409,6 @@ module uni_divider(clk,
 	n_is_fp = r_is_fp;
 	n_is_sqrt = r_is_sqrt;
 	n_rob_ptr = r_rob_ptr;
-	n_hilo_prf_ptr = r_hilo_prf_ptr;
 	n_is_signed = r_is_signed;
 	n_sign = r_sign;
 	n_rem_sign = r_rem_sign;
@@ -444,7 +437,6 @@ module uni_divider(clk,
 	complete = 1'b0;
 	fp_complete = 1'b0;
 	rob_ptr_out = r_rob_ptr;
-	hilo_prf_ptr_out = r_hilo_prf_ptr;
 	fp_rob_ptr_out = r_rob_ptr;
 	fp_dst_ptr_out = r_fp_dst;
 	y = {r_rem[W-1:0], r_q};		/* {HI = remainder, LO = quotient} */
@@ -460,7 +452,6 @@ module uni_divider(clk,
 		    n_is_fp = 1'b0;
 		    n_is_sqrt = 1'b0;
 		    n_rob_ptr = rob_ptr_in;
-		    n_hilo_prf_ptr = hilo_prf_ptr_in;
 		    n_is_signed = is_signed_div;
 		    n_is_32b = is_32b;
 		    n_sign = t_extA[W-1] ^ t_extB[W-1];

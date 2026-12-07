@@ -48,11 +48,6 @@ module core(clk,
 	    fml_robwr_badv,
 	    fml_robwr_act,
 `endif
-`ifdef FORMAL_RETIRE_PORTS
-	    fml_ret_bad,
-	    fml_ret_act,
-	    fml_ret_badv,
-`endif
 	    single_step,
 	    pmu_sel,
 	    pmu_value,
@@ -67,9 +62,6 @@ module core(clk,
 	    reset,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
-	    head_of_rob_has_delay_slot,
-	    next_head_of_rob_ptr,
-	    head_of_rob_ds_committable,
 	    resume,
 	    memq_empty,
 	    drain_ds_complete,
@@ -107,8 +99,6 @@ module core(clk,
 	    took_branch,
 	    branch_bpu_idx,
 	    restart_pc,
-	    restart_npc,
-	    restart_npc_valid,
 	    restart_src_pc,
 	    restart_src_is_indirect,
 	    restart_valid,
@@ -138,23 +128,14 @@ module core(clk,
 	    retire_reg_two_ptr,
 	    retire_reg_two_data,
 	    retire_reg_two_valid,
-	    retire_y_valid,
-	    retire_y_data,
 	    retire_fp_reg_ptr,
 	    retire_fp_reg_data,
 	    retire_fp_reg_valid,
 	    retire_fp_reg_two_ptr,
 	    retire_fp_reg_two_data,
 	    retire_fp_reg_two_valid,
-	    retire_fcr_reg_ptr,
-	    retire_fcr_reg_data,
-	    retire_fcr_reg_valid,
-	    retire_fcr_reg_two_ptr,
-	    retire_fcr_reg_two_data,
-	    retire_fcr_reg_two_valid,
 	    retire_valid,
 	    retire_two_valid,
-	    retire_delay_slot,
 	    retire_pc,
 	    retire_two_pc,
 `ifdef VERILATOR
@@ -171,10 +152,6 @@ module core(clk,
 	    retired_rob_ptr_two,
 	    
 	    got_break,
-	    irl,
-	    trap_taken,
-	    trap_taken_tt,
-	    trap_taken_pc,
 	    got_ud,
 	    got_bad_addr,
 	    core_state,
@@ -197,7 +174,6 @@ module core(clk,
 	    dbg_trace_index,
 	    dbg_trace_data,
 	    dbg_trace_wptr,
-	    mmu_ctrl_nf,
 	    mmu_fault_valid,
 	    mmu_fault,
 	    mmu_fault_va,
@@ -210,9 +186,6 @@ module core(clk,
    
    output logic head_of_rob_ptr_valid;
    output logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
-   output logic			      head_of_rob_has_delay_slot;
-   output logic [`LG_ROB_ENTRIES-1:0] next_head_of_rob_ptr;
-   output logic			      head_of_rob_ds_committable;
    input logic resume;
    input logic single_step;
    /* HW_TOPDOWN counter select / value (registered; see the counter bank) */
@@ -277,10 +250,6 @@ module core(clk,
    
    
    output logic [(`M_WIDTH-1):0] restart_pc;
-   /* SPARC jmpl;rett: the restart is into a delay slot -- after the one
-    * instruction at restart_pc, fetch continues at restart_npc (the rett target) */
-   output logic [(`M_WIDTH-1):0] restart_npc;
-   output logic 		 restart_npc_valid;
    output logic [(`M_WIDTH-1):0] restart_src_pc;
    output logic 		 restart_src_is_indirect;
    output logic 		 restart_valid;
@@ -322,31 +291,21 @@ module core(clk,
    output logic [`LG_PRF_ENTRIES-1:0] 	  retire_reg_two_ptr;
    output logic [`M_WIDTH-1:0]		  retire_reg_two_data;
    output logic 			  retire_reg_two_valid;
-   /* SPARC Y (the HILO rename), for the co-sim: ROB data[63:32] of a Y writer */
-   output logic 			  retire_y_valid;
-   output logic [31:0]			  retire_y_data;
-   /* FP and FCR architectural writes, for the co-sim.  retire_reg_valid tests
+   /* FP architectural writes, for the co-sim.  retire_reg_valid tests
     * only valid_dst, so an FP register write was invisible to the checker --
     * every FP value bug stayed silent until it leaked through an mfc1/swc1.
     * rob_entry_t.data already carries the FP result (complete_bundle_2 writes
-    * it), and for a compare data[7:0] is the condition-code vector. */
+    * it). */
    output logic [4:0] 		  retire_fp_reg_ptr;
    output logic [`FP_WIDTH-1:0] 	  retire_fp_reg_data;
    output logic 		  retire_fp_reg_valid;
    output logic [4:0] 		  retire_fp_reg_two_ptr;
    output logic [`FP_WIDTH-1:0] 	  retire_fp_reg_two_data;
    output logic 		  retire_fp_reg_two_valid;
-   output logic [4:0] 		  retire_fcr_reg_ptr;
-   output logic [`M_WIDTH-1:0] 	  retire_fcr_reg_data;
-   output logic 		  retire_fcr_reg_valid;
-   output logic [4:0] 		  retire_fcr_reg_two_ptr;
-   output logic [`M_WIDTH-1:0] 	  retire_fcr_reg_two_data;
-   output logic 		  retire_fcr_reg_two_valid;
    
    output logic 			  retire_valid;
    output logic 			  retire_two_valid;
    
-   output logic 			  retire_delay_slot;
    
    output logic [(`M_WIDTH-1):0] 	  retire_pc;
    output logic [(`M_WIDTH-1):0] 	  retire_two_pc;
@@ -373,13 +332,6 @@ module core(clk,
    
    
    output logic 			  got_break;
-   /* the external interrupt request level (sun4m interrupt controller), 0 = none */
-   input logic [3:0] 			  irl;
-   /* a trap was taken this cycle (tt, the trapped pc): the harness steps the
-    * checker into an interrupt with it */
-   output logic 			  trap_taken;
-   output logic [7:0] 			  trap_taken_tt;
-   output logic [31:0] 			  trap_taken_pc;
    output logic 			  got_ud;
    output logic 			  got_bad_addr;
    output logic [`LG_ROB_ENTRIES:0] 	  inflight;
@@ -407,9 +359,6 @@ module core(clk,
    input logic [19:0] dbg_trace_index;
    output logic [31:0] 			  dbg_trace_data;
    output logic [15:0] 			  dbg_trace_wptr;
-   /* MCR.NF (mmu.sv): a data-access fault is recorded but not trapped -- the
-    * faulting instruction is skipped (w_nf_skip) */
-   input logic 				  mmu_ctrl_nf;
    /* a trap on an SRMMU fault: the walker records it in its fault status and
     * address registers */
    output logic 			  mmu_fault_valid;
@@ -417,8 +366,8 @@ module core(clk,
    output logic [31:0] 			  mmu_fault_va;
    /* a dtlb walk is pending: BLK_TLB loads/stores wait it out in the LSU */
    input logic 				  tlb_busy;
-   /* PSR.S, committed: the L1I's ASI (0x8/0x9) for the itlb's permission check
-    * (it changes only at a trap or a serializing rett/wrpsr, both restart fetch) */
+   /* the L1I's supervisor bit for the itlb's permission check (ASI 0x8/0x9):
+    * 0 = user, as decode_ppc's data accesses (ASI 0xa).  Becomes !MSR[PR]. */
    output logic 			  psr_s;
 
    /* the trapping instruction's pc (error-mode halt reports it as epc) */
@@ -443,8 +392,6 @@ module core(clk,
    localparam ROB_ENTRIES = `ROB_ENTRIES;
    localparam ROB_POW2 = (ROB_ENTRIES == N_ROB_ENTRIES);
    localparam N_UQ_ENTRIES = (1<<`LG_UQ_ENTRIES);
-   localparam N_HILO_ENTRIES = (1<<`LG_HILO_PRF_ENTRIES);
-   localparam N_FCR_ENTRIES = (1<<`LG_FCR_PRF_ENTRIES);
 
    localparam N_DQ_ENTRIES = (1<<`LG_DQ_ENTRIES);
    localparam HI_EBITS = `M_WIDTH-32;
@@ -517,27 +464,14 @@ module core(clk,
       mrob_entry_t r;
       r.is_ret = e.is_ret;
       r.is_call = e.is_call;
-      r.is_irq = e.is_irq;
       r.is_store = e.is_store;
       r.valid_dst = e.valid_dst;
-      r.valid_hilo_dst = e.valid_hilo_dst;
       r.valid_fp_dst = e.valid_fp_dst;
-      r.valid_fcr_dst = e.valid_fcr_dst;
-      r.has_delay_slot = e.has_delay_slot;
-      r.has_nullifying_delay_slot = e.has_nullifying_delay_slot;
-      r.annul_skip = e.annul_skip;
-      r.in_delay_slot = e.in_delay_slot;
-      r.dcti = e.dcti;
       r.valid_flags_dst = e.valid_flags_dst;
       r.icc_pdst = e.icc_pdst;
       r.old_icc_pdst = e.old_icc_pdst;
       r.fdst = e.fdst;
       r.crack0 = e.crack0;
-      r.valid_dst2 = e.valid_dst2;
-      r.pdst2 = e.pdst2;
-      r.old_pdst2 = e.old_pdst2;
-      r.hilo_pdst = e.hilo_pdst;
-      r.old_hilo_pdst = e.old_hilo_pdst;
       r.ldst = e.ldst;
       r.srcA_ptr = e.srcA_ptr;
       r.srcA_arch = e.srcA_arch;
@@ -589,10 +523,7 @@ module core(clk,
 
    function automatic rob_entry_t rob_merge(input mrob_entry_t m, input crob_entry_t c);
       rob_entry_t r;
-      /* a DCTI couple's second CTI retires as a mispredict, always: the front
-       * end does not follow a couple (after the CTI's slot it falls through),
-       * so a restart from the CTI's own outcome is the only safe way on */
-      r.faulted = c.faulted | m.dcti;
+      r.faulted = c.faulted;
       r.is_ii = c.is_ii;
       r.is_fpe = c.is_fpe;
       r.fp_set_flags = c.fp_set_flags;
@@ -603,27 +534,14 @@ module core(clk,
       r.is_bus_err = c.is_bus_err;
       r.is_ret = m.is_ret;
       r.is_call = m.is_call;
-      r.is_irq = m.is_irq;
       r.is_store = m.is_store;
       r.valid_dst = m.valid_dst;
-      r.valid_hilo_dst = m.valid_hilo_dst;
       r.valid_fp_dst = m.valid_fp_dst;
-      r.valid_fcr_dst = m.valid_fcr_dst;
-      r.has_delay_slot = m.has_delay_slot;
-      r.has_nullifying_delay_slot = m.has_nullifying_delay_slot;
-      r.annul_skip = m.annul_skip;
-      r.in_delay_slot = m.in_delay_slot;
-      r.dcti = m.dcti;
       r.valid_flags_dst = m.valid_flags_dst;
       r.icc_pdst = m.icc_pdst;
       r.old_icc_pdst = m.old_icc_pdst;
       r.fdst = m.fdst;
       r.crack0 = m.crack0;
-      r.valid_dst2 = m.valid_dst2;
-      r.pdst2 = m.pdst2;
-      r.old_pdst2 = m.old_pdst2;
-      r.hilo_pdst = m.hilo_pdst;
-      r.old_hilo_pdst = m.old_hilo_pdst;
       r.ldst = m.ldst;
       r.srcA_ptr = m.srcA_ptr;
       r.srcA_arch = m.srcA_arch;
@@ -694,13 +612,13 @@ module core(clk,
    wire [1:0] 				  w_exec_color_pending;
    /* the color the next restart flips TO must have nothing left in flight (1-bit
     * color: a straggler from two restarts ago would otherwise alias as live) */
-/* debug knob RESTART_MIN_CYC=N: never leave DRAIN/EXCEPTION_DRAIN in fewer than N
+/* debug knob RESTART_MIN_CYC=N: never leave DRAIN in fewer than N
  * cycles (tests for completions that trail a flush by a few pipeline stages) */
 `ifdef RESTART_MIN_CYC
    logic [7:0] r_drain_age;
    always_ff@(posedge clk)
      begin
-	r_drain_age <= (reset || !((r_state == DRAIN) || (r_state == EXCEPTION_DRAIN))) ? 8'd0 :
+	r_drain_age <= (reset || (r_state != DRAIN)) ? 8'd0 :
 		       ((r_drain_age == 8'hff) ? r_drain_age : (r_drain_age + 8'd1));
      end
    wire w_drain_min_ok = (r_drain_age >= `RESTART_MIN_CYC);
@@ -719,7 +637,7 @@ module core(clk,
    logic [31:0] r_dbg_drain_cyc;
    always_ff@(posedge clk)
      begin
-	r_dbg_drain_cyc <= (reset || !((r_state == DRAIN) || (r_state == EXCEPTION_DRAIN))) ? 32'd0 : (r_dbg_drain_cyc + 32'd1);
+	r_dbg_drain_cyc <= (reset || (r_state != DRAIN)) ? 32'd0 : (r_dbg_drain_cyc + 32'd1);
 	if(r_dbg_drain_cyc == 32'd100000)
 	  begin
 	     $display("[DRAINWAIT] cyc=%0d state=%0d nonmem_inflight=%x ds_done=%b color=%b mem_color_busy=%b exec_color_pending=%b div_ready=%b",
@@ -744,10 +662,6 @@ module core(clk,
    
    
       
-   logic [N_HILO_ENTRIES-1:0] n_hilo_prf_free,r_hilo_prf_free;
-   logic [N_HILO_ENTRIES-1:0] n_retire_hilo_prf_free, r_retire_hilo_prf_free;
-   logic [`LG_HILO_PRF_ENTRIES-1:0] n_hilo_prf_entry;
-   logic [`LG_HILO_PRF_ENTRIES:0]   t_hilo_prf_idx;
    
    logic [`LG_PRF_ENTRIES-1:0]  n_prf_entry, n_prf_entry2;
 
@@ -763,9 +677,8 @@ module core(clk,
    /* indexed by the flat arch index (machine.vh N_INT_ARCH_REGS) */
    logic [`LG_PRF_ENTRIES-1:0] r_alloc_rat[`N_INT_ARCH_REGS-1:0];
    logic [`LG_PRF_ENTRIES-1:0] n_alloc_rat[`N_INT_ARCH_REGS-1:0];
-   /* two write ports on each integer RAT.  Alloc: port 1 is an ldd's rd+1 or
-    * slot 2's rd (an ldd allocates alone).  Retire: port 0 is the head's rd,
-    * port 1 is an ldd's rd+1 or the second retiree's rd (an ldd retires alone). */
+   /* two write ports on each integer RAT.  Alloc: port 1 is slot 2's rd.
+    * Retire: port 0 is the head's rd, port 1 the second retiree's rd. */
    logic 		       t_rat_wr1;
    logic 		       t_rrat_wr0, t_rrat_wr1;
    logic [LG_N_INT_ARCH-1:0]   t_rrat_idx0, t_rrat_idx1;
@@ -803,10 +716,6 @@ module core(clk,
     * retire; a register is freed when its count reaches 0.  p0 (%g0, also the
     * reset flags register) is pinned and never counted. */
    
-   logic [`LG_HILO_PRF_ENTRIES-1:0] r_hilo_alloc_rat;
-   logic [`LG_HILO_PRF_ENTRIES-1:0] n_hilo_alloc_rat;
-   logic [`LG_HILO_PRF_ENTRIES-1:0] r_hilo_retire_rat;
-   logic [`LG_HILO_PRF_ENTRIES-1:0] n_hilo_retire_rat;
 
    /* ---- FP rename domain: mirrors the integer domain (32 arch FP regs). ----
     * FR=1 / N32 model (32 full 64-bit regs, no even/odd arch pairing yet).
@@ -825,20 +734,6 @@ module core(clk,
    logic 			   t_enough_fprfs, t_enough_next_fprfs;
    logic 			   t_free_fp_reg, t_free_fp_reg_two;
    logic [`LG_PRF_ENTRIES-1:0]      t_free_fp_reg_ptr, t_free_fp_reg_two_ptr;
-
-   /* ---- FCR rename domain (FP condition-code byte): scalar, mirrors HI/LO. ----
-    * One arch FCR; a compare RMWs it (read old via fcr_src, write new via fcr_dst).
-    * The FCR phys-reg ptr is carried in the uop hilo_src/hilo_dst fields and in the
-    * rob pdst/old_pdst fields (truncated to LG_FCR_PRF_ENTRIES), exactly like HI/LO. */
-   logic [N_FCR_ENTRIES-1:0]        n_fcr_prf_free, r_fcr_prf_free;
-   logic [N_FCR_ENTRIES-1:0]        n_retire_fcr_prf_free, r_retire_fcr_prf_free;
-   logic [`LG_FCR_PRF_ENTRIES-1:0]  r_fcr_alloc_rat, n_fcr_alloc_rat;
-   logic [`LG_FCR_PRF_ENTRIES-1:0]  r_fcr_retire_rat, n_fcr_retire_rat;
-   logic [`LG_FCR_PRF_ENTRIES-1:0]  n_fcr_prf_entry;
-   logic [`LG_FCR_PRF_ENTRIES:0]    t_fcr_ffs;
-   logic 			   t_enough_fcrprfs, t_enough_next_fcrprfs;
-   logic 			   t_free_fcr;
-   logic [`LG_FCR_PRF_ENTRIES-1:0]  t_free_fcr_ptr;
 
    /* FCSR (FCR31) Cause/Flags update -> exec (internal), driven at retire/fault */
    logic			   core_fcsr_we;
@@ -861,12 +756,10 @@ module core(clk,
    
    logic 		     t_fold_uop, t_fold_uop2;
    
-   logic 		     n_in_delay_slot, r_in_delay_slot;
    
    logic 		     t_clr_dq;
-   logic [`M_WIDTH-1:0]   r_last_branch_target;  /* resolved target of last retired branch (Case 2) */
-   logic 		     t_enough_iprfs, t_enough_hlprfs;
-   logic 		     t_enough_next_iprfs, t_enough_next_hlprfs;
+   logic 		     t_enough_iprfs;
+   logic 		     t_enough_next_iprfs;
    
 
    
@@ -903,9 +796,6 @@ module core(clk,
    logic [`LG_BPU_TBL_SZ-1:0] n_branch_bpu_idx, r_branch_bpu_idx;
          
    logic 		     n_restart_valid,r_restart_valid;
-   logic 		     n_has_delay_slot, r_has_delay_slot;
-   logic 		     n_has_nullifying_delay_slot,r_has_nullifying_delay_slot;
-   logic 		     n_take_br, r_take_br;
 
    logic 		     n_got_break, r_got_break;
    logic 		     n_pending_break, r_pending_break;
@@ -928,20 +818,6 @@ module core(clk,
     * ROB head; held here until ext_flush_done) */
    wire [`M_WIDTH-1:0] w_xflush_addr = `M_WIDTH'({r_xflush_ppn, {`LG_PG_SZ{1'b0}}});   /* RAM PAs fit 32 bits */
    wire opcode_t w_xflush_op = r_xflush_whole ? XFLUSH : (r_xflush_drop ? XPG_INV : XPG_WBINV);
-`ifdef VERILATOR
-   /* an injected ext_flush uop must never land in a delay slot: it replaces the
-    * instruction, and a replaced delay slot is silently lost (the restart only
-    * re-runs .pc, and a delay slot re-run out of context is wrong). */
-   always_ff@(negedge clk)
-     begin
-	if(t_alloc & is_xflush(t_alloc_uop.op) & r_in_delay_slot)
-	  begin
-	     $display("XFLUSH IN DELAY SLOT: pc %x at cycle %d", t_alloc_uop.pc, r_cycle);
-	     $stop();
-	  end
-     end
-`endif
-   
    logic [31:0] 	     r_arch_a0;
 
    
@@ -960,11 +836,8 @@ module core(clk,
 
    
    
-   logic 			   t_free_hilo;
-   logic [`LG_HILO_PRF_ENTRIES-1:0] t_free_hilo_ptr;
    
 
-   logic [`LG_HILO_PRF_ENTRIES:0]   t_hilo_ffs;
 
    
    logic [`LG_PRF_ENTRIES:0] 	    t_gpr_ffs, t_gpr_ffs2;
@@ -993,10 +866,11 @@ module core(clk,
    logic [(`M_WIDTH-1):0]    n_flush_cl_addr, r_flush_cl_addr;
    logic 		     n_flush_cl_inval, r_flush_cl_inval;
    logic 		     n_flush_pg_req, r_flush_pg_req;
+   /* a restart's flush is under way (DRAIN / RAT): exec's
+    * flash clear and the l1d's dead-op drain (drain_ds_complete) */
    logic 		     r_ds_done, n_ds_done;
    
    logic 		     t_can_retire_rob_head;
-   logic 		     t_faulted_head_and_serializing_delay;
    logic 		     t_arch_fault;
    
    typedef enum logic [4:0] {
@@ -1005,18 +879,12 @@ module core(clk,
 			     ACTIVE = 'd2 , //2
 			     DRAIN = 'd3, //3
 			     RAT = 'd4, //4
-			     DELAY_SLOT = 'd5, //5
 			     ALLOC_FOR_SERIALIZE = 'd6, //6
 			     HALT_WAIT_FOR_RESTART = 'd7, //11
 			     WAIT_FOR_SERIALIZE_AND_RESTART = 'd8, //12
 			     ARCH_FAULT = 'd9,
-			     WRITE_EPC = 'd10,
-			     EXCEPTION_DRAIN = 'd11,
-			     SERIALIZE_IN_FAULTED_DELAY_SLOT = 'd12,
-			     WAIT_FOR_SERIALIZE_IN_FAULTED_DELAY_SLOT = 'd13,
 			     CACHE_FLUSH = 'd14, // serializing CACHE op: nuke L1I/L1D/L2, then restart
-			     DEAD = 'd15,
-			     FAULTED_DS_FLUSH = 'd17   // a flush in a mispredicted branch's slot: its L1I line, then ACTIVE
+			     DEAD = 'd15
 			     } state_t;
    
    state_t r_state, n_state;
@@ -1149,38 +1017,10 @@ module core(clk,
    
 
    assign ready_for_resume = r_ready_for_resume;
-   /* In DRAIN the delay slot of the retired mispredicted branch is the head and must
-    * be allowed to issue -- unless it is the NULLIFIED slot of a not-taken
-    * branch-likely: an oldest_first op there (mtc0 EntryLo/Index, tlbwr, an uncached
-    * access) would otherwise execute its side effect and then be discarded. */
    /* WAIT_FOR_SERIALIZE_AND_RESTART: the serializing op is alone in the ROB (an
     * SRMMU register access, performed by the l1d at the head) */
-   assign head_of_rob_ptr_valid = (r_state == ACTIVE) | (r_state == WAIT_FOR_SERIALIZE_AND_RESTART) |
-				  ( (r_state==DRAIN) && !r_ds_done &&
-				    !(r_has_nullifying_delay_slot && !r_take_br) );
+   assign head_of_rob_ptr_valid = (r_state == ACTIVE) | (r_state == WAIT_FOR_SERIALIZE_AND_RESTART);
    assign head_of_rob_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
-   assign head_of_rob_has_delay_slot = t_rob_head.has_delay_slot | t_rob_head.has_nullifying_delay_slot;
-   /* Fix A (uncached-delay-slot deadlock): a REGULAR (non-nullifying) delay slot
-    * of a COMPLETE, FAULTED (mispredicted) branch at the ROB head is guaranteed to
-    * commit -- the branch has no execute-stage exception and nothing older can
-    * squash it, so the delay slot is non-speculative even though the branch has not
-    * retired yet.  l1d uses this to let a delay-slot UNCACHED op (e.g. the ip22
-    * eeprom store behind a mispredicted `jr ra`) issue to the device; otherwise the
-    * branch's retire gate (waits for delay-slot complete) and the uncached issue
-    * gate (waits for at-head/drain) deadlock.  next_head_of_rob_ptr IS the delay
-    * slot (the ROB entry right after the head). */
-   assign next_head_of_rob_ptr = r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0];
-   /* SPARC: an annulling branch's slot (has_nullifying_delay_slot) executes,
-    * and so commits, exactly when the branch is taken.  Solaris's
-    * vik_window_underflow has an SRMMU probe in a be,a slot: without the taken
-    * case the probe (issued only when non-speculative) and the faulted-delay-slot
-    * funnel waiting for it deadlocked. */
-   assign head_of_rob_ds_committable = w_rob_head_complete
-					 & t_rob_head.faulted
-					 & t_rob_head.has_delay_slot
-					 & (~t_rob_head.has_nullifying_delay_slot | t_rob_head.take_br);
-
-				      
    assign flush_req_l1d = r_flush_req_l1d;
    assign flush_req_l1i = r_flush_req_l1i;
    assign flush_line_req_l1i = r_flush_line_req_l1i;
@@ -1201,13 +1041,12 @@ module core(clk,
     * [0] rob_empty (stall is upstream/fetch, not the head)
     * [1] head_complete (head done but not retiring => retire-gate blocked)
     * [2] can_retire   [3] faulted
-    * [4] has_delay_slot  [5] has_nullifying_delay_slot
+    * [5:4] 0 (were the SPARC delay-slot flags)
     * [6] next_head_complete  [7] decode-queue empty */
    assign dbg_head_status = { 24'd0,
 			      t_dq_empty,
 			      w_rob_next_head_complete,
-			      t_rob_head.has_nullifying_delay_slot,
-			      t_rob_head.has_delay_slot,
+			      2'd0,
 			      t_rob_head.faulted,
 			      t_can_retire_rob_head,
 			      w_rob_head_complete,
@@ -1226,7 +1065,7 @@ module core(clk,
    always_ff@(negedge clk)
      begin
 	if(t_retire & t_rob_head.faulted & (r_state == ACTIVE))
-	  $display("[flt-retire] cyc=%d pc=%x head=%d has_ds=%b nds=%b", r_cycle, t_rob_head.pc, r_rob_head_ptr, t_rob_head.has_delay_slot, n_ds_done);
+	  $display("[flt-retire] cyc=%d pc=%x head=%d nds=%b", r_cycle, t_rob_head.pc, r_rob_head_ptr, n_ds_done);
 	if((r_state == DRAIN) | (r_state == RAT))
 	  $display("[st] cyc=%d st=%d head=%d hv=%b ds=%b ret=%b hpc=%x", r_cycle, r_state, r_rob_head_ptr, head_of_rob_ptr_valid, r_ds_done, t_retire, t_rob_head.pc);
      end
@@ -1280,8 +1119,7 @@ module core(clk,
    /* WILD RESTART -- the trigger that cannot be blind to the route taken.
     * Fires on ANY restart into the null page, which covers every way the core
     * can architecturally arrive at pc 0: a mispredicted branch resolving to 0
-    * (target_pc), a faulted delay slot restarting through a stale
-    * r_last_branch_target, and an ERET into a corrupted EPC (resume_pc).  The
+    * (target_pc) and an ERET into a corrupted EPC (resume_pc).  The
     * is_indirect triggers above see only the first of those, which is why they
     * stayed silent through the 2026-08-27 oops.  This is the silicon twin of
     * the sim-only `if(n_epc < 'd1000) $stop()` in the arch-fault path: the null
@@ -1376,16 +1214,12 @@ module core(clk,
    localparam [2:0] RT_ST_EMPTY = 3'd2;  /* ROB empty: FRONT-END starved (fetch/icache/TLB) */
    localparam [2:0] RT_ST_BP    = 3'd3;  /* retire back-pressure (single-step) */
    localparam [2:0] RT_ST_EXEC  = 3'd4;  /* head present, NOT complete: join w/ opcode offline */
-   localparam [2:0] RT_ST_SER   = 3'd5;  /* serializing op in a faulted delay slot */
-   localparam [2:0] RT_ST_DS    = 3'd6;  /* faulted head waiting on its delay slot */
    localparam [2:0] RT_ST_OTHER = 3'd7;  /* head complete but retire still gated */
    logic [2:0] r_rt_stall, n_rt_stall;
    wire [2:0]  w_rt_stall_cls = (r_state != ACTIVE)                     ? RT_ST_FLUSH :
 			        t_rob_empty                             ? RT_ST_EMPTY :
 			        w_rt_stall                              ? RT_ST_BP    :
-			        t_faulted_head_and_serializing_delay    ? RT_ST_SER   :
 			        (~t_rob_head_complete)                  ? RT_ST_EXEC  :
-			        (t_rob_head.faulted & t_rob_head.has_delay_slot) ? RT_ST_DS :
 			                                                  RT_ST_OTHER;
    always_comb
      begin
@@ -1411,7 +1245,7 @@ module core(clk,
 				     t_rob_head.take_br,
 				     t_rob_head.is_br,
 				     t_rob_head.is_indirect,
-				     t_rob_head.in_delay_slot,
+				     1'b0,
 				     t_rob_head.faulted};
 
    wire [31:0] 	       w_rt_flags2 = {25'd0,
@@ -1420,7 +1254,7 @@ module core(clk,
 				      t_rob_next_head.take_br,
 				      t_rob_next_head.is_br,
 				      t_rob_next_head.is_indirect,
-				      t_rob_next_head.in_delay_slot,
+				      1'b0,
 				      t_rob_next_head.faulted};
 
    wire [215:0]        w_rt_rec_head = { r_rt_stall,
@@ -1431,8 +1265,7 @@ module core(clk,
 					 t_rob_head.srcB_val,
 					 t_rob_head.fwd_selB,
 					 t_rob_head.post_restart,
-					 t_rob_head.has_nullifying_delay_slot,
-					 t_rob_head.has_delay_slot,
+					 2'd0,
 					 t_rob_head.is_ret,
 					 t_rob_head.fwd_sel,   /* {fwd_int,fwd_mem} operand-mux select at execute */
 					 t_rob_head.srcA_arch[4:0],
@@ -1457,8 +1290,7 @@ module core(clk,
 					 t_rob_next_head.srcB_val,
 					 t_rob_next_head.fwd_selB,
 					 t_rob_next_head.post_restart,
-					 t_rob_next_head.has_nullifying_delay_slot,
-					 t_rob_next_head.has_delay_slot,
+					 2'd0,
 					 t_rob_next_head.is_ret,
 					 t_rob_next_head.fwd_sel,   /* {fwd_int,fwd_mem} operand-mux select at execute */
 					 t_rob_next_head.srcA_arch[4:0],
@@ -1623,14 +1455,13 @@ module core(clk,
 	  begin
 	     if(w_wild_restart)
 	       begin
-		  $display("[WILD-RESTART] cyc=%d restart_pc=%x (head pc=%x op=%d in_ds=%b)",
-			   r_cycle, n_restart_pc, t_rob_head.pc, t_rob_head.opcode,
-			   t_rob_head.in_delay_slot);
+		  $display("[WILD-RESTART] cyc=%d restart_pc=%x (head pc=%x op=%d)",
+			   r_cycle, n_restart_pc, t_rob_head.pc, t_rob_head.opcode);
 	       end
 	     if(w_null_pc_head)
 	       begin
-		  $display("[NULL-PC] cyc=%d commit of an entry FETCHED from 0 (faulted=%b in_ds=%b)",
-			   r_cycle, t_rob_head.faulted, t_rob_head.in_delay_slot);
+		  $display("[NULL-PC] cyc=%d commit of an entry FETCHED from 0 (faulted=%b)",
+			   r_cycle, t_rob_head.faulted);
 	       end
 	     $display("[NULL-TARGET] cyc=%d slot=%s pc=%x target=%x src=%s",
 		      r_cycle, w_null_tgt_head ? "head" : "two",
@@ -1702,41 +1533,31 @@ module core(clk,
 
    /* integer RAT read ports: 4 rename reads, 2 displaced-mapping reads.  A uop
     * that reads more than srcA/srcB from the GPRs (srcC: a reg+reg address
-    * index; srcD: std's rd+1) allocates alone (t_enough_next_iprfs), so it
-    * borrows slot 2's two rename ports; an ldd (alone too) borrows slot 2's
-    * displaced-mapping port for rd+1. */
-   wire w_uop_cd  = (t_uop.srcC_valid & !t_uop.flags_src_valid) | t_uop.srcD_valid;
-   wire w_uop2_cd = (t_uop2.srcC_valid & !t_uop2.flags_src_valid) | t_uop2.srcD_valid;
+    * index) allocates alone (t_enough_next_iprfs), so it borrows slot 2's
+    * rename port. */
+   wire w_uop_cd  = t_uop.srcC_valid & !t_uop.flags_src_valid;
+   wire w_uop2_cd = t_uop2.srcC_valid & !t_uop2.flags_src_valid;
    wire [LG_N_INT_ARCH-1:0] w_rat_rp2 = w_uop_cd ? arch_idx(t_uop.srcC) : arch_idx(t_uop2.srcA);
-   wire [LG_N_INT_ARCH-1:0] w_rat_rp3 = w_uop_cd ? arch_idx(t_uop.srcD) : arch_idx(t_uop2.srcB);
-   wire [LG_N_INT_ARCH-1:0] w_rat_op1 = t_uop.dst2_valid ? arch_idx(t_uop.dst2) : arch_idx(t_uop2.dst);
+   wire [LG_N_INT_ARCH-1:0] w_rat_rp3 = arch_idx(t_uop2.srcB);
+   wire [LG_N_INT_ARCH-1:0] w_rat_op1 = arch_idx(t_uop2.dst);
    wire [`LG_PRF_ENTRIES-1:0] w_rat_rd0 = r_alloc_rat[arch_idx(t_uop.srcA)];
    wire [`LG_PRF_ENTRIES-1:0] w_rat_rd1 = r_alloc_rat[arch_idx(t_uop.srcB)];
    wire [`LG_PRF_ENTRIES-1:0] w_rat_rd2 = r_alloc_rat[w_rat_rp2];
    wire [`LG_PRF_ENTRIES-1:0] w_rat_rd3 = r_alloc_rat[w_rat_rp3];
    wire [`LG_PRF_ENTRIES-1:0] w_rat_old0 = r_alloc_rat[arch_idx(t_uop.dst)];
    wire [`LG_PRF_ENTRIES-1:0] w_rat_old1 = r_alloc_rat[w_rat_op1];
-   uop_t t_dq_push_uop, t_dq_push_uop2;   /* what the decode queue takes: decoded, or an NF skip's NOP */
+   uop_t t_dq_push_uop, t_dq_push_uop2;   /* what the decode queue takes */
       
    /* a cracked instruction takes both decode-queue slots: insn_two waits */
-   assign insn_ack = !t_dq_full && insn_valid && (r_state == ACTIVE) && !r_oldest_first_pending && !r_nf_inj && !w_dec_hold &&
+   assign insn_ack = !t_dq_full && insn_valid && (r_state == ACTIVE) && !r_oldest_first_pending &&
 		     !(w_dec0_crack && t_dq_next_full);
    assign insn_ack_two = !t_dq_full &&
 			 insn_valid &&
 			 !t_dq_next_full &&
-			 insn_valid_two && (r_state == ACTIVE) && !r_oldest_first_pending && !r_nf_inj && !w_dec_hold &&
+			 insn_valid_two && (r_state == ACTIVE) && !r_oldest_first_pending &&
 			 !w_dec0_crack && !w_dec1_crack;
    
    assign restart_pc = r_restart_pc;
-   assign restart_npc = r_restart_npc;
-   assign restart_npc_valid = r_restart_npc_valid;
-   logic [(`M_WIDTH-1):0] r_restart_npc, n_restart_npc;
-   logic r_restart_npc_valid, n_restart_npc_valid;
-   always_ff@(posedge clk)
-     begin
-	r_restart_npc_valid <= reset ? 1'b0 : n_restart_npc_valid;
-	r_restart_npc <= n_restart_npc;
-     end
    assign restart_src_pc = r_restart_src_pc;
    assign restart_src_is_indirect = r_restart_src_is_indirect;
 
@@ -1818,11 +1639,7 @@ module core(clk,
 	     r_branch_valid <= 1'b0;
 	     r_branch_fault <= 1'b0;
 	     r_branch_bpu_idx <= 'd0;
-	     r_in_delay_slot <= 1'b0;
 	     r_restart_valid <= 1'b0;
-	     r_has_delay_slot <= 1'b0;
-	     r_has_nullifying_delay_slot <= 1'b0;
-	     r_take_br <= 1'b0;
 	     r_got_break <= 1'b0;
 	     r_pending_break <= 1'b0;
 	     r_pending_ud <= 1'b0;
@@ -1864,11 +1681,7 @@ module core(clk,
 	     r_branch_valid <= n_branch_valid;
 	     r_branch_fault <= n_branch_fault;
 	     r_branch_bpu_idx <= n_branch_bpu_idx;
-	     r_in_delay_slot <= n_in_delay_slot;
 	     r_restart_valid <= n_restart_valid;
-	     r_has_delay_slot <= n_has_delay_slot;
-	     r_has_nullifying_delay_slot <= n_has_nullifying_delay_slot;
-	     r_take_br <= n_take_br;
 	     r_got_break <= n_got_break;
 	     r_pending_break <= n_pending_break;
 	     r_pending_ud <= n_pending_ud;
@@ -1946,20 +1759,12 @@ module core(clk,
    	     retire_reg_two_ptr <= 'd0;
    	     retire_reg_two_data <= 'd0;
    	     retire_reg_two_valid <= 1'b0;
-   	     retire_y_valid <= 1'b0;
-   	     retire_y_data <= 'd0;
    	     retire_fp_reg_ptr <= 'd0;
    	     retire_fp_reg_data <= 'd0;
    	     retire_fp_reg_valid <= 1'b0;
    	     retire_fp_reg_two_ptr <= 'd0;
    	     retire_fp_reg_two_data <= 'd0;
    	     retire_fp_reg_two_valid <= 1'b0;
-   	     retire_fcr_reg_ptr <= 'd0;
-   	     retire_fcr_reg_data <= 'd0;
-   	     retire_fcr_reg_valid <= 1'b0;
-   	     retire_fcr_reg_two_ptr <= 'd0;
-   	     retire_fcr_reg_two_data <= 'd0;
-   	     retire_fcr_reg_two_valid <= 1'b0;
    	     retire_valid <= 1'b0;
 	     retire_two_valid <= 1'b0;
 	     
@@ -1968,7 +1773,6 @@ module core(clk,
 	     retire_op <= 'd0;
 	     retire_two_op <= 'd0;
 	     
-	     retire_delay_slot <= 1'b0;
 	     retired_call <= 1'b0;
 	     retired_ret <= 1'b0;
 	     retired_rob_ptr_valid <= 1'b0;
@@ -1980,28 +1784,18 @@ module core(clk,
    	else
    	  begin
    	     retire_reg_ptr <= t_rob_head.ldst;
-   	     /* a write to %g0 (cmp, ldd %g0) is not architectural; an ldd's rd+1
-   	      * (the low word) reports through the second port, as it retires alone */
-   	     retire_reg_data <= t_rob_head.valid_dst2 ? t_rob_head.data[63:32] : t_rob_head.data[`M_WIDTH-1:0];
+   	     /* a write to arch 0 (a compare's dummy dst) is not architectural */
+   	     retire_reg_data <= t_rob_head.data[`M_WIDTH-1:0];
    	     retire_reg_valid <= t_rob_head.valid_dst && (t_rob_head.ldst != 'd0) && t_retire;
-   	     retire_reg_two_ptr <= t_rob_head.valid_dst2 ? (t_rob_head.ldst + 'd1) : t_rob_next_head.ldst;
-   	     retire_reg_two_data <= t_rob_head.valid_dst2 ? t_rob_head.data[31:0] : t_rob_next_head.data[`M_WIDTH-1:0];
-   	     retire_reg_two_valid <= t_rob_head.valid_dst2 ? (t_rob_head.valid_dst && t_retire) :
-   				     (t_rob_next_head.valid_dst && (t_rob_next_head.ldst != 'd0) && t_retire_two);
-   	     retire_y_valid <= t_rob_head.valid_hilo_dst && t_retire;
-   	     retire_y_data <= t_rob_head.data[63:32];
+   	     retire_reg_two_ptr <= t_rob_next_head.ldst;
+   	     retire_reg_two_data <= t_rob_next_head.data[`M_WIDTH-1:0];
+   	     retire_reg_two_valid <= t_rob_next_head.valid_dst && (t_rob_next_head.ldst != 'd0) && t_retire_two;
    	     retire_fp_reg_ptr <= t_rob_head.ldst[4:0];
    	     retire_fp_reg_data <= t_rob_head.data;
    	     retire_fp_reg_valid <= t_rob_head.valid_fp_dst && t_retire;
    	     retire_fp_reg_two_ptr <= t_rob_next_head.ldst[4:0];
    	     retire_fp_reg_two_data <= t_rob_next_head.data;
    	     retire_fp_reg_two_valid <= t_rob_next_head.valid_fp_dst && t_retire_two;
-   	     retire_fcr_reg_ptr <= t_rob_head.ldst[4:0];
-   	     retire_fcr_reg_data <= t_rob_head.data[`M_WIDTH-1:0];
-   	     retire_fcr_reg_valid <= t_rob_head.valid_fcr_dst && t_retire;
-   	     retire_fcr_reg_two_ptr <= t_rob_next_head.ldst[4:0];
-   	     retire_fcr_reg_two_data <= t_rob_next_head.data[`M_WIDTH-1:0];
-   	     retire_fcr_reg_two_valid <= t_rob_next_head.valid_fcr_dst && t_retire_two;
 	     
    	     /* an injected ext_flush uop (XFLUSH/XPG_*) leaves the ROB like any CACHE op
    	      * but is NOT an architectural instruction -- it replaced the insn at .pc,
@@ -2016,7 +1810,6 @@ module core(clk,
 	     retire_insn <= r_rob_raw_insn[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
 	     retire_two_insn <= r_rob_raw_insn[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
 `endif
-	     retire_delay_slot <= t_rob_head.in_delay_slot && t_retire;
 	     retired_ret <= t_rob_head.is_ret && t_retire;
 	     retired_call <= t_rob_head.is_call && t_retire;
 
@@ -2209,7 +2002,6 @@ module core(clk,
 	t_possible_to_alloc = 1'b0;
 	n_oldest_first_pending = r_oldest_first_pending;
 	
-	n_in_delay_slot = r_in_delay_slot;
 	t_retire = 1'b0;
 	t_retire_two = 1'b0;
 	core_fcsr_we = 1'b0;
@@ -2223,51 +2015,36 @@ module core(clk,
 	n_restart_pc = r_restart_pc;
 	n_restart_src_pc = r_restart_src_pc;
 	n_restart_src_is_indirect = r_restart_src_is_indirect;
-	n_restart_npc = r_restart_npc;
-	n_restart_npc_valid = r_restart_npc_valid;
 	n_restart_why = r_restart_why;
 	n_restart_head_ptr = r_restart_head_ptr;
 	n_restart_valid = 1'b0;
-	n_has_delay_slot = r_has_delay_slot;
-	n_has_nullifying_delay_slot = r_has_nullifying_delay_slot;
-	n_take_br = r_take_br;	
 	t_bump_rob_head = 1'b0;
 
 	n_pending_fault = r_pending_fault;
 	n_epc = r_epc;
 	
 	
-	/* ldd's second destination takes the second slot's allocator */
-	t_enough_iprfs = !((t_uop.dst_valid) && t_gpr_ffs_full) && !(t_uop.dst2_valid && t_gpr_ffs2_full) &&
+	t_enough_iprfs = !((t_uop.dst_valid) && t_gpr_ffs_full) &&
 			 !(t_uop.flags_dst_valid && (r_icc_prf_free == 'd0));
-	t_enough_hlprfs = !((t_uop.hilo_dst_valid) && (r_hilo_prf_free == 'd0));
 	t_enough_fprfs = !((t_uop.fp_dst_valid) && (t_uop.is_mem ? t_fp_b1_full : t_fp_b0_full));
-	t_enough_fcrprfs = !((t_uop.fcr_dst_valid) && (r_fcr_prf_free == 'd0));
 
 
-	/* an ldd allocates alone: in slot 0 its rd+1 uses slot 1's allocator, and in
-	 * slot 1 it would need a third */
-	t_enough_next_iprfs = !((t_uop2.dst_valid) && t_gpr_ffs2_full) && !t_uop.dst2_valid && !t_uop2.dst2_valid &&
-			      /* srcC / srcD GPR readers allocate alone (they borrow slot 2's RAT ports) */
+	t_enough_next_iprfs = !((t_uop2.dst_valid) && t_gpr_ffs2_full) &&
+			      /* srcC GPR readers allocate alone (they borrow slot 2's RAT port) */
 			      !w_uop_cd && !w_uop2_cd &&
 			      /* a second icc writer needs a second free version */
 			      !(t_uop2.flags_dst_valid && ((r_icc_prf_free == 'd0) ||
 							   (t_uop.flags_dst_valid && !w_icc_two_free)));
-	t_enough_next_hlprfs = !((t_uop2.hilo_dst_valid) /*&& (r_hilo_prf_free == 'd0)*/);
 	/* one FP dst alloc per cycle: slot 1 FP-dst needs a free FP reg AND slot 0 not also FP-dst */
 	t_enough_next_fprfs = !((t_uop2.fp_dst_valid) && ((t_uop2.is_mem ? t_fp_b1_full : t_fp_b0_full) || t_uop.fp_dst_valid));
-	/* one FCR dst alloc per cycle: slot 1 FCR-dst serialized to slot 0 next cycle */
-	t_enough_next_fcrprfs = !(t_uop2.fcr_dst_valid);
 
 
 
 	
 	t_fold_uop = (t_uop.op == NOP |
-		      t_uop.op == IRQ |
 		      t_uop.op == II);
 
 	t_fold_uop2 = (t_uop2.op == NOP |
-		      t_uop2.op == IRQ |
 		      t_uop2.op == II);
 	
 	n_ds_done = r_ds_done;
@@ -2313,23 +2090,10 @@ module core(clk,
 	  end	
 	
 	t_can_retire_rob_head = 1'b0;
-	t_faulted_head_and_serializing_delay = 1'b0;
 	
 	if(w_can_retire)
 	  begin
-	     /* A faulted (mispredicted) branch with a REGULAR delay slot must wait for
-	      * the delay slot to COMPLETE before retiring -- else the branch retires and
-	      * issues its fall-through restart while the delay slot is still in flight, so
-	      * if the delay slot then faults (e.g. store TLB miss) the fall-through has
-	      * already been fetched/retired and corrupts a live reg (go SIGSEGV, bug #3).
-	      * Nullifying (branch-likely) delay slot only needs to be present. */
-	     t_can_retire_rob_head = ( t_rob_head.faulted ?
-				       ( t_rob_head.has_nullifying_delay_slot ? !w_rob_next_empty :
-					 t_rob_head.has_delay_slot            ? (!w_rob_next_empty & w_rob_next_head_complete) :
-					 1'b1 )
-				       : 1'b1 ) & w_step_ok & !w_rt_stall;
-	     t_faulted_head_and_serializing_delay = (t_rob_head.has_delay_slot || t_rob_head.has_nullifying_delay_slot) && t_rob_head.faulted && !t_dq_empty 
-						    && t_rob_next_empty && t_uop.serializing_op;
+	     t_can_retire_rob_head = w_step_ok & !w_rt_stall;
 	  end
 
 	if(t_complete_valid_1)
@@ -2348,18 +2112,13 @@ module core(clk,
 			t_rob_head.mmu.fault |
 			t_rob_head.is_bus_err |
 			t_rob_head.overflow | 
-			t_rob_head.trap | 
-			t_rob_head.is_irq);
+			t_rob_head.trap);
 	
 	
 	unique case (r_state)
 	  ACTIVE:
 	    begin
-	       if(t_faulted_head_and_serializing_delay)
-		 begin
-		    n_state = SERIALIZE_IN_FAULTED_DELAY_SLOT;
-		 end
-	       else if(t_can_retire_rob_head)
+	       if(t_can_retire_rob_head)
 		 begin
 		    //$display("t_rob_head.faulted = %b, pc =%x", 
 		    //t_rob_head.faulted, t_rob_head.pc);
@@ -2372,61 +2131,35 @@ module core(clk,
 			   end
 			 else
 			   begin
-			      n_ds_done = !t_rob_head.has_delay_slot;
+			      n_ds_done = 1'b1;
 			      n_state = DRAIN;
 			      n_restart_cycles = 'd1;
 			      n_restart_valid = 1'b1;
-			      n_restart_npc_valid = 1'b0;
 			      n_restart_why = RST_WHY_MISPREDICT;
 			      n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
 			      t_bump_rob_head = 1'b1;			      
 			   end // else: !if(t_rob_head.is_ii)
 			 n_machine_clr = 1'b1;
-			 /* a delay slot's own nPC is its branch's resolved next pc
-			  * (r_last_branch_target: that branch retired just before).  A CTI
-			  * in a delay slot (a DCTI couple, w_head_dcti) is a branch with
-			  * that nPC: taken, it goes on at its target after its slot (the
-			  * next ROB entry, T1 = that nPC); not taken, at T1 + 4 -- its own
-			  * pc + 8 means nothing here */
-			 n_restart_pc = !t_rob_head.in_delay_slot ? t_rob_head.target_pc :
-					!w_head_dcti ? r_last_branch_target :
-					t_rob_head.take_br ? t_rob_head.target_pc : (r_last_branch_target + 'd4);
+			 /* a mispredicted branch: its resolved target (or pc + 4) */
+			 n_restart_pc = t_rob_head.target_pc;
 			 n_restart_src_pc = t_rob_head.pc;
 			 n_restart_src_is_indirect = t_rob_head.is_indirect && !t_rob_head.is_ret;
-			 if(!t_arch_fault & t_rob_head.annul_skip & t_rob_head.take_br)
-			   begin
-			      /* a b<cond>,a predicted not taken whose slot fetch skipped,
-			       * taken after all: the slot, then the target (as a restart
-			       * into a delay slot: PC = pc + 4, nPC = the target) */
-			      n_restart_pc = t_rob_head.pc + 'd4;
-			      n_restart_npc = t_rob_head.target_pc;
-			      n_restart_npc_valid = 1'b1;
-			   end
-			 
-			 n_has_delay_slot = t_rob_head.has_delay_slot;
-			 n_has_nullifying_delay_slot = t_rob_head.has_nullifying_delay_slot;
-			 n_take_br = t_rob_head.take_br;
 		      end // if (t_rob_head.faulted)
 		    else if(r_rp_head)
 		      begin
 			 /* a DMA snoop hit this load's line after it took its data and
 			  * before an older load did (r_snp_replay): do not retire it, run
-			  * it again (a delay-slot load: then its branch's way, nPC) */
+			  * it again */
 			 n_ds_done = 1'b1;
 			 n_state = DRAIN;
 			 n_machine_clr = 1'b1;
 			 n_restart_cycles = 'd1;
 			 n_restart_valid = 1'b1;
 			 n_restart_pc = t_rob_head.pc;
-			 n_restart_npc = r_last_branch_target;
-			 n_restart_npc_valid = t_rob_head.in_delay_slot;
 			 n_restart_why = RST_WHY_SNOOP_REPLAY;
 			 n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
 			 n_restart_src_pc = t_rob_head.pc;
 			 n_restart_src_is_indirect = 1'b0;
-			 n_has_delay_slot = 1'b0;
-			 n_has_nullifying_delay_slot = 1'b0;
-			 n_take_br = 1'b0;
 		      end
 		    else if(!t_dq_empty)
 		      begin
@@ -2452,15 +2185,13 @@ module core(clk,
 					&& !t_uq_full
 					&& !t_dq_empty
 					&& t_enough_iprfs
-					&& t_enough_hlprfs
 					&& t_enough_fprfs
-					&& t_enough_fcrprfs
 					&& !r_oldest_first_pending
-					&& (r_pending_fault ? r_in_delay_slot : 1'b1);
+					&& !r_pending_fault;
 
 
 			      t_alloc_two = t_alloc
-					    && (t_uop.is_br ? !t_uop2.is_br : 1'b1)   /* one branch per cycle; a branch may pair with its delay slot (rob tail flags it via t_uop.has_delay_slot) */
+					    && (t_uop.is_br ? !t_uop2.is_br : 1'b1)   /* one branch per cycle */
 					    && !t_uop.oldest_first
 					    && !t_uop2.serializing_op
 					    && !t_uop2.oldest_first
@@ -2468,9 +2199,8 @@ module core(clk,
 					    && !t_rob_next_full
 					    && !t_uq_next_full
 					    && t_enough_next_iprfs
-					    && t_enough_next_hlprfs
 					    && t_enough_next_fprfs
-					    && t_enough_next_fcrprfs;
+					    ;
 
 			      //&& (t_uop2.op == NOP || t_uop2.op == J);
 			   end // else: !if(t_uop.serializing_op && !t_dq_empty)
@@ -2499,13 +2229,8 @@ module core(clk,
 				   & (t_rob_head.is_br ? !t_rob_next_head.is_br : 1'b1)
 				   & !t_rob_head.crack0   /* somerset: uop0 of a cracked instruction retires alone too */
 				   & !t_rob_next_head.crack0
-				   /* an ldd retires alone: rd+1 takes the second register port */
-				   & !t_rob_head.valid_dst2
-				   & !t_rob_next_head.valid_dst2
 				   & !t_rob_next_head.is_ret
 				   & !t_rob_next_head.is_call
-		    		   & !t_rob_next_head.valid_hilo_dst
-				   & !t_rob_next_head.valid_fcr_dst 
 				   & ~single_step;
 `endif
 		    /* non-trapping FP ops retiring this cycle: accumulate IEEE flags
@@ -2541,16 +2266,13 @@ module core(clk,
 				   && !t_uq_full
 				   && !t_dq_empty
 				   && t_enough_iprfs
-				   && t_enough_hlprfs
 				   && t_enough_fprfs
-				   && t_enough_fcrprfs
 				   && !r_oldest_first_pending
-				   && (r_pending_fault ? r_in_delay_slot : 1'b1);
+				   && !r_pending_fault;
 
-			 //$display("r_cycle = %d, can alloc %b, r_pending %b, delay %b", r_cycle, t_alloc, r_pending_fault, r_in_delay_slot);
 
 			 t_alloc_two = t_alloc
-				       && (t_uop.is_br ? !t_uop2.is_br : 1'b1)   /* one branch per cycle; a branch may pair with its delay slot (rob tail flags it via t_uop.has_delay_slot) */
+				       && (t_uop.is_br ? !t_uop2.is_br : 1'b1)   /* one branch per cycle */
 				       && !t_uop.oldest_first
 				       && !t_uop2.serializing_op
 				       && !t_uop2.oldest_first
@@ -2558,160 +2280,28 @@ module core(clk,
 				       && !t_rob_next_full
 				       && !t_uq_next_full
 				       && t_enough_next_iprfs
-				       && t_enough_next_hlprfs
 				       && t_enough_next_fprfs
-				       && t_enough_next_fcrprfs;
+				       ;
 
 		      end
 		 end
 	    end // case: ACTIVE
 	  DRAIN:	    
 	    begin
-	       //$display("cycle %d : r_rob_inflight = %b, r_ds_done = %b, t_rob_head_complete = %b, has delay slot", 
-	       //r_cycle, r_rob_inflight, r_ds_done, t_rob_head_complete, r_has_delay_slot);
-
-	       
-	       /* a nullified (not-taken) slot is discarded: do not wait for it to complete
-		* (it may be an oldest_first op that is no longer allowed to issue) */
-	       if((r_has_nullifying_delay_slot ? r_take_br : r_has_delay_slot) &&
-		  t_rob_head_complete && !r_ds_done && r_rp_head && !t_arch_fault)
-		 begin
-		    /* the slot is a load to replay (r_snp_replay): the front end is
-		     * already headed for the branch's way (r_restart_pc), so run the
-		     * slot again first, with that as its nPC.  Only a slot that runs:
-		     * a b<cond>,a predicted taken has BOTH has_delay_slot and
-		     * has_nullifying_delay_slot, and not taken its slot is annulled
-		     * (discarded by the arm below) -- replaying it ran an annulled
-		     * load (NetBSD early boot under a storm, r[] off by the load) */
-		    n_ds_done = 1'b1;
-		    n_restart_pc = t_rob_head.pc;
-		    n_restart_npc = r_restart_pc;
-		    n_restart_npc_valid = 1'b1;
-		    n_restart_valid = 1'b1;
-		    n_restart_why = RST_WHY_SNOOP_REPLAY;
-		 end
-	       else if(r_has_nullifying_delay_slot && (t_rob_head_complete || !r_take_br) && !r_ds_done)
-		 begin
-		    if(r_take_br)
-		      begin
-			 $display(">>>> real fault in nullifying delay slot -> t_rob_head.pc = %x, opcode = %d", 
-				  t_rob_head.pc,
-				  t_rob_head.opcode);		
-			 // $stop() relaxed 2026-07-09: this is a TAKEN branch-likely whose
-			 // (executed, non-nullified) delay slot takes a real fault -- fall
-			 // through to the handler below (ARCH_FAULT on fault, else retire),
-			 // as silicon does, instead of halting the sim.  First exercised by
-			 // miniroot userspace (a normal userspace TLB miss in the slot).
-			 if(t_arch_fault)
-			   begin
-			      n_state = ARCH_FAULT;
-			   end
-			 else
-			   begin
-			      t_retire = 1'b1;
-			   end
-		      end
-		    else
-		      begin
-			 t_retire = 1'b0;
-		      end
-		    n_ds_done = 1'b1;
-		 end
-	       else if(r_has_delay_slot && t_rob_head_complete && !r_ds_done)
-		 begin
-		    n_ds_done = 1'b1;
-		    if(t_rob_head.faulted)
-		      begin
-			 $display(">>>> real fault in delay slot -> t_rob_head.pc = %x, opcode = %d", 
-				  t_rob_head.pc,
-				  t_rob_head.opcode);
-			 if( (is_store(t_rob_head.opcode) | is_load(t_rob_head.opcode)) == 1'b0)
-			   begin
-			      $display(">>>> WARNING - not a load or store fault");
-			      //$stop();
-			   end
-		      end
-		    if(!t_arch_fault & (t_rob_head.opcode == S_RETT) &
-		       (t_rob_head.target_pc != (r_restart_pc + 'd4)))
-		      begin
-			 /* jmpl;rett behind a mispredicted jmpl: the front end already
-			  * restarted at the jmpl's target (r_restart_pc) before the rett's
-			  * target was known -- restart it again, into the delay slot */
-			 n_restart_npc = t_rob_head.target_pc;
-			 n_restart_npc_valid = 1'b1;
-			 n_restart_valid = 1'b1;
-		      end
-		    else if(!t_arch_fault & w_head_dcti & (t_rob_head.opcode != S_RETT))
-		      begin
-			 /* the mispredicted branch's slot is itself a CTI (a DCTI couple):
-			  * the front end restarted at the first branch's next pc T1
-			  * (r_restart_pc), which is this CTI's slot; restart it again
-			  * with this CTI's own outcome (V8: PC = this, nPC = T1) */
-			 if(!t_rob_head.has_delay_slot & !t_rob_head.has_nullifying_delay_slot)
-			   begin
-			      /* ba,a: T1 annulled, straight to the target */
-			      n_restart_pc = t_rob_head.target_pc;
-			      n_restart_npc_valid = 1'b0;
-			      n_restart_valid = 1'b1;
-			   end
-			 else if(t_rob_head.has_nullifying_delay_slot & !t_rob_head.take_br)
-			   begin
-			      /* not taken, a = 1: T1 annulled */
-			      n_restart_pc = r_restart_pc + 'd4;
-			      n_restart_npc_valid = 1'b0;
-			      n_restart_valid = 1'b1;
-			   end
-			 else if(t_rob_head.take_br & (t_rob_head.target_pc != (r_restart_pc + 'd4)))
-			   begin
-			      /* taken: T1, then the target */
-			      n_restart_npc = t_rob_head.target_pc;
-			      n_restart_npc_valid = 1'b1;
-			      n_restart_valid = 1'b1;
-			   end
-		      end
-		    if(t_arch_fault)
-		      begin
-			 /* faulted delay slot (e.g. store TLB miss) -> arch exception.
-			  * MUST flush the speculatively-fetched fall-through: the ACTIVE-path
-			  * faulted-head handler sets n_machine_clr + restart setup, but this
-			  * DRAIN path did not -- so wrong-path insns after the delay slot
-			  * (fetched past the mispredicted branch) retired and corrupted a live
-			  * register before the vector was taken (go SIGSEGV, bug #3). */
-			 n_state = ARCH_FAULT;
-			 n_machine_clr = 1'b1;
-			 n_restart_pc = t_rob_head.in_delay_slot ? r_last_branch_target : t_rob_head.target_pc;
-			 n_restart_src_pc = t_rob_head.pc;
-			 n_restart_src_is_indirect = t_rob_head.is_indirect && !t_rob_head.is_ret;
-		      end
-		    else
-		      begin
-			 t_retire = 1'b1;
-		      end
-		 end
-
 	       /* restart once non-memory ops have drained; dead memory ops are left in
 		* flight and their responses dropped by color (was: r_rob_inflight == 0
 		* && memq_empty, i.e. wait out every wrong-path miss) */
-	       if(((r_rob_inflight & ~r_rob_is_mem) == 'd0) && r_ds_done && !w_next_color_busy && t_divide_ready && w_drain_min_ok)
+	       if(((r_rob_inflight & ~r_rob_is_mem) == 'd0) && !w_next_color_busy && t_divide_ready && w_drain_min_ok)
 		 begin
 		    //$display("%d : wait for drain and memq_empty  took  %d cycles",r_cycle, r_restart_cycles);		    
 		    n_state = RAT;
 `ifdef REPORT_FAULTS		    
 		    $display(">>> restarting after fault at cycle %d", r_cycle);
 `endif
-		 end // if (r_rob_inflight == 'd0 && r_ds_done && memq_empty)
+		 end // if (r_rob_inflight == 'd0 && memq_empty)
 
 
 	    end // case: DRAIN
-	  EXCEPTION_DRAIN:
-	    begin
-	       //$display("memq_empty = %b, r_rob_inflight = %d",
-	       //memq_empty, r_rob_inflight);
-	       if(((r_rob_inflight & ~r_rob_is_mem) == 'd0) && !w_next_color_busy && t_divide_ready && w_drain_min_ok)
-		 begin
-		    n_state = RAT;
-		 end
-	    end
 	  RAT:
 	    begin
 	       t_rat_copy = 1'b1;
@@ -2729,15 +2319,12 @@ module core(clk,
 	    end
 	  ALLOC_FOR_SERIALIZE:
 	    begin
-	       /* CTC1 now takes an FCR dst, so the serialize path must check the
-		* non-integer free lists too -- find_lowest_set_bit hands out index
-		* 0 on an empty bank, i.e. physreg 0. */
+	       /* check the non-integer free lists too -- find_lowest_set_bit hands
+		* out index 0 on an empty bank, i.e. physreg 0. */
 	       t_alloc = !t_rob_full && !t_uq_full
 			 && !t_dq_empty
 			 && t_enough_iprfs
-			 && t_enough_hlprfs
-			 && t_enough_fprfs
-			 && t_enough_fcrprfs;
+			 && t_enough_fprfs;
 	       n_state = t_alloc ? WAIT_FOR_SERIALIZE_AND_RESTART : ALLOC_FOR_SERIALIZE;
 	    end
 	  WAIT_FOR_SERIALIZE_AND_RESTART:
@@ -2808,15 +2395,7 @@ module core(clk,
 		    else
 		      begin
 			 t_clr_dq = 1'b1;
-			 n_restart_pc = t_rob_head.in_delay_slot ? r_last_branch_target : t_rob_head.target_pc;
-			 /* jmpl;rett: the jmpl's target runs, then the rett's.  Only a rett
-			  * target other than jmpl target + 4 needs the delay-slot restart;
-			  * the sequential case is an ordinary restart (and must be: the
-			  * instruction there may itself be a branch, e.g. the call after a
-			  * ta, whose own target the delay-slot mode would lose) */
-			 n_restart_npc = t_rob_head.target_pc;
-			 n_restart_npc_valid = (t_rob_head.opcode == S_RETT) & t_rob_head.in_delay_slot &
-					       (t_rob_head.target_pc != (r_last_branch_target + 'd4));
+			 n_restart_pc = t_rob_head.target_pc;
 			 n_restart_src_pc = t_rob_head.pc;
 			 n_restart_why = RST_WHY_SERIALIZE;
 			 n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
@@ -2843,14 +2422,12 @@ module core(clk,
 		 begin
 		    t_clr_dq = 1'b1;
 		    /* an injected ext_flush replaced the instruction at .pc: re-run it */
-		    n_restart_pc = is_xflush(t_rob_head.opcode) ? t_rob_head.pc :
-				   t_rob_head.in_delay_slot ? r_last_branch_target : t_rob_head.target_pc;
+		    n_restart_pc = is_xflush(t_rob_head.opcode) ? t_rob_head.pc : t_rob_head.target_pc;
 		    n_restart_src_pc = t_rob_head.pc;
 		    n_restart_why = RST_WHY_CACHE_FLUSH;
 		    n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
 		    n_restart_src_is_indirect = 1'b0;
 		    n_restart_valid = 1'b1;
-		    n_restart_npc_valid = 1'b0;
 		    n_pending_fault = 1'b0;
 		    if(n_got_restart_ack)
 		      begin
@@ -2894,7 +2471,6 @@ module core(clk,
 		    n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
 		    n_restart_src_is_indirect = 1'b0;
 		    n_restart_valid = 1'b1;
-		    n_restart_npc_valid = 1'b0;
 		    n_state = HALT_WAIT_FOR_RESTART;
 		    n_got_break = 1'b0;
 		    n_got_ud = 1'b0;
@@ -2916,112 +2492,16 @@ module core(clk,
 	  ARCH_FAULT:
 	    begin
 	       /* a fault at the ROB head: the faulting instruction does not retire.
-		* ET=1: the trap is taken (w_take_trap moves the committed PSR/TBR;
-		* WRITE_EPC restarts at the trap table).  ET=0 (always, somerset's
-		* first cut): error mode, which halts. */
+		* No exceptions yet (somerset's first cut): error mode, which halts.
+		* Write the dirty L1D (the L2 chains its own flush, as for XFLUSH)
+		* back before halting, so memory holds the final state; the L1I
+		* holds nothing dirty */
 	       n_epc = t_rob_head.pc;
 	       t_bump_rob_head = 1'b1;
-	       if(r_psr_et | w_nf_skip)
-		 begin
-		    n_state = WRITE_EPC;
-		 end
-	       else
-		 begin
-		    /* write the dirty L1D (the L2 chains its own flush, as for
-		     * XFLUSH) back before halting, so memory holds the final
-		     * state; the L1I holds nothing dirty */
-		    n_pending_break = 1'b1;
-		    n_flush_req_l1d = 1'b1;
-		    n_l1i_flush_complete = 1'b1;
-		    n_state = FLUSH_FOR_HALT;
-		 end
-	    end
-	  WRITE_EPC:
-	    begin
-	       
-	       n_machine_clr = 1'b1;
-	       
-	       /* a trap: TBR, tt just written; an NF skip: the skipped instruction's npc */
-	       n_restart_pc = r_nf_inj ? r_nf_npc : {r_tbr_tba, r_tbr_tt, 4'd0};
-	       n_restart_src_pc = 'd0;
-	       n_restart_why = RST_WHY_EXCEPTION;
-	       n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
-	       n_restart_src_is_indirect = 1'b0;
-	       n_restart_valid = 1'b1;
-	       n_restart_npc_valid = 1'b0;
-
-	       n_got_break = 1'b0;
-	       n_got_ud = 1'b0;
-	       t_clr_dq = 1'b1;
-	       n_ds_done = 1'b1;	       
-	       n_state = EXCEPTION_DRAIN;
-	    end
-	  SERIALIZE_IN_FAULTED_DELAY_SLOT:
-	    begin
-	       /* CTC1 now takes an FCR dst, so the serialize path must check the
-		* non-integer free lists too -- find_lowest_set_bit hands out index
-		* 0 on an empty bank, i.e. physreg 0. */
-	       t_alloc = !t_rob_full && !t_uq_full
-			 && !t_dq_empty
-			 && t_enough_iprfs
-			 && t_enough_hlprfs
-			 && t_enough_fprfs
-			 && t_enough_fcrprfs;
-	       n_state = t_alloc ? WAIT_FOR_SERIALIZE_IN_FAULTED_DELAY_SLOT : 
-			 SERIALIZE_IN_FAULTED_DELAY_SLOT;
-	    end
-	 WAIT_FOR_SERIALIZE_IN_FAULTED_DELAY_SLOT:
-	   begin
-	      if(t_rob_head.has_nullifying_delay_slot && !t_rob_head.take_br)
-		begin
-		   /* an annulled slot never commits and (never non-speculative) never
-		    * issues: don't wait for it -- the branch retires and DRAIN drops it */
-		   n_pending_fault = 1'b0;
-		   n_state = ACTIVE;
-		end
-	      else if(t_rob_next_head_complete)
-		begin
-		   if(t_rob_next_head.faulted)
-		     begin //todo - is this correct?
-			n_state = ARCH_FAULT;
-			t_bump_rob_head = 1'b1;
-		     end
-		   else if(t_rob_next_head.is_cache)
-		     begin
-			/* a flush in the slot does here what WAIT_FOR_SERIALIZE_AND_RESTART
-			 * does for one at the head: wait for the earlier stores, then
-			 * invalidate the L1I set its EA indexes.  Without it the funnel
-			 * just retired it (DRAIN), and the code a patch store had not yet
-			 * written ran stale (sparc_tests/flush_dslot.S; r9999's twin bug
-			 * dropped CACHE ops the same way).  No restart: the branch's own
-			 * (DRAIN) refetches after this. */
-			if(!w_lsu_st_pending)
-			  begin
-			     n_flush_line_req_l1i = 1'b1;
-			     n_flush_line_idx_l1i = t_rob_next_head.data[`LG_L1D_CL_LEN+`LG_L1I_NUM_SETS-1:`LG_L1D_CL_LEN];
-			     n_l1d_flush_complete = 1'b1;          /* not flushing L1D */
-			     n_l2_flush_complete  = 1'b1;          /* no L2 work for an L1I line */
-			     n_state = FAULTED_DS_FLUSH;
-			  end
-		     end
-		   else
-		     begin
-			n_pending_fault = 1'b0;
-			n_state = ACTIVE;
-		     end
-		end
-	   end // case: WAIT_FOR_SERIALIZE_IN_FAULTED_DELAY_SLOT
-	  FAULTED_DS_FLUSH:
-	    begin
-	       /* the slot's L1I line is gone: back to the mispredicted branch */
-	       if(n_l1i_flush_complete && n_l1d_flush_complete && n_l2_flush_complete)
-		 begin
-		    n_l1i_flush_complete = 1'b0;
-		    n_l1d_flush_complete = 1'b0;
-		    n_l2_flush_complete = 1'b0;
-		    n_pending_fault = 1'b0;
-		    n_state = ACTIVE;
-		 end
+	       n_pending_break = 1'b1;
+	       n_flush_req_l1d = 1'b1;
+	       n_l1i_flush_complete = 1'b1;
+	       n_state = FLUSH_FOR_HALT;
 	    end
 	  DEAD:
 	    begin
@@ -3032,8 +2512,6 @@ module core(clk,
 	    end
 	endcase // unique case (r_state)
 
-	/* restart_npc_valid is set (or cleared) by every restart and held after:
-	 * the l1i reads it whenever it acks, and may ack one restart more than once */
 	if(t_clr_rob)
 	  n_oldest_first_pending = 1'b0;
 	else if((t_retire && t_rob_head.oldest_first) ||
@@ -3042,19 +2520,6 @@ module core(clk,
 	else if(t_alloc && t_uop.oldest_first)
 	  n_oldest_first_pending = 1'b1;
 
-	if(t_alloc)
-	  begin
-	     n_in_delay_slot = t_alloc_two ? t_uop2.has_delay_slot
-			       : t_uop.has_delay_slot;
-	  end
-	
-	else if(t_clr_dq || t_clr_rob)
-	  begin
-	     /* a jmpl;rett restart puts the first instruction in a delay slot (its
-	      * nPC, if it traps, is r_last_branch_target = the rett's target) */
-	     n_in_delay_slot = n_restart_npc_valid | r_restart_npc_valid;
-	  end
-	
      end // always_comb
    
       
@@ -3077,33 +2542,6 @@ module core(clk,
      end // always_ff@ (posedge clk)
 
 
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_hilo_alloc_rat <= 'd0;
-	     r_hilo_retire_rat <= 'd0;
-	  end
-	else
-	  begin
-	     r_hilo_alloc_rat <= t_rat_copy ? r_hilo_retire_rat : n_hilo_alloc_rat;
-	     r_hilo_retire_rat <= n_hilo_retire_rat;
-	  end
-     end
-
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_fcr_alloc_rat <= 'd0;
-	     r_fcr_retire_rat <= 'd0;
-	  end
-	else
-	  begin
-	     r_fcr_alloc_rat <= t_rat_copy ? r_fcr_retire_rat : n_fcr_alloc_rat;
-	     r_fcr_retire_rat <= n_fcr_retire_rat;
-	  end
-     end
 
    always_ff@(posedge clk)
      begin
@@ -3225,8 +2663,6 @@ module core(clk,
 	n_alloc_rat = r_alloc_rat;
 	t_rat_wr1 = 1'b0;
 	n_icc_alloc_rat = r_icc_alloc_rat;
-	n_hilo_alloc_rat = r_hilo_alloc_rat;
-	n_fcr_alloc_rat = r_fcr_alloc_rat;
 	n_fp_alloc_rat = r_fp_alloc_rat;
 	
 	t_alloc_uop = t_uop;
@@ -3249,10 +2685,6 @@ module core(clk,
 	  t_alloc_uop.srcA = r_fp_alloc_rat[t_uop.srcA[4:0]];
 	if(t_uop.fp_srcB_valid)
 	  t_alloc_uop.srcB = r_fp_alloc_rat[t_uop.srcB[4:0]];
-	if(t_uop.srcD_valid)
-	  begin
-	     t_alloc_uop.srcD = w_rat_rd3;   /* slot 2's port (allocates alone) */
-	  end
 	/* an icc reader takes the youngest icc version (srcC carries nothing) */
 	if(t_uop.flags_src_valid)
 	  begin
@@ -3265,16 +2697,6 @@ module core(clk,
 	  end
 	if(t_uop.fp_srcC_valid)
 	  t_alloc_uop.srcC = r_fp_alloc_rat[t_uop.srcC[4:0]];
-
-	if(t_uop.hilo_src_valid)
-	  begin
-	     t_alloc_uop.hilo_src = r_hilo_alloc_rat;
-	  end
-	/* FCR source overloads the hilo_src field (mutually exclusive with hilo_src_valid) */
-	else if(t_uop.fcr_src_valid)
-	  begin
-	     t_alloc_uop.hilo_src = `LG_HILO_PRF_ENTRIES'(r_fcr_alloc_rat);
-	  end
 
 	//2nd uop begins here
 	if(t_uop2.srcA_valid)
@@ -3294,7 +2716,7 @@ module core(clk,
 	if(t_uop2.fp_srcB_valid)
 	  t_alloc_uop2.srcB = (t_uop.fp_dst_valid && (t_uop2.srcB[4:0] == t_uop.dst[4:0])) ?
 			      n_fp_prf_entry : r_fp_alloc_rat[t_uop2.srcB[4:0]];
-	/* slot 2 never renames srcD / srcC from the GPRs: such a uop allocates alone,
+	/* slot 2 never renames srcC from the GPRs: such a uop allocates alone,
 	 * from slot 1 */
 	if(t_uop2.flags_src_valid)
 	  begin
@@ -3306,18 +2728,6 @@ module core(clk,
 	if(t_uop2.fp_srcC_valid)
 	  t_alloc_uop2.srcC = (t_uop.fp_dst_valid && (t_uop2.srcC[4:0] == t_uop.dst[4:0])) ?
 			      n_fp_prf_entry : r_fp_alloc_rat[t_uop2.srcC[4:0]];
-
-	if(t_uop2.hilo_src_valid)
-	  begin
-	     t_alloc_uop2.hilo_src = t_uop.hilo_dst_valid ? n_hilo_prf_entry :
-				     r_hilo_alloc_rat;
-	  end
-	/* FCR source for slot 1, with bypass from a slot-0 FCR dst */
-	else if(t_uop2.fcr_src_valid)
-	  begin
-	     t_alloc_uop2.hilo_src = {{(`LG_HILO_PRF_ENTRIES-`LG_FCR_PRF_ENTRIES){1'b0}},
-				      (t_uop.fcr_dst_valid ? n_fcr_prf_entry : r_fcr_alloc_rat)};
-	  end
 	
 
 	if(t_alloc)
@@ -3335,27 +2745,11 @@ module core(clk,
 		       t_alloc_uop.icc_dst = w_icc_entry;
 		    end
 		  t_alloc_uop.dst = n_prf_entry;
-		  if(t_uop.dst2_valid)
-		    begin
-		       t_rat_wr1 = 1'b1;
-		       t_alloc_uop.dst2 = n_prf_entry2;
-		    end
-	       end
-	     else if(t_uop.fcr_dst_valid)
-	       begin
-		  n_fcr_alloc_rat = n_fcr_prf_entry;
-		  t_alloc_uop.hilo_dst = `LG_HILO_PRF_ENTRIES'(n_fcr_prf_entry);
 	       end
 	     else if(t_uop.fp_dst_valid)
 	       begin
 		  n_fp_alloc_rat[t_uop.dst[4:0]] = n_fp_prf_entry;
 		  t_alloc_uop.dst = n_fp_prf_entry;
-	       end
-	     /* Y (the HILO rename) beside rd: a multiply writes both */
-	     if(t_uop.hilo_dst_valid)
-	       begin
-		  n_hilo_alloc_rat = n_hilo_prf_entry;
-		  t_alloc_uop.hilo_dst = n_hilo_prf_entry;
 	       end
 
 	     t_alloc_uop.rob_ptr = r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0];
@@ -3407,23 +2801,15 @@ module core(clk,
 	t_rrat_idx1 = 'd0;
 	t_rrat_val1 = 'd0;
 	n_icc_retire_rat = r_icc_retire_rat;
-	n_hilo_retire_rat = r_hilo_retire_rat;
-	n_fcr_retire_rat = r_fcr_retire_rat;
 	n_fp_retire_rat = r_fp_retire_rat;
 	
 	
 	
-	t_free_hilo = 1'b0;
-	t_free_hilo_ptr = 'd0;
-	t_free_fcr = 1'b0;
-	t_free_fcr_ptr = 'd0;
 	t_free_fp_reg = 1'b0;
 	t_free_fp_reg_ptr = 'd0;
 	t_free_fp_reg_two = 1'b0;
 	t_free_fp_reg_two_ptr = 'd0;
 
-	n_retire_hilo_prf_free = r_retire_hilo_prf_free;
-	n_retire_fcr_prf_free = r_retire_fcr_prf_free;
 	n_retire_fp_prf_free = r_retire_fp_prf_free;
 	
 	n_branch_pc = {{HI_EBITS{1'b0}}, 32'd0};
@@ -3449,20 +2835,6 @@ module core(clk,
 		    begin
 		       n_icc_retire_rat[t_rob_head.fdst] = t_rob_head.icc_pdst;
 		    end
-		  if(t_rob_head.valid_dst2)
-		    begin
-		       t_rrat_wr1 = 1'b1;
-		       t_rrat_idx1 = arch_idx(t_rob_head.ldst + 'd1);
-		       t_rrat_val1 = t_rob_head.pdst2;
-		    end
-	       end
-	     else if(t_rob_head.valid_fcr_dst)
-	       begin
-		  t_free_fcr = 1'b1;
-		  t_free_fcr_ptr = t_rob_head.old_pdst[`LG_FCR_PRF_ENTRIES-1:0];
-		  n_fcr_retire_rat = t_rob_head.pdst[`LG_FCR_PRF_ENTRIES-1:0];
-		  n_retire_fcr_prf_free[t_rob_head.pdst[`LG_FCR_PRF_ENTRIES-1:0]] = 1'b0;
-		  n_retire_fcr_prf_free[t_rob_head.old_pdst[`LG_FCR_PRF_ENTRIES-1:0]] = 1'b1;
 	       end
 	     else if(t_rob_head.valid_fp_dst)
 	       begin
@@ -3471,15 +2843,6 @@ module core(clk,
 		  n_fp_retire_rat[t_rob_head.ldst[4:0]] = t_rob_head.pdst;
 		  n_retire_fp_prf_free[t_rob_head.pdst[`LG_FP_PRF_ENTRIES-1:0]] = 1'b0;
 		  n_retire_fp_prf_free[t_rob_head.old_pdst[`LG_FP_PRF_ENTRIES-1:0]] = 1'b1;
-	       end
-	     /* Y beside rd (only the head: t_retire_two excludes a Y writer second) */
-	     if(t_rob_head.valid_hilo_dst)
-	       begin
-		  t_free_hilo = 1'b1;
-		  t_free_hilo_ptr = t_rob_head.old_hilo_pdst;
-		  n_hilo_retire_rat = t_rob_head.hilo_pdst;
-		  n_retire_hilo_prf_free[t_rob_head.hilo_pdst] = 1'b0;
-		  n_retire_hilo_prf_free[t_rob_head.old_hilo_pdst] = 1'b1;
 	       end
 
 	     if(t_retire_two && t_rob_next_head.valid_dst)
@@ -3532,8 +2895,6 @@ module core(clk,
      begin
 	t_rob_tail.faulted  = 1'b0;
 	t_rob_tail.valid_dst  = 1'b0;
-	t_rob_tail.valid_hilo_dst = 1'b0;
-	t_rob_tail.valid_fcr_dst = 1'b0;
 	t_rob_tail.valid_fp_dst = 1'b0;
 	t_rob_tail.ldst  = 'd0;
 	t_rob_tail.pdst  = 'd0;
@@ -3543,11 +2904,6 @@ module core(clk,
 	t_rob_tail.old_icc_pdst = 'd0;
 	t_rob_tail.fdst = t_uop.fdst;
 	t_rob_tail.crack0 = t_uop.crack0;
-	t_rob_tail.valid_dst2 = 1'b0;
-	t_rob_tail.pdst2 = 'd0;
-	t_rob_tail.old_pdst2 = 'd0;
-	t_rob_tail.hilo_pdst = 'd0;
-	t_rob_tail.old_hilo_pdst = 'd0;
 	/* renamed srcA + its arch name, for the retire trace's rename self-check */
 	t_rob_tail.srcA_ptr  = t_alloc_uop.srcA;
 	t_rob_tail.srcA_arch = t_uop.srcA;
@@ -3558,11 +2914,10 @@ module core(clk,
 	t_rob_tail.target_pc = t_alloc_uop.pc + 'd4;
 
 	t_rob_tail.is_call = t_alloc_uop.is_call;
-	t_rob_tail.is_irq = t_alloc_uop.op == IRQ;
 	t_rob_tail.is_ret = t_alloc_uop.is_ret;
 	t_rob_tail.is_cache  = t_alloc_uop.is_cache;
 	t_rob_tail.cache_act = t_alloc_uop.cache_act;
-	t_rob_tail.is_indirect = (t_alloc_uop.op == S_JMPL);
+	t_rob_tail.is_indirect = 1'b0;   /* was SPARC jmpl: no PowerPC op trains the BTB as indirect yet */
 	
 	t_rob_tail.is_ii = 1'b0;
 	t_rob_tail.is_fpe = 1'b0;
@@ -3578,9 +2933,6 @@ module core(clk,
 	t_rob_tail.is_store = is_store(t_alloc_uop.op);
 
 	
-	t_rob_tail.in_delay_slot = r_in_delay_slot;
-	t_rob_tail.dcti = r_in_delay_slot & (t_alloc_uop.is_br | t_alloc_uop.is_call | (t_alloc_uop.op == S_JMPL)) &
-			  (t_alloc_uop.op != S_RETT);   /* jmpl;rett has its own restart */
 	t_rob_tail.data = 'd0;
 	t_rob_tail.opcode = t_alloc_uop.op;
 	t_rob_tail.bpu_idx = t_alloc_uop.bpu_idx;
@@ -3589,8 +2941,6 @@ module core(clk,
 	
 	t_rob_next_tail.faulted  = 1'b0;
 	t_rob_next_tail.valid_dst  = 1'b0;
-	t_rob_next_tail.valid_hilo_dst = 1'b0;
-	t_rob_next_tail.valid_fcr_dst = 1'b0;
 	t_rob_next_tail.valid_fp_dst = 1'b0;
 	t_rob_next_tail.ldst  = 'd0;
 	t_rob_next_tail.pdst  = 'd0;
@@ -3600,11 +2950,6 @@ module core(clk,
 	t_rob_next_tail.old_icc_pdst = 'd0;
 	t_rob_next_tail.fdst = t_uop2.fdst;
 	t_rob_next_tail.crack0 = t_uop2.crack0;
-	t_rob_next_tail.valid_dst2 = 1'b0;
-	t_rob_next_tail.pdst2 = 'd0;
-	t_rob_next_tail.old_pdst2 = 'd0;
-	t_rob_next_tail.hilo_pdst = 'd0;
-	t_rob_next_tail.old_hilo_pdst = 'd0;
 	t_rob_next_tail.srcA_ptr  = t_alloc_uop2.srcA;
 	t_rob_next_tail.srcA_arch = t_uop2.srcA;
 	t_rob_next_tail.post_restart = r_post_restart_arm & ~t_alloc;
@@ -3612,12 +2957,11 @@ module core(clk,
 	t_rob_next_tail.target_pc = t_alloc_uop2.pc + 'd4;
 	t_rob_next_tail.opcode = t_alloc_uop2.op;
 	t_rob_next_tail.is_call = t_alloc_uop2.is_call;
-	t_rob_next_tail.is_irq = t_alloc_uop2.op == IRQ;
 	
 	t_rob_next_tail.is_ret = t_alloc_uop2.is_ret;
 	t_rob_next_tail.is_cache = t_alloc_uop2.is_cache;
 	t_rob_next_tail.cache_act = t_alloc_uop2.cache_act;
-	t_rob_next_tail.is_indirect = (t_alloc_uop2.op == S_JMPL);
+	t_rob_next_tail.is_indirect = 1'b0;
 	t_rob_next_tail.is_fpe = 1'b0;
 	t_rob_next_tail.fp_set_flags = 1'b0;
 	t_rob_next_tail.overflow = 1'b0;
@@ -3631,21 +2975,11 @@ module core(clk,
 	t_rob_next_tail.is_br = t_alloc_uop2.is_br;	
 	t_rob_next_tail.is_store = is_store(t_alloc_uop2.op);
 	
-	t_rob_next_tail.in_delay_slot = r_in_delay_slot;
-	t_rob_next_tail.dcti = r_in_delay_slot & (t_alloc_uop2.is_br | t_alloc_uop2.is_call | (t_alloc_uop2.op == S_JMPL)) &
-			       (t_alloc_uop2.op != S_RETT);
 	t_rob_next_tail.data = 'd0;
 	t_rob_next_tail.bpu_idx = t_alloc_uop2.bpu_idx;
 	t_rob_next_tail.br_pred = t_alloc_uop2.br_pred;
 	t_rob_next_tail.oldest_first = t_uop2.oldest_first;
 	
-	t_rob_tail.has_delay_slot = t_alloc_uop.has_delay_slot;
-	t_rob_tail.has_nullifying_delay_slot = t_alloc_uop.has_nullifying_delay_slot;
-	t_rob_tail.annul_skip = t_alloc_uop.annul_skip;
-
-	t_rob_next_tail.has_delay_slot = t_uop2.has_delay_slot;
-	t_rob_next_tail.has_nullifying_delay_slot = t_uop2.has_nullifying_delay_slot;
-	t_rob_next_tail.annul_skip = t_uop2.annul_skip;
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	// unconditional defaults so the cycle fields never infer a latch (only assigned in if(t_alloc)/if(t_alloc_two) below)
 	t_rob_tail.fetch_cycle = t_alloc_uop.fetch_cycle;
@@ -3673,15 +3007,6 @@ module core(clk,
 		  t_rob_tail.valid_flags_dst = t_uop.flags_dst_valid;
 		  t_rob_tail.icc_pdst = w_icc_entry;
 		  t_rob_tail.old_icc_pdst = r_icc_alloc_rat[t_uop.fdst];
-		  t_rob_tail.valid_dst2 = t_uop.dst2_valid;
-		  t_rob_tail.pdst2 = n_prf_entry2;
-		  t_rob_tail.old_pdst2 = w_rat_old1;   /* slot 2's port (an ldd allocates alone) */
-	       end
-	     else if(t_uop.fcr_dst_valid)
-	       begin
-		  t_rob_tail.valid_fcr_dst = 1'b1;
-		  t_rob_tail.pdst = {{(`LG_PRF_ENTRIES-`LG_FCR_PRF_ENTRIES){1'b0}}, n_fcr_prf_entry};
-		  t_rob_tail.old_pdst = {{(`LG_PRF_ENTRIES-`LG_FCR_PRF_ENTRIES){1'b0}}, r_fcr_alloc_rat};
 	       end
 	     else if(t_uop.fp_dst_valid)
 	       begin
@@ -3689,12 +3014,6 @@ module core(clk,
 		  t_rob_tail.ldst = t_uop.dst;
 		  t_rob_tail.pdst = n_fp_prf_entry;
 		  t_rob_tail.old_pdst = r_fp_alloc_rat[t_uop.dst[4:0]];
-	       end
-	     if(t_uop.hilo_dst_valid)
-	       begin
-		  t_rob_tail.valid_hilo_dst = 1'b1;
-		  t_rob_tail.hilo_pdst = n_hilo_prf_entry;
-		  t_rob_tail.old_hilo_pdst = r_hilo_alloc_rat;
 	       end
 	     
 	     if(t_fold_uop)
@@ -3708,10 +3027,6 @@ module core(clk,
 		       t_rob_tail.is_ii = 1'b1;
 		       t_rob_tail.data = `MEM_WIDTH'(t_uop.imm[7:0]);   /* the decode trap type */
 		       t_rob_tail.mmu = t_uop.mmu;   /* an instruction_access_exception's FSR */
-		    end
-		  else if(t_uop.op == IRQ)
-		    begin
-		       t_rob_tail.faulted = 1'b1;
 		    end
 	       end
 	     
@@ -3727,11 +3042,6 @@ module core(clk,
 	     t_rob_next_tail.alloc_cycle = r_cycle;
 	     t_rob_next_tail.complete_cycle = 'd0;
 `endif
-	     //t_uop.has_delay_slot
-	     t_rob_next_tail.in_delay_slot = t_uop.has_delay_slot;
-	     t_rob_next_tail.dcti = t_uop.has_delay_slot & (t_uop2.is_br | t_uop2.is_call | (t_uop2.op == S_JMPL)) &
-				    (t_uop2.op != S_RETT);
-
 	     if(t_uop2.dst_valid)
 	       begin
 		  t_rob_next_tail.valid_dst = 1'b1;
@@ -3768,10 +3078,6 @@ module core(clk,
 		       t_rob_next_tail.data = `MEM_WIDTH'(t_uop2.imm[7:0]);
 		       t_rob_next_tail.mmu = t_uop2.mmu;
 		    end
-		  else if(t_uop2.op == IRQ)
-		    begin
-		       t_rob_next_tail.faulted = 1'b1;
-		    end
 	       end // if (t_fold_uop2)
 	  end // if (t_alloc_two)
 	
@@ -3803,14 +3109,14 @@ module core(clk,
 		   * freed + reallocated (find-lowest free list) to a younger load that
 		   * sits behind the dataless graduated store in the L1D -> deadlock
 		   * (applu jacld_ wedge), or to an op that completes -> wrong store data. */
-		  /* a store waits for its data; an ldd for its parked rd+1 (exec.sv) */
-		  r_rob_sd_complete[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop.is_mem & (t_uop.srcB_valid | (t_uop.fp_srcB_valid & t_uop.is_store) | t_uop.dst2_valid));
+		  /* a store waits for its data */
+		  r_rob_sd_complete[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop.is_mem & (t_uop.srcB_valid | (t_uop.fp_srcB_valid & t_uop.is_store)));
 	       end
 	     if(t_alloc_two)
 	       begin
 		  r_rob_is_mem[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.is_mem;
 		  r_rob_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_fold_uop2;
-		  r_rob_sd_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop2.is_mem & (t_uop2.srcB_valid | (t_uop2.fp_srcB_valid & t_uop2.is_store) | t_uop2.dst2_valid));
+		  r_rob_sd_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop2.is_mem & (t_uop2.srcB_valid | (t_uop2.fp_srcB_valid & t_uop2.is_store)));
 	       end
 	     if(t_complete_valid_1)
 	       begin
@@ -3831,10 +3137,6 @@ module core(clk,
 	     if(t_core_store_data_ptr_valid)
 	       begin
 		  r_rob_sd_complete[t_core_store_data_ptr] <= 1'b1;
-	       end
-	     if(w_ldd_lo_done)
-	       begin
-		  r_rob_sd_complete[w_ldd_lo_rob] <= 1'b1;
 	       end
 	  end
      end // always_ff@ (posedge clk)
@@ -4303,43 +3605,6 @@ module core(clk,
      begin
 	if(reset)
 	  begin
-	     for(integer i = 0; i < N_HILO_ENTRIES; i = i + 1)
-	       begin
-		  r_hilo_prf_free[i] <= (i==0) ? 1'b0 : 1'b1;
-		  r_retire_hilo_prf_free[i] <= (i==0) ? 1'b0 : 1'b1;
-	       end
-	  end
-	else
-	  begin
-	     r_hilo_prf_free <= t_rat_copy ? r_retire_hilo_prf_free : n_hilo_prf_free;
-	     r_retire_hilo_prf_free <= n_retire_hilo_prf_free;
-	  end
-     end
-
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     for(integer i = 0; i < N_FCR_ENTRIES; i = i + 1)
-	       begin
-		  r_fcr_prf_free[i] <= (i==0) ? 1'b0 : 1'b1;
-		  r_retire_fcr_prf_free[i] <= (i==0) ? 1'b0 : 1'b1;
-	       end
-	  end
-	else
-	  begin
-	     r_fcr_prf_free <= t_rat_copy ? r_retire_fcr_prf_free : n_fcr_prf_free;
-	     r_retire_fcr_prf_free <= n_retire_fcr_prf_free;
-	  end
-     end // always_ff@ (posedge clk)
-   
-   
-
-
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
 	     /* the initial RAT maps the 16 used (even) arch pairs to physical 0, 2,
 	      * .. 30 (the odd slots alias them): only those are taken */
 	     for(integer i = 0; i < N_FP_PRF_ENTRIES; i = i + 1)
@@ -4358,26 +3623,6 @@ module core(clk,
 
 
    
-   find_lowest_set_bit#(`LG_HILO_PRF_ENTRIES) ffs_hilo(.in(r_hilo_prf_free),
-						 .y(t_hilo_ffs));
-
-   find_lowest_set_bit#(`LG_FCR_PRF_ENTRIES) ffs_fcr(.in(r_fcr_prf_free),
-						.y(t_fcr_ffs));
-   always_comb
-     begin
-	n_fcr_prf_free = r_fcr_prf_free;
-	n_fcr_prf_entry = t_fcr_ffs[`LG_FCR_PRF_ENTRIES-1:0];
-
-	if(t_alloc & t_uop.fcr_dst_valid)
-	  begin
-	     n_fcr_prf_free[n_fcr_prf_entry] = 1'b0;
-	  end
-	if(t_free_fcr)
-	  begin
-	     n_fcr_prf_free[t_free_fcr_ptr] = 1'b1;
-	  end
-     end // always_comb
-
    /* FP free-list banked to match fp_regfile: bank0 = low half (ptr MSB=0) = fpu-arith
     * results; bank1 = high half (MSB=1) = mem-pipe FP results (loads + mtc1).  Allocate
     * the (single, per the gating) fp dst from the bank matching its producing write port
@@ -4412,21 +3657,6 @@ module core(clk,
 	  n_fp_prf_free[t_free_fp_reg_two_ptr[`LG_FP_PRF_ENTRIES-1:0]] = 1'b1;
      end
 
-   always_comb
-     begin
-	n_hilo_prf_free = r_hilo_prf_free;
-	n_hilo_prf_entry = t_hilo_ffs[`LG_HILO_PRF_ENTRIES-1:0];
-	
-	if(t_alloc & t_uop.hilo_dst_valid)
-	  begin
-	     n_hilo_prf_free[n_hilo_prf_entry] = 1'b0;
-	  end
-	if(t_free_hilo)
-	  begin
-	     n_hilo_prf_free[t_free_hilo_ptr] = 1'b1;
-	  end
-	
-     end // always_comb
 
    always_ff@(posedge clk)
      begin
@@ -4449,8 +3679,7 @@ module core(clk,
 	     t_gpr_ffs_full = r_bank_sel ? w_alu_even_full : w_alu_odd_full;
 	     t_gpr_pool     = {1'b0, ~r_bank_sel};
 	  end
-	/* ldd's rd+1 (the second allocator) is a load result too: the MEM bank */
-	if(t_uop2.is_mem | t_uop.dst2_valid)
+	if(t_uop2.is_mem)
 	  begin
 	     t_gpr_ffs2      = r_bank_sel ? w_ffs_mem_odd : w_ffs_mem_even;
 	     t_gpr_ffs2_full = r_bank_sel ? w_mem_odd_full : w_mem_even_full;
@@ -4471,22 +3700,20 @@ module core(clk,
      end // always_comb
 
    /* integer frees at retire (r9999's scheme): a GPR writer frees the register it
-    * displaces (old_pdst; an ldd's rd+1 old_pdst2); one whose rd is %g0 (an
-    * icc-only writer such as cmp) frees its own pdst, which nothing maps. */
+    * displaces (old_pdst); one whose rd is arch 0 (a flag-only writer such as
+    * cmp) frees its own pdst, which nothing maps. */
    wire w_ret0 = t_retire & t_rob_head.valid_dst;
    wire w_ret0_gpr = w_ret0 & (t_rob_head.ldst != 'd0);
-   wire w_ret0_dst2 = w_ret0 & t_rob_head.valid_dst2;   /* ldd: always retires as the head */
    wire w_ret1 = t_retire & t_retire_two & t_rob_next_head.valid_dst;
    wire w_ret1_gpr = w_ret1 & (t_rob_next_head.ldst != 'd0);
    wire [`LG_PRF_ENTRIES-1:0] w_free0 = w_ret0_gpr ? t_rob_head.old_pdst : t_rob_head.pdst;
    wire [`LG_PRF_ENTRIES-1:0] w_free1 = w_ret1_gpr ? t_rob_next_head.old_pdst : t_rob_next_head.pdst;
-   /* two free ports, as the retire RAT: port 0 is the head, port 1 an ldd's
-    * rd+1 or the second retiree (an ldd retires alone).  Port 1 pushes after
-    * port 0. */
+   /* two free ports, as the retire RAT: port 0 is the head, port 1 the second
+    * retiree.  Port 1 pushes after port 0. */
    wire w_fp0_set = w_ret0;
    wire [`LG_PRF_ENTRIES-1:0] w_fp0_set_idx = w_free0;
-   wire w_fp1_set = w_ret0_dst2 | w_ret1;
-   wire [`LG_PRF_ENTRIES-1:0] w_fp1_set_idx = w_ret0_dst2 ? t_rob_head.old_pdst2 : w_free1;
+   wire w_fp1_set = w_ret1;
+   wire [`LG_PRF_ENTRIES-1:0] w_fp1_set_idx = w_free1;
 
    /* the integer free list: four FIFOs of free physical register numbers
     * (free_fifo.sv), one per PRF quadrant.  p[LG_PRF_ENTRIES-1] selects the
@@ -4528,7 +3755,7 @@ module core(clk,
    wire w_push0_ok = w_fp0_set & (w_fp0_set_idx != 'd0);   /* p0 is pinned */
    wire w_push1_ok = w_fp1_set & (w_fp1_set_idx != 'd0);
    wire w_pop1 = t_alloc & t_uop.dst_valid;
-   wire w_pop2 = (t_alloc_two & t_uop2.dst_valid) | (t_alloc & t_uop.dst2_valid);
+   wire w_pop2 = t_alloc_two & t_uop2.dst_valid;
    wire w_fl_recover = t_rat_copy;
 
    logic [`LG_PRF_ENTRIES-1:0] w_fl_head[3:0];
@@ -4551,7 +3778,6 @@ module core(clk,
 	   wire w_c1 = w_push1_ok & (gpr_pool(w_fp1_set_idx) == q);
 	   wire w_pop = (w_pop1 & (t_gpr_pool == q)) | (w_pop2 & (t_gpr_pool2 == q));
 	   wire [1:0] w_commit = {1'b0, w_ret0 & (gpr_pool(t_rob_head.pdst) == q)} +
-				 {1'b0, w_ret0_dst2 & (gpr_pool(t_rob_head.pdst2) == q)} +
 				 {1'b0, w_ret1 & (gpr_pool(t_rob_next_head.pdst) == q)};
 	   free_fifo #(.LG_Q(LG_N_POOL), .W(`LG_PRF_ENTRIES))
 	   fl (.clk(clk),
@@ -4642,91 +3868,7 @@ module core(clk,
      end
 `endif
 
-   logic t_dec0_in_delay_slot, t_dec1_in_delay_slot;
-   logic n_dec_delay_slot, r_dec_delay_slot;
-   
-   always_comb
-     begin
-	n_dec_delay_slot = r_dec_delay_slot;
-	t_dec0_in_delay_slot = 1'b0;
-	t_dec1_in_delay_slot = 1'b0;
-	
-	if(t_push_dq_two)
-	  begin
-	     if(r_dec_delay_slot)
-	       begin
-		  t_dec0_in_delay_slot = 1'b1;
-		  n_dec_delay_slot = insn_two.is_branch;
-	       end
-	     else
-	       begin
-		  if(insn.is_branch)
-		    begin
-		       t_dec1_in_delay_slot = 1'b1;
-		    end
-		  else if(insn_two.is_branch)
-		    begin
-		       n_dec_delay_slot = 1'b1;
-		    end
-	       end
-	  end // if (t_push_dq_two)
-	else if(t_push_dq_one)
-	  begin
-	     if(r_dec_delay_slot)
-	       begin
-		  t_dec0_in_delay_slot = 1'b1;
-		  n_dec_delay_slot = 1'b0;
-	       end
-	     else
-	       begin
-		  if(insn.is_branch)
-		    begin
-		       n_dec_delay_slot = 1'b1;		       
-		    end
-	       end
-	  end
-     end // always_comb
-
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_dec_delay_slot <= 1'b0;
-	  end
-	else
-	  begin
-	     /* also reset when only the DQ is cleared (serialize / CACHE_FLUSH /
-	      * HALT / exception restarts, none of which restart INTO a delay slot):
-	      * a stale 1 made the refetched first branch look like a delay slot, so
-	      * ITS real delay slot looked like an ordinary insn and the irq/xflush
-	      * injection could replace it (caught on silicon: IRIX swtch lost a
-	      * delay-slot `lw s2` -> KERNEL FAULT badvaddr 0x1e8). */
-	     r_dec_delay_slot <= (t_clr_rob | t_clr_dq) ? 1'b0 : n_dec_delay_slot;
-	  end
-     end // always_ff@ (posedge clk)
-   //t_push_dq_one
-   //t_push_dq_two
-
-   
-
-   /* SPARC state outside the renamed registers (icc rides in the integer PRF,
-    * Y on the HILO rename).  Committed values, changed at retire: WRPSR/WRTBR
-    * and RETT are serializing, so nothing younger has decoded against the old
-    * values when they retire. */
-   logic		  r_psr_s, n_psr_s;
-   assign psr_s = r_psr_s;
-   logic		  r_psr_ps, n_psr_ps;
-   logic		  r_psr_et, n_psr_et;
-   logic		  r_psr_ef, n_psr_ef;
-   logic [3:0]		  r_psr_pil, n_psr_pil;
-   logic [31:12] 	  r_tbr_tba, n_tbr_tba;
-   logic [7:0] 		  r_tbr_tt, n_tbr_tt;   /* written when a trap is taken */
-
-`ifdef VERILATOR
-   /* checkpoint resume: the state registers at reset (0 = PSR, 2 = TBR) */
-   import "DPI-C" function int have_checkpoint();
-   import "DPI-C" function int ckpt_sreg(input int id);
-`endif
+   assign psr_s = 1'b0;
 
 `ifdef VERILATOR
    logic [31:0] r_stall_dbg, r_ser_dbg;
@@ -4740,11 +3882,6 @@ module core(clk,
      end
    always_ff@(negedge clk)
      begin
-	if(!reset && w_take_trap)
-	  begin
-	     $display("[FREE] cyc %0d trap tt %02x pc %x ds %b: free %0d", r_cycle, w_trap_tt, t_rob_head.pc,
-		      t_rob_head.in_delay_slot, 32'(w_fl_count[0]) + 32'(w_fl_count[1]) + 32'(w_fl_count[2]) + 32'(w_fl_count[3]));
-	  end
 	if(!reset && (r_state == WAIT_FOR_SERIALIZE_AND_RESTART) && (r_ser_dbg == 32'd5000))
 	  begin
 	     $display("[SERSTALL] cyc %0d head pc %x op %0d complete %b st_pending %b memq_empty %b", r_cycle, t_rob_head.pc, t_rob_head.opcode,
@@ -4752,62 +3889,14 @@ module core(clk,
 	  end
 	if(!reset && (r_stall_dbg == 32'd5000))
 	  begin
-	     $display("[STALL] cyc %0d state %0d: dq head pc %x op %0d ser %b ii %b | rob_full %b uq_full %b iprf %b hlprf %b fprf %b fcrprf %b nf_inj %b dec_hold %b ds %b",
+	     $display("[STALL] cyc %0d state %0d: dq head pc %x op %0d ser %b ii %b | rob_full %b uq_full %b iprf %b fprf %b ds %b",
 		      r_cycle, r_state, t_uop.pc, t_uop.op, t_uop.serializing_op, (t_uop.op == II), t_rob_full, t_uq_full,
-		      t_enough_iprfs, t_enough_hlprfs, t_enough_fprfs, t_enough_fcrprfs, r_nf_inj, w_dec_hold, r_ds_done);
+		      t_enough_iprfs, t_enough_fprfs, r_ds_done);
 	  end
      end
 `endif
 
-`ifdef VERILATOR
-   /* the committed PSR fields after each retire cycle, for the checker (the
-    * CWP field and the WIM argument are 0: no register windows) */
-   import "DPI-C" function void rtl_sregs(input int psr, input int wim);
-   always_ff@(posedge clk)
-     begin
-	if(!reset && t_retire)
-	  begin
-	     rtl_sregs(int'({n_psr_ef, n_psr_pil, n_psr_s, n_psr_ps, n_psr_et, 5'd0}), 0);
-	  end
-     end
-`endif
-
-   /* ---- SPARC traps ---- */
-   /* the trap type of the faulting ROB head: decode traps (II) and exec traps
-    * carry it in data[7:0]; an exec op that is not implemented is
-    * illegal_instruction; a misaligned access mem_address_not_aligned */
-   wire [7:0] w_trap_tt = (t_rob_head.is_ii | t_rob_head.trap) ?
-			  ((t_rob_head.data[7:0] != 8'd0) ? t_rob_head.data[7:0] : 8'h02) :
-			  t_rob_head.is_bad_addr ? 8'h07 :
-			  t_rob_head.mmu.fault ? 8'h09 :   /* data_access_exception */
-			  t_rob_head.is_bus_err ? 8'h29 :
-			  t_rob_head.is_fpe ? 8'h08 :   /* fp_exception */
-			  8'h02;
-   /* the ROB head is a CTI in another CTI's delay slot (a DCTI couple) */
-   wire w_head_dcti = t_rob_head.dcti;
-   /* nPC of the trapped instruction: a delay slot's is its branch's target */
-   wire [`M_WIDTH-1:0] w_trap_npc = t_rob_head.in_delay_slot ? r_last_branch_target : (t_rob_head.pc + 'd4);
-   /* MCR.NF: a data-access fault at the ROB head is recorded (mmu_fault_valid)
-    * but not trapped, whatever ET is: the instruction is skipped -- its access
-    * was never made, a load's rd keeps its value -- and execution goes on at its
-    * npc (interpret.cc: "the access is dropped") */
-   wire w_nf_skip = (r_state == ARCH_FAULT) & t_rob_head.mmu.fault & mmu_ctrl_nf;
-   wire w_take_trap = (r_state == ARCH_FAULT) & r_psr_et & !w_nf_skip;
-   /* an fp_exception's ftt: an FPop the FPU punted (a denormal operand or a tiny
-    * result: unfinished_FPop) or one with an enabled IEEE exception (exec.sv
-    * w_fp_fault), or an unimplemented FPop (decode: II with tt 8) */
-   wire w_fpe_ii = t_rob_head.is_ii & (t_rob_head.data[7:0] == 8'h08);
-   wire w_fsr_trap = w_take_trap & (t_rob_head.is_fpe | w_fpe_ii);
-   wire [2:0] w_fsr_ftt = w_fpe_ii ? 3'd3 :
-			  r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]][5] ? 3'd2 : 3'd1;
-   assign trap_taken = w_take_trap;
-   assign trap_taken_tt = w_trap_tt;
-   assign trap_taken_pc = t_rob_head.pc[31:0];
-   /* an interrupt the next decoded instruction takes instead of executing: traps
-    * enabled and the level above PIL (15 is non-maskable).  PSR writes serialize
-    * decode, so the committed ET/PIL are the ones in force here. */
-   wire w_irq = r_psr_et & (irl != 4'd0) & ((irl == 4'd15) | (irl > r_psr_pil));
-   /* the fault status/address are recorded with the trap, never for a wrong-path
+   /* the fault status/address are recorded at the fault, never for a wrong-path
     * access (the ISS records them at the access, which is the same instruction) */
    /* (a data bus error is recorded by the L1D at its response, l1d.sv buserr_*) */
    assign mmu_fault_valid = (r_state == ARCH_FAULT) & t_rob_head.mmu.fault;
@@ -4820,25 +3909,11 @@ module core(clk,
      begin
 	if(!reset && (r_state == ARCH_FAULT))
 	  begin
-	     $display(">>>>>>>> at cycle %0d, trap tt %02x at pc %x npc %x, et %b",
-		      r_cycle, w_trap_tt, t_rob_head.pc, w_trap_npc, r_psr_et);
+	     $display(">>>>>>>> at cycle %0d, fault at pc %x op %0d data %02x",
+		      r_cycle, t_rob_head.pc, t_rob_head.opcode, t_rob_head.data[7:0]);
 	  end
      end
 `endif
-   /* an NF skip injects a single NOP (w_nf_uop) after its restart */
-   logic r_nf_inj, n_nf_inj;
-   logic [`M_WIDTH-1:0] r_nf_pc, r_nf_npc;
-   always_ff@(posedge clk)
-     begin
-	r_nf_inj <= reset ? 1'b0 : n_nf_inj;
-	if(w_nf_skip)
-	  begin
-	     r_nf_pc <= t_rob_head.pc;
-	     r_nf_npc <= w_trap_npc;
-	  end
-     end
-
-
 `ifdef VERILATOR
    /* debug only: free-list ownership.  With the ROB empty and the core ACTIVE
     * nothing is in flight, so every physical register but p0 is either free
@@ -4890,130 +3965,9 @@ module core(clk,
      end
 `endif
 
-   /* an NF skip's stand-in for the skipped instruction: a NOP at its pc, which
-    * retires in its place (so the checker steps it) with no architectural effect */
-   function automatic uop_t nf_uop(input logic [`M_WIDTH-1:0] pc);
-      uop_t u;
-      begin
-	 u = '0;
-	 u.op = NOP;
-	 u.pc = pc;
-	 nf_uop = u;
-      end
-   endfunction // nf_uop
-   wire uop_t w_nf_uop = nf_uop(r_nf_pc);
-   wire w_nf_push = r_nf_inj & (r_state == ACTIVE) & !t_clr_dq;
-   /* decode waits out a serializing PSR writer at the ROB head */
-   wire w_dec_hold = !t_rob_empty & retire_writes_psr(t_rob_head.opcode);
-
-   /* serializing ops whose retirement changes what decode reads (PSR.S/ET/EF).
-    * They restart the front end once COMPLETE but retire a cycle or more later,
-    * so decode holds while one is at the ROB head (it is then alone in the
-    * machine). */
-   function automatic logic retire_writes_psr(input logic [8:0] op);
-      begin
-	 retire_writes_psr = (op == S_WRPSR) | (op == S_RETT);
-      end
-   endfunction // retire_writes_psr
-
-   always_comb
-     begin
-	n_psr_s = r_psr_s;
-	n_psr_ps = r_psr_ps;
-	n_psr_et = r_psr_et;
-	n_psr_ef = r_psr_ef;
-	n_psr_pil = r_psr_pil;
-	n_tbr_tba = r_tbr_tba;
-	n_tbr_tt = r_tbr_tt;
-	if(t_retire)
-	  begin
-	     /* the serializing writers (never in the second retire slot) */
-	     if(t_rob_head.opcode == S_WRPSR)
-	       begin
-`ifdef NO_FPU
-		  n_psr_ef = 1'b0;
-`else
-		  n_psr_ef = t_rob_head.data[12];
-`endif
-		  n_psr_pil = t_rob_head.data[11:8];
-		  n_psr_s = t_rob_head.data[7];
-		  n_psr_ps = t_rob_head.data[6];
-		  n_psr_et = t_rob_head.data[5];
-	       end
-	     else if(t_rob_head.opcode == S_RETT)
-	       begin
-		  n_psr_s = r_psr_ps;
-		  n_psr_et = 1'b1;
-	       end
-	     else if(t_rob_head.opcode == S_WRTBR)
-	       begin
-		  n_tbr_tba = t_rob_head.data[31:12];
-	       end
-	  end // if (t_retire)
-	/* an NF skip's NOP injection; trap entry (ARCH_FAULT, ET=1) */
-	n_nf_inj = r_nf_inj & !w_nf_push;
-	if(w_nf_skip)
-	  begin
-	     n_nf_inj = 1'b1;
-	  end
-	if(w_take_trap)
-	  begin
-	     n_psr_ps = r_psr_s;
-	     n_psr_s = 1'b1;
-	     n_psr_et = 1'b0;
-	     n_tbr_tt = w_trap_tt;
-	  end
-     end // always_comb
-
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     /* V8 reset: S=1, ET=0 (interpret.cc initState); EF=1 as the ISS has it */
-	     r_psr_s <= 1'b1;
-	     r_psr_ps <= 1'b0;
-	     r_psr_et <= 1'b0;
-`ifdef NO_FPU
-	     r_psr_ef <= 1'b0;
-`else
-	     r_psr_ef <= 1'b1;
-`endif
-	     r_psr_pil <= 4'd0;
-	     r_tbr_tba <= 'd0;
-	     r_tbr_tt <= 'd0;
-`ifdef VERILATOR
-	     if(have_checkpoint() != 0)
-	       begin
-		  /* resume a checkpoint: PSR (S, PS, ET, EF, PIL), TBR */
-		  r_psr_s <= 1'((ckpt_sreg(0) >> 7) & 1);
-		  r_psr_ps <= 1'((ckpt_sreg(0) >> 6) & 1);
-		  r_psr_et <= 1'((ckpt_sreg(0) >> 5) & 1);
-`ifdef NO_FPU
-		  r_psr_ef <= 1'b0;
-`else
-		  r_psr_ef <= 1'((ckpt_sreg(0) >> 12) & 1);
-`endif
-		  r_psr_pil <= 4'((ckpt_sreg(0) >> 8) & 15);
-		  r_tbr_tba <= 20'(ckpt_sreg(2) >> 12);
-		  r_tbr_tt <= 8'((ckpt_sreg(2) >> 4) & 255);
-	       end
-`endif
-	  end
-	else
-	  begin
-	     r_psr_s <= n_psr_s;
-	     r_psr_ps <= n_psr_ps;
-	     r_psr_et <= n_psr_et;
-	     r_psr_ef <= n_psr_ef;
-	     r_psr_pil <= n_psr_pil;
-	     r_tbr_tba <= n_tbr_tba;
-	     r_tbr_tt <= n_tbr_tt;
-	  end
-     end // always_ff@ (posedge clk)
-
    decode_ppc dec0 (
 		    .xer(32'd0),   /* no XER SO/OV/count writers yet */
-		    .irq(w_irq),
+		    .irq(1'b0),   /* no interrupts yet */
 		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
 		    .xflush_op(w_xflush_op),
 		    .iacc_exc(insn.tlb_miss | insn.bad_va),
@@ -5033,7 +3987,7 @@ module core(clk,
 
    decode_ppc dec1 (
 		    .xer(32'd0),
-		    .irq(w_irq),
+		    .irq(1'b0),   /* no interrupts yet */
 		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
 		    .xflush_op(w_xflush_op),
 		    .iacc_exc(insn_two.tlb_miss | insn_two.bad_va),
@@ -5065,33 +4019,15 @@ module core(clk,
    
    
    logic [319:0] w_dbg_exec_snap;
-   wire w_ldd_lo_done;
-   wire [`LG_ROB_ENTRIES-1:0] w_ldd_lo_rob;
    wire w_lsu_st_pending;
-   /* the PMU's retired-instruction count (rd %asr18/19, exec.sv S_RDASR): the
-    * architectural retirements the co-sim checker steps, retire_valid and
-    * retire_two_valid */
-   logic [63:0] r_pmu_retired;
-   always_ff@(posedge clk)
-     begin
-	r_pmu_retired <= reset ? 64'd0 : (r_pmu_retired + {63'd0, retire_valid} + {63'd0, retire_two_valid});
-     end // always_ff@ (posedge clk)
 
    exec e (
-	   .ldd_lo_done(w_ldd_lo_done),
-	   .ldd_lo_rob(w_ldd_lo_rob),
-	   .sparc_psr({8'h41, 4'd0, 6'd0, 1'b0, r_psr_ef, r_psr_pil, r_psr_s, r_psr_ps, r_psr_et, 5'd0}),
-	   .sparc_tbr({r_tbr_tba, r_tbr_tt, 4'd0}),
-	   .retired_insns(r_pmu_retired),
 	   .dbg_exec_snap(w_dbg_exec_snap),
 	   .clk(clk), 
 	   .reset(reset),
 	   .core_fcsr_we(core_fcsr_we),
 	   .core_fcsr_cause6(core_fcsr_cause6),
 	   .core_fcsr_flags5(core_fcsr_flags5),
-	   .core_fsr_trap(w_fsr_trap),
-	   .core_fsr_ftt(w_fsr_ftt),
-	   .core_fsr_cexc5(r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]][4:0]),
 
 	   .divide_ready(t_divide_ready),
 `ifdef VERILATOR
@@ -5101,8 +4037,6 @@ module core(clk,
 	   .restart_complete(t_restart_complete),
 	   .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	   .head_of_rob_ptr(head_of_rob_ptr),
-	   .next_head_of_rob_ptr(next_head_of_rob_ptr),
-	   .head_of_rob_ds_committable(head_of_rob_ds_committable),
 	   .mq_wait(mq_wait),
 	   .uq_wait(uq_wait),
 	   .fp_uq_wait(fp_uq_wait),
@@ -5126,8 +4060,6 @@ module core(clk,
 	   .core_store_data_ptr_valid(t_core_store_data_ptr_valid),
 	   .core_store_data_ptr(t_core_store_data_ptr),
 	   .mem_rsp_dst_ptr_in(core_mem_rsp.dst_ptr),
-	   .mem_rsp_dst2_ptr(core_mem_rsp.dst2_ptr),
-	   .mem_rsp_dst2_valid(core_mem_rsp.dst2_valid),
 	   .mem_rsp_dst_valid_in(core_mem_rsp.dst_valid),
 	   .mem_rsp_fp_dst_in(core_mem_rsp.fp_dst),
 	   .mem_rsp_fp_merge(core_mem_rsp.fp_merge),
@@ -5243,16 +4175,7 @@ module core(clk,
 	  end
 	else
 	  begin
-	     if(w_nf_push)
-	       begin
-		  /* the queue is empty right after the NF skip's restart */
-		  t_push_dq_one = 1'b1;
-		  t_dq_push_uop = w_nf_uop;
-		  n_dq_tail_ptr = r_dq_tail_ptr + 'd1;
-		  n_dq_next_tail_ptr = r_dq_next_tail_ptr + 'd1;
-		  n_dq_cnt = n_dq_cnt + 'd1;
-	       end
-	     else if(insn_valid && w_dec0_crack && !t_dq_full && !t_dq_next_full && !r_oldest_first_pending && !w_dec_hold)
+	     if(insn_valid && w_dec0_crack && !t_dq_full && !t_dq_next_full && !r_oldest_first_pending)
 	       begin
 		  /* one cracked instruction: its two uops */
 		  t_push_dq_one = 1'b1;
@@ -5262,7 +4185,7 @@ module core(clk,
 		  n_dq_cnt = n_dq_cnt + 'd2;
 	       end
 	     else if(insn_valid && !w_dec0_crack && !t_dq_full && !(!t_dq_next_full && insn_valid_two && !w_dec1_crack) &&
-		     !r_oldest_first_pending && !w_dec_hold)
+		     !r_oldest_first_pending)
 	       begin
 		  //push one instruction (a cracked second one waits)
 		  t_push_dq_one = 1'b1;
@@ -5271,7 +4194,7 @@ module core(clk,
 		  n_dq_cnt = n_dq_cnt + 'd1;
 	       end
 	     else if(insn_valid && !w_dec0_crack && !t_dq_full && !t_dq_next_full && insn_valid_two && !w_dec1_crack &&
-		     !r_oldest_first_pending && !w_dec_hold)
+		     !r_oldest_first_pending)
 	       begin
 		  //push two instructions
 		  t_push_dq_one = 1'b1;
@@ -5328,7 +4251,7 @@ module core(clk,
 	  begin
 	     t_td_be0 = t_rob_full ? 3'd1 :
 			t_uq_full ? 3'd2 :
-			!(t_enough_iprfs & t_enough_hlprfs & t_enough_fprfs & t_enough_fcrprfs) ? 3'd3 :
+			!(t_enough_iprfs & t_enough_fprfs) ? 3'd3 :
 			r_oldest_first_pending ? 3'd4 :
 			r_pending_fault ? 3'd5 : 3'd6;
 	  end
@@ -5336,7 +4259,7 @@ module core(clk,
 	  begin
 	     t_td_be1 = t_rob_next_full ? 3'd1 :
 			t_uq_next_full ? 3'd2 :
-			!(t_enough_next_iprfs & t_enough_next_hlprfs & t_enough_next_fprfs & t_enough_next_fcrprfs) ? 3'd3 :
+			!(t_enough_next_iprfs & t_enough_next_fprfs) ? 3'd3 :
 			((t_uop.is_br & t_uop2.is_br) | t_uop.oldest_first | t_uop2.oldest_first | t_uop2.serializing_op) ? 3'd7 : 3'd6;
 	  end
      end // always_comb
@@ -5345,7 +4268,7 @@ module core(clk,
     * allocation stage is the dispatch point: 2 slots per cycle.  Each cycle report
     * the state, how many uops the decode queue OFFERS (0/1/2), how many allocated
     * and retired, and WHY an offered slot did not allocate:
-    *   1 ROB full  2 uop queue full  3 PRF/HILO/FP/FCR free list short
+    *   1 ROB full  2 uop queue full  3 PRF/FP free list short
     *   4 oldest-first pending  5 pending fault  6 other  7 pairing rule (slot 1 only:
     *   two branches, oldest-first or serializing second uop)
     * top.cc turns that into retiring / bad speculation / frontend / backend. */
@@ -5455,38 +4378,7 @@ module core(clk,
    assign pmu_value = 48'd0;
 `endif
 
-   /* Case 2: latch the resolved target of the most-recently-retired branch.
-    * A serializing op restarts only once it is the ROB head (oldest), by which
-    * point its delay-slot parent branch has retired -- so this holds that
-    * branch's target, the correct restart_pc for a delay-slot serializing op. */
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  r_last_branch_target <= 'd0;
-	else if(t_retire_two && (t_rob_next_head.is_br || t_rob_next_head.is_call || t_rob_next_head.is_indirect))
-	  r_last_branch_target <= t_rob_next_head.target_pc;
-	else if(t_retire && (t_rob_head.is_br || t_rob_head.is_call || t_rob_head.is_indirect))
-	  r_last_branch_target <= t_rob_head.target_pc;
-     end
-
-
-
-
-
-
 `ifdef FORMAL
-   // P-rob-adjacency (PASSES @ -t20): dual-retire pair is program-order consecutive.
-   wire w_fdbg_head_br = t_rob_head.is_br | t_rob_head.is_call | t_rob_head.is_indirect;
-   wire w_fdbg_next_ds = t_rob_next_head.in_delay_slot;
-   always_ff@(posedge clk)
-     if(!reset && t_retire && t_retire_two)
-       assert(w_fdbg_next_ds == w_fdbg_head_br);
-   // P-restart-pc: deep trigger (WAIT state ~40+ cyc from reset). Needs a precise
-   // cutpoint (not wildcard) or config-floor to exercise; see memory notes.
-   wire w_frst_wait = (r_state == WAIT_FOR_SERIALIZE_AND_RESTART) && t_rob_head_complete && t_rob_head.in_delay_slot;
-   always_ff@(posedge clk)
-     if(!reset && w_frst_wait)
-       assert(n_restart_pc == r_last_branch_target);
    // cover: can the BMC reach a committed Reserved Instruction (the P-mode-hazard gate)?
    always_ff@(posedge clk)
      if(!reset)
@@ -5494,155 +4386,6 @@ module core(clk,
 `endif
 
 
-`ifdef FORMAL_RETIRE_MON
-   /* ------------------------------------------------------------------------
-    * Retire-count monitor for the mispredicted-branch + delay-slot protocol.
-    * Property (dsheffie 2026-09-04): after a mispredicted branch with a delay
-    * slot enters DRAIN, EXACTLY ONE instruction retires before the restart --
-    * the delay slot itself (pc+4, in_delay_slot) -- except a not-taken
-    * branch-likely, whose nullified slot must contribute EXACTLY ZERO; a
-    * delay slot that arch-faults ends the window at ARCH_FAULT instead.
-    * This is the guard against "bug #3" (wrong-path retires after the ds).
-    * The monitor latches its OWN copies of the branch state at the arming
-    * cycle so a bug in the DUT's r_has_delay_slot/r_take_br latches cannot
-    * blind it.
-    * ---------------------------------------------------------------------- */
-`ifdef FORMAL_RETIRE_PORTS
-   output logic fml_ret_bad;
-   output logic fml_ret_act;
-   output logic [3:0] fml_ret_badv;
-`endif
-   logic        r_mon_armed;
-   logic [1:0]  r_mon_cnt;
-   logic        r_mon_expect_zero;   /* not-taken likely: nullified slot */
-   logic [`M_WIDTH-1:0] r_mon_ds_pc;
-   logic 	r_mon_bad, r_mon_act;
-   logic [3:0] r_mon_badv;   /* {cnt-at-restart, extra/zero-retire, wrong-ds, dual-retire} */
-`ifdef VERILATOR
-   logic [63:0] r_mon_arm_cnt = 'd0;
-   logic [63:0] r_mon_nullify_cnt = 'd0;
-`endif
-`ifdef VERILATOR
-   logic [63:0] r_mon_drain_cnt = 'd0;
-   logic [63:0] r_mon_cfault_cnt = 'd0;
-   logic [63:0] r_mon_fret_cnt = 'd0;
-   always_ff@(posedge clk)
-     begin
-	r_mon_cfault_cnt <= r_mon_cfault_cnt
-			    + ((t_complete_valid_1 && t_complete_bundle_1.faulted) ? 64'd1 : 64'd0)
-			    + ((t_complete_valid_2 && t_complete_bundle_2.faulted) ? 64'd1 : 64'd0);
-	if(t_retire && t_rob_head.faulted)
-	  begin
-	     r_mon_fret_cnt <= r_mon_fret_cnt + 64'd1;
-	  end
-	if((r_mon_cfault_cnt & 64'h3ff) == 64'd1023)
-	  begin
-	     $display("[RETMON-CNT] cyc=%0d cfaults=%0d fretire=%0d drains=%0d",
-		      r_cycle, r_mon_cfault_cnt, r_mon_fret_cnt, r_mon_drain_cnt);
-	  end
-	if((r_state == ACTIVE) && (n_state != ACTIVE) && (r_mon_drain_cnt < 64'd12))
-	  begin
-	     $display("[RETMON-XSTATE] cyc=%0d n_state=%0d faulted=%b hds=%b", r_cycle, n_state,
-		      t_rob_head.faulted, t_rob_head.has_delay_slot);
-	  end
-	if((r_state == ACTIVE) && (n_state == DRAIN))
-	  begin
-	     r_mon_drain_cnt <= r_mon_drain_cnt + 64'd1;
-	     if(r_mon_drain_cnt < 64'd6)
-	       begin
-		  $display("[RETMON-DRAIN] cyc=%0d faulted=%b hds=%b nds=%b pc=%x",
-			   r_cycle, t_rob_head.faulted, t_rob_head.has_delay_slot,
-			   t_rob_head.has_nullifying_delay_slot, t_rob_head.pc);
-	       end
-	  end
-     end
-`endif
-   wire w_mon_arm = (r_state == ACTIVE) && (n_state == DRAIN) &&
-		    t_rob_head.faulted &&
-		    (t_rob_head.has_delay_slot | t_rob_head.has_nullifying_delay_slot);
-   wire w_mon_ret = t_retire | t_retire_two;
-   wire w_mon_end_ok  = t_restart_complete;
-   wire w_mon_end_af  = (n_state == ARCH_FAULT);
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_mon_armed <= 1'b0;
-	     r_mon_cnt <= 2'd0;
-	     r_mon_expect_zero <= 1'b0;
-	     r_mon_ds_pc <= 'd0;
-	     r_mon_bad <= 1'b0;
-	     r_mon_act <= 1'b0;
-	     r_mon_badv <= 4'd0;
-	  end
-	else if(w_mon_arm)
-	  begin
-	     r_mon_armed <= 1'b1;
-	     r_mon_cnt <= 2'd0;
-	     r_mon_expect_zero <= t_rob_head.has_nullifying_delay_slot & ~t_rob_head.take_br;
-	     r_mon_ds_pc <= t_rob_head.pc + 'd4;
-	     r_mon_act <= 1'b1;
-`ifdef VERILATOR
-	     r_mon_arm_cnt <= r_mon_arm_cnt + 64'd1;
-	     r_mon_nullify_cnt <= r_mon_nullify_cnt +
-				  ((t_rob_head.has_nullifying_delay_slot & ~t_rob_head.take_br) ? 64'd1 : 64'd0);
-	     if(r_mon_arm_cnt < 64'd4 || ((r_mon_arm_cnt & 64'hfffff) == 64'd0))
-	       begin
-		  $display("[RETMON-ARM] cyc=%0d arms=%0d nullified=%0d pc=%x nds=%b tb=%b",
-			   r_cycle, r_mon_arm_cnt, r_mon_nullify_cnt, t_rob_head.pc,
-			   t_rob_head.has_nullifying_delay_slot, t_rob_head.take_br);
-	       end
-`endif
-	  end
-	else if(r_mon_armed)
-	  begin
-	     if(w_mon_ret)
-	       begin
-		  r_mon_cnt <= r_mon_cnt + (t_retire ? 2'd1 : 2'd0) + (t_retire_two ? 2'd1 : 2'd0);
-		  /* any retire in the window when zero are allowed, a second retire,
-		   * a dual retire, or a retire that is not the delay slot = bad */
-		  if(r_mon_expect_zero
-		     | (r_mon_cnt != 2'd0)
-		     | t_retire_two
-		     | (t_rob_head.pc != r_mon_ds_pc)
-		     | ~t_rob_head.in_delay_slot)
-		    begin
-		       r_mon_bad <= 1'b1;
-		       r_mon_badv[0] <= r_mon_badv[0] | t_retire_two;
-		       r_mon_badv[1] <= r_mon_badv[1] | (t_rob_head.pc != r_mon_ds_pc) | ~t_rob_head.in_delay_slot;
-		       r_mon_badv[2] <= r_mon_badv[2] | r_mon_expect_zero | (r_mon_cnt != 2'd0);
-`ifdef VERILATOR
-		       $display("[RETMON-BAD] cyc=%0d cnt=%0d exp0=%b two=%b pc=%x want=%x ids=%b",
-				r_cycle, r_mon_cnt, r_mon_expect_zero, t_retire_two,
-				t_rob_head.pc, r_mon_ds_pc, t_rob_head.in_delay_slot);
-`endif
-		    end
-	       end
-	     if(w_mon_end_ok)
-	       begin
-		  r_mon_armed <= 1'b0;
-		  /* at a clean restart the count must equal expectation */
-		  if((r_mon_expect_zero ? (r_mon_cnt != 2'd0) : (r_mon_cnt != 2'd1)) & ~w_mon_ret)
-		    begin
-		       r_mon_bad <= 1'b1;
-		       r_mon_badv[3] <= 1'b1;
-`ifdef VERILATOR
-		       $display("[RETMON-BADCNT] cyc=%0d cnt=%0d exp0=%b", r_cycle, r_mon_cnt, r_mon_expect_zero);
-`endif
-		    end
-	       end
-	     else if(w_mon_end_af)
-	       begin
-		  r_mon_armed <= 1'b0;   /* ds arch-faulted: window void */
-	       end
-	  end
-     end // always_ff
-`ifdef FORMAL_RETIRE_PORTS
-   assign fml_ret_bad = r_mon_bad;
-   assign fml_ret_act = r_mon_act;
-   assign fml_ret_badv = r_mon_badv;
-`endif
-`endif //  FORMAL_RETIRE_MON
 
 
 `ifdef FORMAL_ROBWR_MON

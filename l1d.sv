@@ -67,9 +67,6 @@ module l1d(clk,
 	   state,
 	   head_of_rob_ptr,
 	   head_of_rob_ptr_valid,
-	   head_of_rob_has_delay_slot,
-	   next_head_of_rob_ptr,
-	   head_of_rob_ds_committable,
 	   retired_rob_ptr_valid,
 	   retired_rob_ptr_two_valid,
 	   retired_rob_ptr,
@@ -212,9 +209,6 @@ module l1d(clk,
 
    input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
    input logic 			     head_of_rob_ptr_valid;
-   input logic			     head_of_rob_has_delay_slot;
-   input logic [`LG_ROB_ENTRIES-1:0] next_head_of_rob_ptr;
-   input logic			     head_of_rob_ds_committable;
    
    input logic retired_rob_ptr_valid;
    input logic retired_rob_ptr_two_valid;
@@ -1467,8 +1461,7 @@ endfunction
    always_ff@(posedge clk)
      begin
 	if(!reset && (r_state == ACTIVE) && (n_state == INJECT_UNCACHE_LOAD) &&
-	   !(head_of_rob_ptr_valid && (head_of_rob_ptr == r_req.rob_ptr)) &&
-	   !(head_of_rob_ds_committable && (next_head_of_rob_ptr == r_req.rob_ptr)))
+	   !(head_of_rob_ptr_valid && (head_of_rob_ptr == r_req.rob_ptr)))
 	  begin
 	     $display("[UCSPEC] cyc=%0d speculative uncached load pa=%x rob_ptr=%0d head=%0d",
 		      r_cycle, r_req.addr, r_req.rob_ptr, head_of_rob_ptr);
@@ -2559,15 +2552,6 @@ endfunction
 `else
    wire w_fence_load = 1'b0;
 `endif
-   /* Fix A: an uncached op that is the REGULAR delay slot of a complete, faulted
-    * branch at the ROB head is non-speculative (the delay slot is guaranteed to
-    * commit), so let it issue even though it is not itself at the head and the
-    * branch has not retired into DRAIN yet.  Without this, a mispredicted `jr ra`
-    * with an uncached-store delay slot (ip22_eeprom_read) deadlocks: the branch's
-    * retire gate waits for the delay slot to complete, but the delay slot's uncached
-    * issue waits for at-head/drain_ds_complete, which needs the branch to retire. */
-   wire w_uncached_ds_ok = head_of_rob_ds_committable &
-			   (next_head_of_rob_ptr == core_mem_req.rob_ptr);
 `ifdef ENABLE_MEM_HEAD_SERIALIZE
    wire w_serialize_all = core_mem_req_valid;   /* fence EVERY mem op to ROB head */
 `else
@@ -2576,12 +2560,10 @@ endfunction
    /* the queued head op is non-speculative: at the ROB head, a committable delay
     * slot of the head, or everything left is dead (drain) */
    wire	w_mq_head_nonspec = (head_of_rob_ptr_valid ? (head_of_rob_ptr == t_mem_head.rob_ptr) : 1'b0) |
-			    drain_ds_complete |
-			    (head_of_rob_ds_committable & (next_head_of_rob_ptr == t_mem_head.rob_ptr));
+			    drain_ds_complete;
    /* the port-2 op is non-speculative (same test as w_uncachable_req) */
    wire	w_req2_nonspec = (head_of_rob_ptr_valid ? (head_of_rob_ptr == r_req2.rob_ptr) : 1'b0) |
-			 drain_ds_complete |
-			 (head_of_rob_ds_committable & (next_head_of_rob_ptr == r_req2.rob_ptr));
+			 drain_ds_complete;
    /* CACHE hit ops are serializing (the LSU issues one only when it is the oldest
     * memory op and holds everything younger): admit it only when non-speculative,
     * then perform it with no graduation wait and answer when it is done */
@@ -2594,7 +2576,7 @@ endfunction
     * so nothing older can be queued behind them. */
    wire	w_uncachable_req = (core_mem_req_valid & (((core_mem_req.cached==1'b0) & !core_mem_req.lsu_hold) |
 						   w_fence_load | w_serialize_all | w_chop_req)) ?
-	(((head_of_rob_ptr_valid ? (head_of_rob_ptr == core_mem_req.rob_ptr) : 1'b0) | drain_ds_complete | w_uncached_ds_ok)): 1'b1;
+	(((head_of_rob_ptr_valid ? (head_of_rob_ptr == core_mem_req.rob_ptr) : 1'b0) | drain_ds_complete)): 1'b1;
 
    //always@(negedge clk)
    //begin

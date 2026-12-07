@@ -83,9 +83,35 @@ storms).
 Milestones 1-4 done: `ppc_tests/rtl_regress.sh` passes (smoke, br, isa_rtl,
 fib and sort in C) under the checker.  Register windows are gone: the integer
 rename is flat (N_INT_ARCH_REGS 48, identity-mapped at reset, as r9999).
-Known leftovers: LG_PRF_ENTRIES still 9 (sized for 136 windowed registers);
-dead SPARC exec arms (S_RDPSR/S_WRPSR/S_RETT...); sparc_tests/ and the
-tb_decode_sparc unit test are stale.
+Known leftovers: LG_PRF_ENTRIES still 9 (sized for 136 windowed registers).
+
+SPARC infrastructure stripped (still passing rtl_regress.sh, ppc_iss builds):
+* delay slots: has_delay_slot/annul_skip/in_delay_slot/dcti, restart_npc and
+  the l1i npc re-steer, the faulted-delay-slot serialize funnel, the DRAIN
+  delay-slot arms, Fix-A (head_of_rob_ds_committable).  r_ds_done /
+  drain_ds_complete stay as the restart flush-in-progress flag (exec flash
+  clear, l1d dead-op drain).
+* SPARC traps/state: PSR, TBR, WRPSR/RDPSR/RETT/RDTBR/WRTBR/RDWIM/WRWIM, trap
+  vectoring (WRITE_EPC/EXCEPTION_DRAIN), MCR.NF skip, rtl_sregs DPI, irl.  Any
+  fault halts in error mode at its pc.  The L1I's supervisor bit (psr_s) is
+  tied to 0 (user): it becomes !MSR[PR].
+* Y (HILO) and fcc (FCR) renames and the SPARC mul/div/mulscc/rdy/wry, FBfcc,
+  LDFSR/STFSR/STDFQ, the FSR trap path; the MIPS CFC1/CTC1/BC1x/MOVCI.  The FP
+  control register r_fcsr (rounding, TEM, cexc/aexc) stays for the FPU.
+* SPARC integer memory ops: ldstub/swap/casa, ldd/std (dst2/srcD, ldd parking).
+  The l1d/l2 keep their MEM_LDSTUB/MEM_SWAP/MEM_CAS and dst2 response paths.
+* dead opcodes and exec arms (cc forms, tagged ops, Ticc, sethi, Bicc/call/jmpl,
+  rdasr, sll/srl/sra/sub, IRQ, MIPS moves/CACHE ops/FP_CMOV).
+* C++: sun4m devices, checkpoints, decode_sparc.sv, sparc_tests/, the
+  sparc_iss and decode_test targets.
+Kept for the PowerPC MMU: mmu.sv/tlb.sv, the L1I/L1D TLBs and walker, MCR /
+mmu_preload, uop.asi.
+
+## Deferred (user, 2026-12-06)
+Misaligned and cache-line-crossing accesses: still trap (as the SPARC LSU did)
+until the bigger pieces are done.  Then: unaligned within a line in hardware,
+line-crossing -> alignment exception (OS emulates), as axpcore-fixes'
+nu_l1d.sv does (it faults; it does not replay the second half).
 
 ## Milestones
 1. straight-line integer code (ALU, compares, record forms, loads/stores)

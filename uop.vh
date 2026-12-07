@@ -5,8 +5,6 @@
 
 typedef enum logic [8:0]
   {
-   MFC1 = 'd42,
-   MTC1 = 'd43,
    LW = 'd44,
    LB = 'd45,
    LBU = 'd46,
@@ -15,28 +13,13 @@ typedef enum logic [8:0]
    SB = 'd49,
    SH = 'd50,
    SW = 'd51,
-   MTC1_MERGE = 'd70,
-   MFC1_MERGE = 'd71,
    NOP = 'd75,
-   LD = 'd88,
-   SD = 'd89,
    II = 'd118,
-   IRQ = 'd119,
-   CHWB = 'd122,      /* CACHE D Hit-Writeback -- mem uop, dtlb-translated (mapped K2SEG buffers) */
-   CHWBINV = 'd123,   /* CACHE D Hit-Writeback-Invalidate -- mem uop */
-   CHINV = 'd124,     /* CACHE D Hit-Invalidate -- mem uop */
-   /* branch-and-link REGIMM variants (BGEZAL/BGEZALL already above) */
-   /* register/immediate traps (the immediate forms reuse these ops with
-    * srcB_valid=0 and compare against the sign-extended imm; TEQ/TNE reused) */
    /* FP loads/stores */
    LWC1,
    SWC1,
    LDC1,
    SDC1,
-   CFC1,  /* move from FP control reg (FCR0=FIR / FCR31=FCSR) -> GPR */
-   CTC1,  /* move GPR -> FP control reg (FCR31=FCSR) */
-   DMTC1, /* 64-bit GPR -> FPR move (full reg, no sign-ext) */
-   DMFC1, /* 64-bit FPR -> GPR move (full reg) */
    /* FP arithmetic (COP1) -- routed to the FP issue queue / fpu unit.
     * Names match mipscore's fpu.sv (which fpu.sv references). */
    SP_ADD,
@@ -63,11 +46,6 @@ typedef enum logic [8:0]
    DP_NEG,
    SP_MOV,
    DP_MOV,
-   /* FP branches (read the FCR condition-code bit; run in the int pipe) */
-   BC1T,
-   BC1F,
-   BC1TL,
-   BC1FL,
    /* FP converts -- single-cycle (fpu_f2i / fpu_i2f), share the FP writeback
     * port with the multi-cycle fpu via r_fp_wb_bitvec.  f2i = FP->int, i2f = int->FP. */
    TRUNC_W_S,  /* f2i, single src, W dst, RZ */
@@ -155,16 +133,6 @@ typedef enum logic [8:0]
    XFLUSH,       /* whole L1D then L2: write back + invalidate */
    XPG_WBINV,    /* one page, before a transfer: write back + invalidate (L1D, then L2) */
    XPG_INV,      /* one page, after a deposit: drop, no write back (L2, then L1D) */
-   /* ENABLE_MIPS4 (MIPS IV): rd = (rt != 0 / == 0) ? rs : rd.  srcA = rs, srcB = rd
-    * (renamed: the old rd), srcC = rt, read only as its physical register's zero flag */
-   /* ENABLE_MIPS4 (MIPS IV movt/movf): rd = (FCC[cc] == tf) ? rs : rd.  srcA = rs,
-    * srcB = rd (renamed: the old rd), the renamed FCC like BC1x (fcr_src_valid,
-    * hilo_src), cc in srcC (not renamed), tf in imm[0] */
-   MOVCI,
-   /* ENABLE_MIPS4 (MIPS IV movt/movf/movz/movn.fmt): fd = cond ? fs : fd.  srcA = fs,
-    * srcB = fd (renamed: the old fd); imm[5:4] = 0 FCC (imm[2:0] cc, imm[3] tf),
-    * 1 movz / 2 movn on GPR rt = srcC (int-renamed, read as its zero flag) */
-   FP_CMOV,
    /* ENABLE_MIPS4 (MIPS IV COP1X): fd = fs*ft + fr / fs*ft - fr / -(fs*ft + fr) /
     * -(fs*ft - fr).  NOT fused (R5000/R10000, IV ISA): the product is rounded first.
     * srcA = fs, srcB = ft, srcC = fr (FP).  fpu.sv: a mul pass, then the rounded
@@ -183,11 +151,6 @@ typedef enum logic [8:0]
    DP_RECIP,
    SP_RSQRT,
    DP_RSQRT,
-   /* R10000 secondary-cache CACHE ops (decode_mips.sv r10k_cache_act CA_BLK_*): one
-    * mem uop each, carried to the L2 as MEM_BLK_* for the 128-byte block */
-   CHBWBINV,   /* 0x17 Hit WB-Inv S */
-   CHBINV,     /* 0x13 Hit Inv S */
-   CHBIDX,     /* 0x03 Index WB-Inv S */
    /* ---- SPARC V8 (decode_sparc.sv).  Conventions shared by every S_* op:
     *   operand 2 = srcB_valid ? R[srcB] : the sign-extended 32-bit immediate in
     *   {jmp_imm[15:0], imm} (simm13 / sethi imm22<<10 / a branch or call byte
@@ -199,91 +162,26 @@ typedef enum logic [8:0]
     *   icc writer.  Every icc writer writes all of NZVC, so no writer reads the
     *   old icc to merge.  An icc reader sets flags_src_valid and srcC_valid: rename
     *   fills srcC from the flags RAT, not the GPR RAT, and exec reads its icc;
-    *   fcc stays on the FCR rename (fcr_src_valid / fcr_dst_valid);
-    *   Y is the HILO rename (hilo_src_valid / hilo_dst_valid);
-    *   Bicc/FBfcc/Ticc carry their condition in uop.cond;
     *   memory ops use the LSU's layout: address = srcA + (srcC_valid ? R[srcC] :
     *   sext(imm)), and store (or swap) data in srcB (fp_srcB_valid for stf/stdf);
     *   every memory op carries its ASI in uop.asi;
     *   the plain integer loads and stores are the LSU's own ops (ld LW, ldub LBU,
     *   ldsb LB, lduh LHU, ldsh LH, st SW, stb SB, sth SH): exec.sv's mem pipe and
     *   the LSU classify by op, and these behave exactly as those (big-endian);
-    *   ldd is the 64-bit LD with a second destination: dst = rd gets the word at
-    *   the address, dst2 = rd+1 (flat index dst+1) the next one.  It allocates
-    *   alone (core.sv: its second register takes the second slot's allocator);
-    *   std is the 64-bit SD: data {R[srcB] = rd, R[srcD] = rd+1}, the two read
-    *   through the one store-data port on consecutive cycles (exec.sv).
     * Register specifiers are flat arch indices (machine.vh N_INT_ARCH_REGS). */
    S_ADD,
-   S_ADDCC,
-   S_ADDX,
-   S_ADDXCC,
-   S_SUB,
-   S_SUBCC,
-   S_SUBX,
-   S_SUBXCC,
    S_AND,
-   S_ANDCC,
    S_ANDN,
-   S_ANDNCC,
    S_OR,
-   S_ORCC,
    S_ORN,
-   S_ORNCC,
    S_XOR,
-   S_XORCC,
    S_XNOR,
-   S_XNORCC,
-   S_TADDCC,
-   S_TSUBCC,
-   S_TADDCCTV,
-   S_TSUBCCTV,
-   S_MULSCC,     /* serializing (reads and writes rd, Y, icc) */
-   S_SLL,
-   S_SRL,
-   S_SRA,
-   S_UMUL,       /* rd and Y */
-   S_SMUL,
-   S_UMULCC,
-   S_SMULCC,
-   S_UDIV,       /* reads Y (the dividend's high word) */
-   S_SDIV,
-   S_UDIVCC,
-   S_SDIVCC,
-   S_SETHI,      /* rd = {jmp_imm, imm} */
-   /* state registers: all but RDY/WRY are serializing */
-   S_RDY,
-   S_WRY,
-   S_RDPSR,
-   S_WRPSR,
-   S_RDWIM,
-   S_WRWIM,
-   S_RDTBR,
-   S_WRTBR,
-   /* control transfer */
-   S_BICC,       /* target pc + {jmp_imm, imm} */
-   S_FBFCC,
-   S_CALL,       /* %o7 = pc, target pc + {jmp_imm, imm} */
-   S_JMPL,       /* rd = pc, target rs1 + op2 (prediction in pred_target) */
-   S_RETT,       /* serializing; CWP+1, ET=1, S=PS, target rs1 + op2 */
-   S_TICC,       /* trap 0x80 + ((rs1 + op2) & 0x7f) if cond(icc) */
    S_FLUSH,      /* serializing: I-cache coherence at rs1 + op2 */
-   /* memory: address rs1 + op2, ASI in uop.asi */
-   S_LDSTUB,
-   S_SWAP,
-   S_LDFSR,
-   S_STFSR,
-   S_STDFQ,
-   /* FP ops without a MIPS twin (the rest reuse SP_ADD, CVT_S_W, ...) */
+   /* FP ops without a MIPS twin (the rest reuse SP_ADD, CVT_S_W, ...); fpu.sv
+    * still decodes these three */
    S_FSMULD,
    S_FCMPS,      /* imm[6] = fcmpe (signal on unordered) */
    S_FCMPD,
-   /* rd %asr16-19, the PMU (user readable): imm[1:0] selects cycles [31:0],
-    * cycles [63:32], retired instructions [31:0], retired instructions [63:32] */
-   S_RDASR,
-   /* casa [rs1] asi, rs2, rd (LEON3's V8 CASA): one l1d RMW like S_SWAP;
-    * store-buffer data {rd = swap value, rs2 = compare value} (decode_sparc.sv) */
-   S_CASA,
    /* ---- somerset: 32-bit PowerPC (decode_ppc.sv).  Conventions:
     *   operand 2 = srcB_valid ? R[srcB] : the 32-bit immediate in {jmp_imm, imm};
     *   the plain loads/stores and S_ADD/S_AND/S_OR/S_XOR/S_ANDN/S_ORN/S_XNOR are
@@ -340,14 +238,6 @@ typedef enum logic [8:0]
 function logic is_mult(opcode_t op);
    logic     x;
    case(op)
-     S_UMUL:
-       x = 1'b1;
-     S_SMUL:
-       x = 1'b1;
-     S_UMULCC:
-       x = 1'b1;
-     S_SMULCC:
-       x = 1'b1;
      P_MULLW:
        x = 1'b1;
      P_MULHW:
@@ -378,14 +268,6 @@ endfunction // is_xflush
 function logic is_div(opcode_t op);
    logic     x;
    case(op)
-     S_UDIV:
-       x = 1'b1;
-     S_SDIV:
-       x = 1'b1;
-     S_UDIVCC:
-       x = 1'b1;
-     S_SDIVCC:
-       x = 1'b1;
      P_DIVW:
        x = 1'b1;
      P_DIVWU:
@@ -399,8 +281,7 @@ endfunction // is_div
 /* the stores the LSU holds until retirement and drains itself: all of them but
  * the CACHE ops (serializing, answered when done) */
 function logic is_lsu_store(opcode_t op);
-   return (op == SB) | (op == SH) | (op == SW) | (op == SD) | (op == SWC1) | (op == SDC1) |
-          (op == S_STFSR) | (op == S_STDFQ);
+   return (op == SB) | (op == SH) | (op == SW) | (op == SWC1) | (op == SDC1);
 endfunction
 
 function logic is_store(opcode_t op);
@@ -412,18 +293,12 @@ function logic is_store(opcode_t op);
        x = 1'b1;
      SW:
        x = 1'b1;
-     SD:
-       x = 1'b1;
      SWC1:   /* FP stores are stores too -- exec.sv remaps SWC1->MEM_SW / SDC1->MEM_SD,
               * but t_rob_tail.is_store and t_blocked_by_store use is_store() on the
               * ORIGINAL op, so without these an sdc1/swc1 was is_store=0 in the ROB and
               * did not block a younger load (FP interrupt-resume wedge suspect). */
        x = 1'b1;
      SDC1:
-       x = 1'b1;
-     S_STFSR:   /* stores of the FSR and the FP queue */
-       x = 1'b1;
-     S_STDFQ:
        x = 1'b1;
      default:
        x = 1'b0;
@@ -444,13 +319,9 @@ function logic is_load(opcode_t op);
        x = 1'b1;     
      LW:
        x = 1'b1;
-     LD:
-       x = 1'b1;
      LWC1:   /* FP loads are loads too (exec.sv remaps LWC1->MEM_LW / LDC1->MEM_LD) */
        x = 1'b1;
      LDC1:
-       x = 1'b1;
-     S_LDFSR:   /* a load into the FSR */
        x = 1'b1;
      default:
        x = 1'b0;
@@ -471,24 +342,12 @@ typedef struct packed {
    logic [`LG_PRF_ENTRIES-1:0] srcC;
    logic 		       srcC_valid;
    logic 		       fp_srcC_valid;
-   logic [`LG_PRF_ENTRIES-1:0] srcD;        /* SPARC std: rd+1 (the low data word) */
-   logic 		       srcD_valid;
    logic [`LG_PRF_ENTRIES-1:0] dst;
    logic 		       dst_valid;
-   logic [`LG_PRF_ENTRIES-1:0] dst2;        /* ldd: rd+1 */
-   logic 		       dst2_valid;
    logic 		       fp_dst_valid;
-   logic 		       fcr_dst_valid;
-
-   logic 		       hilo_dst_valid;
-   logic [`LG_HILO_PRF_ENTRIES-1:0] hilo_dst;
-
-   logic 			    hilo_src_valid;
-   logic [`LG_HILO_PRF_ENTRIES-1:0] hilo_src;
    /* icc rename tags (flags_src_valid / flags_dst_valid; core.sv) */
    logic [`LG_ICC_PRF_ENTRIES-1:0] icc_src;
    logic [`LG_ICC_PRF_ENTRIES-1:0] icc_dst;
-   logic 			    fcr_src_valid;
    logic 			    flags_src_valid;   /* SPARC: srcC is the icc (flags RAT) */
    logic 			    flags_dst_valid;   /* SPARC: dst also takes icc */
    logic [3:0] 		    cond;              /* SPARC Bicc/FBfcc/Ticc condition; PPC bc: BO[4:1] */
@@ -499,11 +358,6 @@ typedef struct packed {
    logic 			    is_call;           /* SPARC call / jmpl rd=%o7 (return stack push) */
    logic 			    is_ret;            /* SPARC ret / retl: jmpl %i7+8 / %o7+8, rd %g0 */
      
-   logic 		       has_delay_slot;
-   logic 		       has_nullifying_delay_slot;
-   /* SPARC b<cond>,a predicted not taken: fetch skipped its (annulled) slot, so it
-    * has none in the stream; taken, it restarts into the slot (core.sv) */
-   logic 		       annul_skip;
    logic [15:0] 	       imm;
    logic [`M_WIDTH-17:0]       jmp_imm;
    logic [`M_WIDTH-1:0]        pc;

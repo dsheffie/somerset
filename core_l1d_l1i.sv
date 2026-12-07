@@ -40,12 +40,6 @@ module core_l1d_l1i(clk,
 		    retire_fp_reg_two_ptr,
 		    retire_fp_reg_two_data,
 		    retire_fp_reg_two_valid,
-		    retire_fcr_reg_ptr,
-		    retire_fcr_reg_data,
-		    retire_fcr_reg_valid,
-		    retire_fcr_reg_two_ptr,
-		    retire_fcr_reg_two_data,
-		    retire_fcr_reg_two_valid,
 		    retire_load_addr,
 		    retire_load_addr_two,
 		    wf_epc,
@@ -57,8 +51,6 @@ module core_l1d_l1i(clk,
 		    retire_reg_two_ptr,
 		    retire_reg_two_data,
 		    retire_reg_two_valid,
-		    retire_y_valid,
-		    retire_y_data,
 		    retire_valid,
 		    retire_two_valid,
 		    retire_pc,
@@ -79,10 +71,6 @@ module core_l1d_l1i(clk,
 		    l2_cache_accesses,
 		    l2_cache_hits,
 		    got_break,
-		    irl,
-		    trap_taken,
-		    trap_taken_tt,
-		    trap_taken_pc,
 		    got_ud,
 		    got_bad_addr,
 		    core_state,
@@ -159,14 +147,11 @@ module core_l1d_l1i(clk,
    
 
    logic [(`M_WIDTH-1):0] 	restart_pc;
-   logic [(`M_WIDTH-1):0] 	restart_npc;
-   logic 			restart_npc_valid;
    logic 			restart_valid;
    logic 			restart_ack;
    logic [`LG_BPU_TBL_SZ-1:0] 	branch_bpu_idx;
    logic 			took_branch;
 
-   logic 			t_retire_delay_slot;
    logic [(`M_WIDTH-1):0] 	t_branch_pc;
    logic [(`M_WIDTH-1):0] 	t_branch_target;
    logic 			t_branch_is_indirect;
@@ -205,7 +190,7 @@ module core_l1d_l1i(clk,
    input logic [127:0] 			  mem_rsp_load_data;
 
    /* henry_soc taps.  DEAD STUBS:
-    * henry_soc.sv reaches for FP/FCR retire taps, retiring-load VAs and the
+    * henry_soc.sv reaches for FP retire taps, retiring-load VAs and the
     * wild-fault latch, but no r9999 core implements them (they were added on the
     * henry side and never plumbed through).  Nothing consumes them either -- the
     * on-board driver reads none of these, and the AXI wrapper touches only wf_*.
@@ -217,12 +202,6 @@ module core_l1d_l1i(clk,
    output logic [4:0] 			  retire_fp_reg_two_ptr;
    output logic [`FP_WIDTH-1:0]		  retire_fp_reg_two_data;
    output logic 			  retire_fp_reg_two_valid;
-   output logic [4:0] 			  retire_fcr_reg_ptr;
-   output logic [`M_WIDTH-1:0]		  retire_fcr_reg_data;
-   output logic 			  retire_fcr_reg_valid;
-   output logic [4:0] 			  retire_fcr_reg_two_ptr;
-   output logic [`M_WIDTH-1:0]		  retire_fcr_reg_two_data;
-   output logic 			  retire_fcr_reg_two_valid;
    output logic [31:0] 			  retire_load_addr;
    output logic [31:0] 			  retire_load_addr_two;
    output logic [31:0] 			  wf_epc;
@@ -235,12 +214,6 @@ module core_l1d_l1i(clk,
    assign retire_fp_reg_two_ptr    = 5'd0;
    assign retire_fp_reg_two_data   = 'd0;
    assign retire_fp_reg_two_valid  = 1'b0;
-   assign retire_fcr_reg_ptr       = 5'd0;
-   assign retire_fcr_reg_data      = 'd0;
-   assign retire_fcr_reg_valid     = 1'b0;
-   assign retire_fcr_reg_two_ptr   = 5'd0;
-   assign retire_fcr_reg_two_data  = 'd0;
-   assign retire_fcr_reg_two_valid = 1'b0;
    assign retire_load_addr         = 32'd0;
    assign retire_load_addr_two     = 32'd0;
    assign wf_epc                   = 32'd0;
@@ -254,9 +227,6 @@ module core_l1d_l1i(clk,
    output logic [`LG_PRF_ENTRIES-1:0] 	  retire_reg_two_ptr;
    output logic [`M_WIDTH-1:0]		  retire_reg_two_data;
    output logic 			  retire_reg_two_valid;
-   /* SPARC Y (the HILO rename), for the co-sim: ROB data[63:32] of a Y writer */
-   output logic 			  retire_y_valid;
-   output logic [31:0]			  retire_y_data;
    
    output logic 			  retire_valid;
    output logic 			  retire_two_valid;
@@ -280,10 +250,6 @@ module core_l1d_l1i(clk,
 
    
    output logic 			  got_break;
-   input logic [3:0] 			  irl;
-   output logic 			  trap_taken;
-   output logic [7:0] 			  trap_taken_tt;
-   output logic [31:0] 			  trap_taken_pc;
    output logic 			  got_ud;
    output logic 			  got_bad_addr;
    
@@ -372,9 +338,6 @@ module core_l1d_l1i(clk,
 
    logic 				  head_of_rob_ptr_valid;
    logic [`LG_ROB_ENTRIES-1:0] 		  head_of_rob_ptr;
-   logic				  head_of_rob_has_delay_slot;
-   logic [`LG_ROB_ENTRIES-1:0] 		  next_head_of_rob_ptr;
-   logic				  head_of_rob_ds_committable;
    
 
    wire 				  flush_req_l1i, flush_req_l1d;
@@ -1079,9 +1042,6 @@ module core_l1d_l1i(clk,
 	       .state(l1d_state),
 	       .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	       .head_of_rob_ptr(head_of_rob_ptr),
-	       .head_of_rob_has_delay_slot(head_of_rob_has_delay_slot),
-	       .next_head_of_rob_ptr(next_head_of_rob_ptr),
-	       .head_of_rob_ds_committable(head_of_rob_ds_committable),
 	       .retired_rob_ptr_valid(retired_rob_ptr_valid),
 	       .retired_rob_ptr_two_valid(retired_rob_ptr_two_valid),
 	       .retired_rob_ptr(retired_rob_ptr),
@@ -1194,8 +1154,6 @@ module core_l1d_l1i(clk,
 	      .blk_inv_done(w_l1i_blk_inv_done),
 	      .flush_complete(l1i_flush_complete),
 	      .restart_pc(restart_pc),
-	      .restart_npc(restart_npc),
-	      .restart_npc_valid(restart_npc_valid),
 	      .dbg_arch_hist(w_dbg_arch_hist),
 	      .dbg_spec_hist(w_dbg_spec_hist),
 	      .restart_valid(restart_valid),
@@ -1294,9 +1252,6 @@ module core_l1d_l1i(clk,
 	     .dead_rob_mask(dead_rob_mask),	     
 	     .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	     .head_of_rob_ptr(head_of_rob_ptr),
-	     .head_of_rob_has_delay_slot(head_of_rob_has_delay_slot),
-	     .next_head_of_rob_ptr(next_head_of_rob_ptr),
-	     .head_of_rob_ds_committable(head_of_rob_ds_committable),
 	     .resume_pc(resume_pc),
 	     .ready_for_resume(ready_for_resume),  
 	     .flush_req_l1d(flush_req_l1d),
@@ -1330,8 +1285,6 @@ module core_l1d_l1i(clk,
 	     .took_branch(took_branch),
 	     .branch_bpu_idx(branch_bpu_idx),
 	     .restart_pc(restart_pc),
-	     .restart_npc(restart_npc),
-	     .restart_npc_valid(restart_npc_valid),
 	     .restart_src_pc(),
 	     .restart_src_is_indirect(),
 	     .restart_valid(restart_valid),
@@ -1359,23 +1312,14 @@ module core_l1d_l1i(clk,
 	     .retire_reg_two_ptr(retire_reg_two_ptr),
 	     .retire_reg_two_data(retire_reg_two_data),
 	     .retire_reg_two_valid(retire_reg_two_valid),
-	     .retire_y_valid(retire_y_valid),
-	     .retire_y_data(retire_y_data),
 	     .retire_fp_reg_ptr(retire_fp_reg_ptr),
 	     .retire_fp_reg_data(retire_fp_reg_data),
 	     .retire_fp_reg_valid(retire_fp_reg_valid),
 	     .retire_fp_reg_two_ptr(retire_fp_reg_two_ptr),
 	     .retire_fp_reg_two_data(retire_fp_reg_two_data),
 	     .retire_fp_reg_two_valid(retire_fp_reg_two_valid),
-	     .retire_fcr_reg_ptr(retire_fcr_reg_ptr),
-	     .retire_fcr_reg_data(retire_fcr_reg_data),
-	     .retire_fcr_reg_valid(retire_fcr_reg_valid),
-	     .retire_fcr_reg_two_ptr(retire_fcr_reg_two_ptr),
-	     .retire_fcr_reg_two_data(retire_fcr_reg_two_data),
-	     .retire_fcr_reg_two_valid(retire_fcr_reg_two_valid),
 	     .retire_valid(retire_valid),
 	     .retire_two_valid(retire_two_valid),
-	     .retire_delay_slot(t_retire_delay_slot),
 	     .retire_pc(retire_pc),
 	     .retire_two_pc(retire_two_pc),
 `ifdef VERILATOR
@@ -1391,10 +1335,6 @@ module core_l1d_l1i(clk,
 	     .retired_rob_ptr(retired_rob_ptr),
 	     .retired_rob_ptr_two(retired_rob_ptr_two),
 	     .got_break(got_break),
-	     .irl(irl),
-	     .trap_taken(trap_taken),
-	     .trap_taken_tt(trap_taken_tt),
-	     .trap_taken_pc(trap_taken_pc),
 	     .got_ud(got_ud),
 	     .got_bad_addr(got_bad_addr),
 	     .core_state(core_state),
@@ -1416,7 +1356,6 @@ module core_l1d_l1i(clk,
 	     .dbg_trace_index(dbg_trace_index),
 	     .dbg_trace_data(w_core_trace_data),
 	     .dbg_trace_wptr(w_core_trace_wptr),
-	     .mmu_ctrl_nf(w_mmu_ctrl_nf),
 	     .mmu_fault_valid(w_mmu_fault_valid),
 	     .mmu_fault(w_mmu_fault),
 	     .mmu_fault_va(w_mmu_fault_va),

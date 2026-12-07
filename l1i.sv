@@ -36,8 +36,6 @@ module l1i(clk,
 	   blk_inv_line,
 	   blk_inv_done,
 	   restart_pc,
-	   restart_npc,
-	   restart_npc_valid,
 	   dbg_arch_hist,
 	   dbg_spec_hist,
 	   restart_valid,
@@ -124,10 +122,6 @@ module l1i(clk,
    output logic       blk_inv_done;
    //restart signals
    input logic [`M_WIDTH-1:0] restart_pc;
-   /* SPARC jmpl;rett: the restart's NEXT pc -- fetch one instruction at
-    * restart_pc, then continue at restart_npc (a restart into a delay slot) */
-   input logic [`M_WIDTH-1:0] restart_npc;
-   input logic 	      restart_npc_valid;
    /* Global history, read back over the existing trace-index debug port.
     * ARCH is the RETIRED history (updated at branch retirement); SPEC is the
     * speculative copy the PHT is actually indexed with.  Dumping BOTH lets a
@@ -422,8 +416,6 @@ endfunction
    
    logic 		  r_restart_req, n_restart_req;
    logic 		  r_restart_ack, n_restart_ack;
-   logic 		  r_npc_pend, n_npc_pend;
-   logic [`M_WIDTH-1:0]   r_npc, n_npc, r_npc_l1, n_npc_l1;
    logic 		  r_req, n_req;
    logic 		  r_valid_out0, r_valid_out1;
    /* L1I way select / replacement: r_lru_out = the set's LRU way (read with the arrays),
@@ -443,7 +435,6 @@ endfunction
    logic [`LG_L1I_NUM_SETS-1:0] r_fline_idx, n_fline_idx;
    logic 		  r_fline_one, n_fline_one;      /* FLUSH_CACHE clears just one set */
    logic 		  r_fline_complete, n_fline_complete;
-   logic 		  n_delay_slot, r_delay_slot;
    logic 		  t_take_br, t_is_cflow;
    logic 		  t_update_spec_hist;
    
@@ -893,16 +884,12 @@ endfunction
 	n_cache_pc = 'd0;
 	n_state = r_state;
 	n_restart_ack = 1'b0;
-	n_npc_pend = r_npc_pend;
-	n_npc = r_npc;
-	n_npc_l1 = r_npc_l1;
 	n_flush_req = r_flush_req | flush_req;
 	n_fline_req = r_fline_req | flush_line_req;
 	n_fline_idx = flush_line_req ? flush_line_idx : r_fline_idx;
 	n_fline_one = r_fline_one;
 	n_fline_complete = 1'b0;
 	n_flush_complete = 1'b0;
-	n_delay_slot = r_delay_slot;
 	t_cache_idx = 'd0;
 	t_cache_tag = 'd0;
 	n_req = 1'b0;
@@ -1059,15 +1046,6 @@ endfunction
 	       n_cache_pc = r_pc;
 	       n_req = 1'b1;
 	       n_pc = r_pc + 'd4;
-	       /* a restart into a delay slot (jmpl;rett): the restart pc is looked up
-		* now, the one after it is restart_npc, and it is consumed as a delay
-		* slot (pushed alone) */
-	       if(r_npc_pend && (r_pc == r_npc_l1))
-		 begin
-		    n_pc = r_npc;
-		    n_delay_slot = 1'b1;
-		    n_npc_pend = 1'b0;
-		 end
 	       if(r_resteer_bubble)
 		 begin
 		    //do nothing?
@@ -1091,7 +1069,6 @@ endfunction
 		 begin
 		    n_restart_ack = 1'b1;
 		    n_restart_req = 1'b0;
-		    n_delay_slot = 1'b0;
 		    n_pc = restart_pc;
 		    n_req = 1'b0;
 		    n_state = ACTIVE;
@@ -1177,47 +1154,6 @@ endfunction
 			 n_pc = r_cache_pc + t_simm;
 			 n_req = 1'b0;
 		      end
-		    else if(1'b0 && (t_pd == 4'd2))   /* somerset: not used (SPARC b<cond>,a) */
-		      begin
-			 /* b<cond>,a: predicted by the PHT like a=0 conditionals.  Taken:
-			  * the slot, then the target.  Not taken, the slot is annulled:
-			  * skip it, as ba,a skips its slot (drop the sequential read,
-			  * fetch pc + 8; decode then gives the branch no slot and a taken
-			  * outcome restarts into it, core.sv annul_skip).  A b<cond>,a
-			  * that is itself a delay slot (a DCTI couple) stays predicted
-			  * taken: core.sv's couple restart reads a slot-less branch as ba,a */
-			 t_is_cflow = 1'b1;
-			 if(t_pht_out[1] | r_delay_slot)
-			   begin
-			      n_delay_slot = 1'b1;
-			      t_take_br = 1'b1;
-			      n_pc = r_cache_pc + t_simm;
-			   end
-			 else
-			   begin
-			      n_pc = r_cache_pc + 'd8;
-			      n_req = 1'b0;
-			   end
-		      end
-		    else if(1'b0 && (t_pd == 4'd9))   /* somerset: not used (MIPS REGIMM and-link) */
-		      begin
-			 /* REGIMM branch-and-link: rt 16 BLTZAL / 17 BGEZAL / 18 BLTZALL /
-			  * 19 BGEZALL.  The rs==$zero shortcut below means "this is the
-			  * unconditional-call idiom, always taken" -- but that is only true
-			  * for the BGEZ-flavours (rs>=0).  For the BLTZ-flavours rs<0 is
-			  * NEVER true when rs==$zero, so predicting them taken would be
-			  * exactly backwards.  rt bit0 (insn[16]) selects: 1 = BGEZ-type,
-			  * 0 = BLTZ-type. */
-			 if(t_pht_out[1] || (t_insn_data[16] && t_insn_data[25:21] == 5'd0))
-			   begin
-			      t_is_cflow = 1'b1;
-			      n_delay_slot = 1'b1;			      
-			      n_pc = r_cache_pc + t_simm;
-			      t_is_call = 1'b1;
-			      t_take_br = 1'b1;
-			      //$display("some flavor of branch and link, predicting target %x", n_pc);
-			   end
-		      end
 		    else if(t_pd == 4'd1 && t_pht_out[1])
 		      begin
 			 t_is_cflow = 1'b1;
@@ -1249,13 +1185,8 @@ endfunction
 			 //$display("predicted target for %x is %x", r_cache_pc, n_pc);			 
 		      end
 		    
-		    if(r_delay_slot)
-		      begin
-			 n_delay_slot = 1'b0;
-		      end
-		    
 		    //initial push multiple logic
-		    if(!(t_is_cflow || r_delay_slot))
+		    if(!t_is_cflow)
 		      begin
 			 /* the array was read sequentially this cycle, so the target
 			  * costs one resteer bubble (vs. two single-insn cycles for
@@ -1267,7 +1198,6 @@ endfunction
 			      t_push_insn2 = 1'b1;
 			      t_gb_take1 = 1'b1;
 			      t_update_spec_hist = 1'b1;
-			      n_delay_slot = 1'b1;
 			      n_cache_pc = r_cache_pc + 'd8;
 			      t_cache_tag = N_TAG_BITS'(n_cache_pc[(`M_WIDTH-1):TAG_LSB]);
 			      n_pc = t_gb_target1;
@@ -1293,7 +1223,7 @@ endfunction
 			   begin
 			      t_push_insn = 1'b1;
 			   end
-		      end // if (!(t_is_cflow || r_delay_slot))
+		      end // if (!t_is_cflow)
 		    //else if(t_is_cflow && !r_delay_slot && t_insn_idx != 'd3 && !fq_full2)
 		    //begin
 		    //branch delay slot is on the same cacheline
@@ -1375,7 +1305,6 @@ endfunction
 		 begin
 		    n_restart_ack = 1'b1;
 		    n_restart_req = 1'b0;
-		    n_delay_slot = 1'b0;
 		    n_pc = restart_pc;
 		    n_req = 1'b0;
 		    n_state = ACTIVE;
@@ -1436,7 +1365,6 @@ endfunction
 		 begin
 		    n_restart_ack = 1'b1;
 		    n_restart_req = 1'b0;
-		    n_delay_slot = 1'b0;
 		    n_pc = restart_pc;
 		    n_req = 1'b0;
 		    n_state = ACTIVE;
@@ -1473,7 +1401,6 @@ endfunction
 		 begin
 		    n_restart_ack = 1'b1;
 		    n_restart_req = 1'b0;
-		    n_delay_slot = 1'b0;
 		    n_pc = restart_pc;
 		    n_req = 1'b0;
 		    n_state = ACTIVE;
@@ -1508,12 +1435,6 @@ endfunction
 	if((r_state == NC_USE) && ((n_state == NC_USE) || (n_state == ACTIVE)))
 	  begin
 	     n_state = NC_REREAD;
-	  end
-	if(n_restart_ack)
-	  begin
-	     n_npc_pend = restart_npc_valid;
-	     n_npc = restart_npc;
-	     n_npc_l1 = restart_pc;
 	  end
      end // always_comb
 
@@ -1913,10 +1834,6 @@ endfunction
 	  begin
 	     t_td_why = 4'd5;
 	  end
-	else if(r_delay_slot)
-	  begin
-	     t_td_why = 4'd4;
-	  end
 	else if(t_is_cflow)
 	  begin
 	     t_td_why = 4'd3;
@@ -2235,14 +2152,12 @@ endfunction
 	     r_fq_next_tail_ptr <= 'd1;
 	     r_fq_tail_ptr <= 'd0;
 	     r_restart_req <= 1'b0;
-	     r_npc_pend <= 1'b0;
 	     r_flush_req <= 1'b0;
 	     r_flush_complete <= 1'b0;
 	     r_fline_req <= 1'b0;
 	     r_fline_idx <= 'd0;
 	     r_fline_one <= 1'b0;
 	     r_fline_complete <= 1'b0;
-	     r_delay_slot <= 1'b0;
 	     r_spec_rs_tos <= RETURN_STACK_ENTRIES-1;
 	     r_arch_rs_tos <= RETURN_STACK_ENTRIES-1;
 	     r_arch_gbl_hist <= 'd0;
@@ -2273,16 +2188,12 @@ endfunction
 	     r_fq_next_tail_ptr <= t_clear_fq ? 'd1 : n_fq_next_tail_ptr;
 	     r_fq_tail_ptr <= t_clear_fq ? 'd0 : n_fq_tail_ptr;
 	     r_restart_req <= n_restart_req;
-	     r_npc_pend <= n_npc_pend;
-	     r_npc <= n_npc;
-	     r_npc_l1 <= n_npc_l1;
 	     r_flush_req <= n_flush_req;
 	     r_flush_complete <= n_flush_complete;
 	     r_fline_req <= n_fline_req;
 	     r_fline_idx <= n_fline_idx;
 	     r_fline_one <= n_fline_one;
 	     r_fline_complete <= n_fline_complete;
-	     r_delay_slot <= n_delay_slot;
 	     r_spec_rs_tos <= n_spec_rs_tos;
 	     r_arch_rs_tos <= n_arch_rs_tos;
 	     r_arch_gbl_hist <= n_arch_gbl_hist;

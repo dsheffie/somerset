@@ -219,9 +219,6 @@
  * mapping and the flags RAT (reference counts on every physical register). */
 `define LG_ICC_PRF_ENTRIES 5   /* somerset: the flag PRF -- 9 flag registers (CR0-7, CA) always committed */
 
-/* SPARC Y rides the MIPS HILO rename (its own register file, wakeup and
- * forwarding): every umul/smul writes it, so 16 versions, not MIPS's 4 */
-`define LG_HILO_PRF_ENTRIES 4
 
 //queue between decode and alloc
 `define LG_DQ_ENTRIES 2
@@ -293,8 +290,6 @@
  * register file are removed.  Software: soft-float userland; sparc32 Linux must see
  * EF read back 0 before it reads %fsr in cpu_type_probe (as it already does on LEON). */
 //`define NO_FPU
-/* renamed FP condition-code (FCR) register file */
-`define LG_FCR_PRF_ENTRIES 2
 /* FP issue queue (in-order, mirrors the int UQ) */
 `define LG_FP_UQ_ENTRIES 3
 
@@ -506,7 +501,7 @@ typedef struct packed {
  * force that array into block RAM (frees the LUT/FF fabric, which is the bottleneck
  * on Ultra96); define empty to let Vivado choose (FF/LUTRAM). These apply only to
  * plain INDEXED RAMs -- the associative TLB CAMs (l1i/l1d r_tlb) must stay FFs.
- *   RF_RAM_STYLE         -> the rf4r2w register-file banks (int/FP/hilo PRFs) */
+ *   RF_RAM_STYLE         -> the rf4r2w register-file banks (int/FP PRFs) */
 /* rw_addr_collision: force Vivado to insert explicit read-during-write BYPASS
  * logic on the register-file banks.  Two reasons:
  *   1. ram_style="block" is NOT being honoured -- 4 read + 2 write ports exceed
