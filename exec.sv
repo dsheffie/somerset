@@ -26,6 +26,8 @@ module exec(clk,
 `endif
 	    divide_ready,
 	    ds_done,
+	    flag_rrat,
+	    xer,
 	    restart_complete,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
@@ -100,6 +102,11 @@ module exec(clk,
 `endif
    output logic       divide_ready;
    input logic ds_done;
+   /* somerset: the flag retire RAT (CR0..CR7, CA), for the serializing ops'
+    * in-place reads and writes of the committed flag registers */
+   input logic [9*`LG_ICC_PRF_ENTRIES-1:0] flag_rrat;
+   /* the committed XER without CA (SO, OV, byte count): decode's constant */
+   output logic [31:0] xer;
    input logic restart_complete;
    input logic head_of_rob_ptr_valid;
    input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
@@ -878,6 +885,7 @@ module exec(clk,
 `ifdef VERILATOR
    /* the co-sim checker's mirror of the flag registers (top.cc) */
    import "DPI-C" function void flag_prf_wr(input int ptr, input int data);
+   import "DPI-C" function void xer_wr(input int data);
 `endif
    logic [3:0] 			   t_icc_out;
    logic [N_INT_SCHED_ENTRIES-1:0] r_alu_srcC_rdy, t_alu_srcC_match;
@@ -2251,12 +2259,39 @@ module exec(clk,
 			   (int_uop.op == S_XOR) ? (t_srcA[31:0] ^ w_s_op2) :
 			   (t_srcA[31:0] ^ ~w_s_op2);
 
+   /* ---- somerset: the committed flag registers and XER (serializing ops) ----
+    * A serializing op is alone in the machine, so the flag retire RAT names the
+    * versions every later reader will see: it reads and writes those in place. */
+   localparam LGI = `LG_ICC_PRF_ENTRIES;
+   wire [LGI-1:0] w_frat[8:0];
+   wire [3:0]	  w_cflag[8:0];
+   generate
+      for(genvar k = 0; k < 9; k = k + 1)
+	begin : committed_flags
+	   assign w_frat[k] = flag_rrat[k*LGI +: LGI];
+	   assign w_cflag[k] = r_icc_prf[w_frat[k]];
+	end
+   endgenerate
+   wire [31:0]	  w_ccr = {w_cflag[0], w_cflag[1], w_cflag[2], w_cflag[3],
+			   w_cflag[4], w_cflag[5], w_cflag[6], w_cflag[7]};
+   wire		  w_cca = w_cflag[8][0];
+   logic [31:0]	  r_xer;
+   assign xer = r_xer;
+   /* the in-place writes: XER, and per flag register (8 = CA) */
+   logic	  t_xer_we;
+   logic [31:0]	  t_xer_new;
+   logic [8:0]	  t_cf_we;
+   logic [3:0]	  t_cf_val[8:0];
+   /* mullwo / divwo / divwuo: OV (and CR0) when the unit completes */
+   logic	  r_oe_mul, r_oe_div, r_oe_rc;
+
    /* ---- somerset PowerPC datapath (the P_* ops, uop.vh) ---- */
    wire [31:0] w_p_imm = {r_int_jmp_imm[15:0], int_uop.imm};
    /* add/subtract with carry: (~)srcA + operand 2 + cin */
    wire        w_p_inv = (int_uop.op == P_SUBF) | (int_uop.op == P_SUBFC) | (int_uop.op == P_SUBFE);
    wire        w_p_cin = ((int_uop.op == P_SUBF) | (int_uop.op == P_SUBFC)) ? 1'b1 :
-		 ((int_uop.op == P_ADDE) | (int_uop.op == P_SUBFE)) ? w_s_icc[0] : 1'b0;
+		 ((int_uop.op == P_ADDE) | (int_uop.op == P_SUBFE)) ?
+		 (int_uop.ppc[`PPC_OE] ? w_cca : w_s_icc[0]) : 1'b0;
    wire [32:0] w_p_sum = {1'b0, (w_p_inv ? ~t_srcA[31:0] : t_srcA[31:0])} + {1'b0, w_s_op2} + {32'd0, w_p_cin};
    /* shifts: the amount is operand 2's low six bits */
    wire [5:0]  w_p_sh = w_s_op2[5:0];
@@ -2417,6 +2452,17 @@ module exec(clk,
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
+	  P_MFCR:
+	    begin
+	       t_result = `M_WIDTH'(w_ccr);
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_MTCRF, P_CRLOG_SER, P_MCRXR, P_MTXER:
+	    begin
+	       /* everything in place (t_cf_* / t_xer_*, below) */
+	       t_alu_valid = 1'b1;
+	    end
 	  P_MFXER:
 	    begin
 	       t_result = `M_WIDTH'(w_p_imm | {2'b00, w_s_icc[0], 29'd0});
@@ -2493,6 +2539,151 @@ module exec(clk,
 	  end
 	
      end // always_comb
+
+   /* ---- somerset: the serializing ops' in-place writes of the committed flag
+    * registers and r_xer, at execute (or, for mullwo / divwo / divwuo, when
+    * the multiplier or divider completes) ---- */
+   wire [31:0]	  w_cr_ser_a = w_ccr << w_p_imm[14:10];   /* ba at bit 31 */
+   wire [31:0]	  w_cr_ser_b = w_ccr << w_p_imm[9:5];
+   wire [2:0]	  w_cr_ser_op = w_p_imm[17:15];
+   wire		  w_cr_ser_r = (w_cr_ser_op == 3'd0) ? (w_cr_ser_a[31] & w_cr_ser_b[31]) :
+		  (w_cr_ser_op == 3'd1) ? (w_cr_ser_a[31] | w_cr_ser_b[31]) :
+		  (w_cr_ser_op == 3'd2) ? (w_cr_ser_a[31] ^ w_cr_ser_b[31]) :
+		  (w_cr_ser_op == 3'd3) ? !(w_cr_ser_a[31] & w_cr_ser_b[31]) :
+		  (w_cr_ser_op == 3'd4) ? !(w_cr_ser_a[31] | w_cr_ser_b[31]) :
+		  (w_cr_ser_op == 3'd5) ? !(w_cr_ser_a[31] ^ w_cr_ser_b[31]) :
+		  (w_cr_ser_op == 3'd6) ? (w_cr_ser_a[31] & !w_cr_ser_b[31]) :
+		  (w_cr_ser_a[31] | !w_cr_ser_b[31]);
+   wire [3:0]	  w_cr_ser_bf = {1'b0, w_p_imm[4:2]};
+   wire [3:0]	  w_cr_ser_bit = 4'b1000 >> w_p_imm[1:0];
+   /* the OE=1 ALU forms: signed overflow of the sum */
+   wire [31:0]	  w_oe_x = w_p_inv ? ~t_srcA[31:0] : t_srcA[31:0];
+   wire		  w_oe_ov = (int_uop.op == S_ADD) ? w_s_add_v :
+		  ((~(w_oe_x[31] ^ w_s_op2[31])) & (w_oe_x[31] ^ w_p_sum[31]));
+   wire		  w_oe_alu = (int_uop.op == S_ADD) | (int_uop.op == P_SUBF) | (int_uop.op == P_ADDC) |
+		  (int_uop.op == P_ADDE) | (int_uop.op == P_SUBFC) | (int_uop.op == P_SUBFE);
+   wire		  w_oe_ca = (int_uop.op == P_ADDC) | (int_uop.op == P_ADDE) | (int_uop.op == P_SUBFC) |
+		  (int_uop.op == P_SUBFE);
+   wire		  w_oe_div0 = ((int_uop.op == P_DIVW) | (int_uop.op == P_DIVWU)) & (w_s_op2 == 32'd0);
+   wire		  w_mul_ov = (t_mul_result[63:32] != {32{t_mul_result[31]}});
+
+   /* the CR0 of a result r with SO s */
+   function automatic logic [3:0] cr0_of(input logic [31:0] r, input logic so);
+      begin
+	 cr0_of = {r[31], !r[31] && (r != 32'd0), (r == 32'd0), so};
+      end
+   endfunction // cr0_of
+
+   always_comb
+     begin
+	t_xer_we = 1'b0;
+	t_xer_new = r_xer;
+	t_cf_we = 9'd0;
+	for(integer k = 0; k < 9; k = k + 1)
+	  begin
+	     t_cf_val[k] = 4'd0;
+	  end
+	if(r_start_int & !ds_done & int_uop.serializing_op)
+	  begin
+	     case(int_uop.op)
+	       P_MTCRF:
+		 begin
+		    for(integer k = 0; k < 8; k = k + 1)
+		      begin
+			 t_cf_we[k] = int_uop.imm[7-k];
+			 t_cf_val[k] = 4'(t_srcA[31:0] >> (28 - 4*k));
+		      end
+		 end
+	       P_CRLOG_SER:
+		 begin
+		    t_cf_we[w_cr_ser_bf] = 1'b1;
+		    t_cf_val[w_cr_ser_bf] = w_cr_ser_r ? (w_cflag[w_cr_ser_bf] | w_cr_ser_bit) :
+					    (w_cflag[w_cr_ser_bf] & ~w_cr_ser_bit);
+		 end
+	       P_MCRXR:
+		 begin
+		    t_cf_we[{1'b0, int_uop.imm[2:0]}] = 1'b1;
+		    t_cf_val[{1'b0, int_uop.imm[2:0]}] = {r_xer[31:30], w_cca, 1'b0};
+		    t_xer_we = 1'b1;
+		    t_xer_new = r_xer & 32'h3fffffff;
+		    t_cf_we[8] = 1'b1;
+		    t_cf_val[8] = 4'd0;
+		 end
+	       P_MTXER:
+		 begin
+		    t_xer_we = 1'b1;
+		    t_xer_new = t_srcA[31:0] & 32'hc000007f;
+		    t_cf_we[8] = 1'b1;
+		    t_cf_val[8] = {3'd0, t_srcA[29]};
+		 end
+	       default:
+		 begin
+		    /* the OE=1 forms done in the ALU (and a divide by 0) */
+		    if(int_uop.ppc[`PPC_OE] && (w_oe_alu || w_oe_div0))
+		      begin
+			 t_xer_we = 1'b1;
+			 t_xer_new = (w_oe_div0 | w_oe_ov) ? (r_xer | 32'hc0000000) : (r_xer & ~32'h40000000);
+			 if(w_oe_alu && w_oe_ca)
+			   begin
+			      t_cf_we[8] = 1'b1;
+			      t_cf_val[8] = {3'd0, w_p_sum[32]};
+			   end
+			 if(int_uop.ppc[`PPC_RC])
+			   begin
+			      t_cf_we[0] = 1'b1;
+			      t_cf_val[0] = cr0_of(t_result[31:0], t_xer_new[31]);
+			   end
+		      end
+		 end
+	     endcase // case (int_uop.op)
+	  end
+	/* mullwo / divwo / divwuo completing */
+	if((w_mul_wb & r_oe_mul) | (w_div_wb & r_oe_div))
+	  begin
+	     t_xer_we = 1'b1;
+	     t_xer_new = ((w_mul_wb & w_mul_ov) | (w_div_wb & r_div_ppc & r_div_signed & r_div_min_m1)) ?
+			 (r_xer | 32'hc0000000) : (r_xer & ~32'h40000000);
+	     if(r_oe_rc)
+	       begin
+		  t_cf_we[0] = 1'b1;
+		  t_cf_val[0] = cr0_of(t_iwb_data[31:0], t_xer_new[31]);
+	       end
+	  end
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_xer <= 32'd0;
+	     r_oe_mul <= 1'b0;
+	     r_oe_div <= 1'b0;
+	     r_oe_rc <= 1'b0;
+	  end
+	else
+	  begin
+	     if(t_xer_we)
+	       begin
+		  r_xer <= t_xer_new;
+`ifdef VERILATOR
+		  xer_wr(32'(t_xer_new));
+`endif
+	       end
+	     /* a serializing mullwo / divwo / divwuo: OV at its completion */
+	     if(r_start_int & !ds_done & int_uop.serializing_op & int_uop.ppc[`PPC_OE] &
+		(t_start_mul | t_start_div))
+	       begin
+		  r_oe_mul <= t_start_mul;
+		  r_oe_div <= t_start_div;
+		  r_oe_rc <= int_uop.ppc[`PPC_RC];
+	       end
+	     else if(w_mul_wb | w_div_wb)
+	       begin
+		  r_oe_mul <= 1'b0;
+		  r_oe_div <= 1'b0;
+	       end
+	  end
+     end // always_ff@ (posedge clk)
 
 
    /* base + offset, where the offset is the index GPR for the ENABLE_MIPS4 indexed FP
@@ -3224,13 +3415,27 @@ module exec(clk,
 	  begin
 	     r_icc_prf <= '{default:4'd0};
 	  end
-	else if(t_iwb && t_iwb_flags)
+	else
 	  begin
-	     r_icc_prf[t_iwb_icc_dst] <= t_iwb_icc;
+	     if(t_iwb && t_iwb_flags)
+	       begin
+		  r_icc_prf[t_iwb_icc_dst] <= t_iwb_icc;
 `ifdef VERILATOR
-	     /* somerset: the co-sim checker's mirror of the flag registers */
-	     flag_prf_wr(32'(t_iwb_icc_dst), 32'(t_iwb_icc));
+		  /* somerset: the co-sim checker's mirror of the flag registers */
+		  flag_prf_wr(32'(t_iwb_icc_dst), 32'(t_iwb_icc));
 `endif
+	       end
+	     /* somerset: a serializing op's in-place writes of committed flags */
+	     for(integer k = 0; k < 9; k = k + 1)
+	       begin
+		  if(t_cf_we[k])
+		    begin
+		       r_icc_prf[w_frat[k]] <= t_cf_val[k];
+`ifdef VERILATOR
+		       flag_prf_wr(32'(w_frat[k]), 32'(t_cf_val[k]));
+`endif
+		    end
+	       end
 	  end
      end // always_ff@ (posedge clk)
 

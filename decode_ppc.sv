@@ -37,7 +37,8 @@ module decode_ppc(
 `endif
 		  uop,
 		  uop_b,
-		  crack);
+		  crack,
+		  multi);
    input logic [31:0]		xer;   /* committed XER without CA: SO 31, OV 30, byte count 6:0 */
    input logic			irq;
    input logic			xflush;
@@ -56,6 +57,9 @@ module decode_ppc(
    output			uop_t uop;
    output			uop_t uop_b;
    output logic			crack;
+   /* lmw/stmw: uop is the rD access; core.sv's sequencer repeats it for
+    * rD+1 .. r31 at +4, +8, ... (only the r31 one retires the instruction) */
+   output logic			multi;
 
    localparam LGP = `LG_PRF_ENTRIES;
    localparam logic [LGP-1:0] AR_LR = 'd43;
@@ -136,6 +140,7 @@ module decode_ppc(
    logic [3:0]			t_cond;
    logic [7:0]			t_ppc;
    logic			t_crack;
+   logic			t_multi;
    /* uop_b, when cracked: an ALU op rd = srcA + operand 2 (update forms), or
     * P_REC of t_b_srcA (record forms) */
    opcode_t			t_b_op;
@@ -171,6 +176,7 @@ module decode_ppc(
 	t_cond = 4'd0;
 	t_ppc = 8'd0;
 	t_crack = 1'b0;
+	t_multi = 1'b0;
 	t_b_op = S_ADD;
 	t_b_srcA = 'd0;
 	t_b_srcB = 'd0;
@@ -351,6 +357,13 @@ module decode_ppc(
 			 t_fdst_v = 1'b1;
 			 t_fdst = {1'b0, rd[4:2]};
 		      end
+		    else if(t_crlog) /* several fields: serializing, in place */
+		      begin
+			 t_op = P_CRLOG_SER;
+			 t_int = 1'b1;
+			 t_ser = 1'b1;
+			 t_imm32 = {14'd0, t_crlog_code, ra, rb, rd};
+		      end
 		    else if(xo == 10'd150) /* isync: drain and refetch */
 		      begin
 			 t_op = NOP;
@@ -403,11 +416,12 @@ module decode_ppc(
 	       6'd31:
 		 begin
 		    case(xo9)
-		      /* XO-form arithmetic, OE = 0 (the XER SO/OV writers are not in yet) */
+		      /* XO-form arithmetic.  OE = 1 (not mulhw/mulhwu, which have none):
+		       * serializing, OV/SO and CA/CR0 written in place by exec */
 		      9'd266, 9'd40, 9'd104, 9'd10, 9'd8, 9'd138, 9'd136, 9'd202, 9'd234, 9'd200, 9'd232,
 		      9'd235, 9'd75, 9'd11, 9'd491, 9'd459:
 			begin
-			   if(!oe)
+			   if(!oe || ((xo9 != 9'd75) && (xo9 != 9'd11)))
 			     begin
 				t_int = 1'b1;
 				t_srcA = w_ra;
@@ -453,6 +467,15 @@ module decode_ppc(
 				t_fsrc_v = (xo9 == 9'd138) | (xo9 == 9'd136) | (xo9 == 9'd202) | (xo9 == 9'd234) |
 					   (xo9 == 9'd200) | (xo9 == 9'd232);
 				t_fsrc = `FLAG_CA;
+				if(oe)
+				  begin
+				     t_ser = 1'b1;
+				     t_ppc[`PPC_OE] = 1'b1;
+				     t_ppc[`PPC_RC] = rc;
+				     t_rec = 1'b0;
+				     t_fdst_v = 1'b0;
+				     t_fsrc_v = 1'b0;
+				  end
 			     end
 			end
 		      default:
@@ -511,9 +534,33 @@ module decode_ppc(
 				  t_fdst_v = (xo == 10'd792) | (xo == 10'd824);
 				  t_fdst = `FLAG_CA;
 			       end
-			     10'd144: /* mtcrf, one field only */
+			     10'd19: /* mfcr: serializing, the committed fields */
 			       begin
-				  if(w_fxm_one)
+				  t_op = P_MFCR;
+				  t_int = 1'b1;
+				  t_ser = 1'b1;
+				  t_dst = w_rd;
+				  t_dst_v = 1'b1;
+			       end
+			     10'd512: /* mcrxr: serializing */
+			       begin
+				  t_op = P_MCRXR;
+				  t_int = 1'b1;
+				  t_ser = 1'b1;
+				  t_imm32 = {29'd0, crfd};
+			       end
+			     10'd144: /* mtcrf: one field renamed; several serialize */
+			       begin
+				  if(!w_fxm_one)
+				    begin
+				       t_op = P_MTCRF;
+				       t_int = 1'b1;
+				       t_ser = 1'b1;
+				       t_srcA = w_rd;
+				       t_srcA_v = 1'b1;
+				       t_imm32 = {24'd0, fxm};
+				    end
+				  else
 				    begin
 				       t_op = P_MTCRF1;
 				       t_int = 1'b1;
@@ -548,9 +595,17 @@ module decode_ppc(
 				       t_fsrc = `FLAG_CA;
 				    end
 			       end
-			     10'd467: /* mtspr: LR, CTR (XER: not yet) */
+			     10'd467: /* mtspr: LR, CTR; XER serializes */
 			       begin
-				  if((w_spr == 10'd8) || (w_spr == 10'd9))
+				  if(w_spr == 10'd1)
+				    begin
+				       t_op = P_MTXER;
+				       t_int = 1'b1;
+				       t_ser = 1'b1;
+				       t_srcA = w_rd;
+				       t_srcA_v = 1'b1;
+				    end
+				  else if((w_spr == 10'd8) || (w_spr == 10'd9))
 				    begin
 				       t_op = S_OR;
 				       t_int = 1'b1;
@@ -660,6 +715,23 @@ module decode_ppc(
 			 t_store = 1'b0;
 		      end
 		 end
+	       6'd46, 6'd47: /* lmw (rA in rD..r31 -- rA = 0 too -- is invalid) stmw */
+		 begin
+		    if(opcd[0] || (ra < rd))
+		      begin
+			 t_op = opcd[0] ? SW : LW;
+			 t_store = opcd[0];
+			 t_mem = 1'b1;
+			 t_srcA = w_ra0;
+			 t_srcA_v = 1'b1;
+			 t_srcB = w_rd;
+			 t_srcB_v = opcd[0];
+			 t_dst = w_rd;
+			 t_dst_v = !opcd[0];
+			 t_imm32 = w_simm;
+			 t_multi = 1'b1;
+		      end
+		 end
 	       default:
 		 begin
 		 end
@@ -692,6 +764,7 @@ module decode_ppc(
 	     t_call = 1'b0;
 	     t_ret = 1'b0;
 	     t_crack = 1'b0;
+	     t_multi = 1'b0;
 	  end
      end // always_comb
 
@@ -795,6 +868,7 @@ module decode_ppc(
 	uop_b.asi = 8'h0a;
 
 	crack = t_crack;
+	multi = t_multi;
      end // always_comb
 
 endmodule // decode_ppc

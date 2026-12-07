@@ -107,6 +107,17 @@ SPARC infrastructure stripped (still passing rtl_regress.sh, ppc_iss builds):
 Kept for the PowerPC MMU: mmu.sv/tlb.sv, the L1I/L1D TLBs and walker, MCR /
 mmu_preload, uop.asi.
 
+## Status, milestone 5 (2026-12-06)
+Serializing slow path in: mfcr, multi-field mtcrf, multi-field CR logical ops
+(P_CRLOG_SER), mcrxr, mtxer, the OE=1 forms (incl. mullwo/divwo/divwuo, OV at
+the unit's completion).  exec.sv holds the committed XER (r_xer, decode's
+constant) and writes the committed flags in place through the flag retire RAT
+(core.sv w_flag_rrat).  A serializing op restarts at pc + 4.
+lmw/stmw: core.sv's decode-queue sequencer (r_seq_k), one LW/SW per cycle,
+crack0 on all but the r31 access.  String ops (lswi/lswx/stswi/stswx) are still
+illegal (byte-granular, unaligned EAs: wait for the misaligned-access work).
+Regression: rtl_regress.sh adds slow.S and lmw.S (7 tests).
+
 ## Deferred (user, 2026-12-06)
 Misaligned and cache-line-crossing accesses: still trap (as the SPARC LSU did)
 until the bigger pieces are done.  Then: unaligned within a line in hardware,

@@ -72,7 +72,7 @@ EXE = ooo_core
 all: $(EXE)
 
 $(EXE) : $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a
-	$(CXX) $(CXXFLAGS) $(OBJ) obj_dir/*.o $(LIBS) -o $(EXE)
+	$(CXX) $(CXXFLAGS) $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a $(LIBS) -o $(EXE)
 
 top.o: top.cc obj_dir/Vcore_l1d_l1i__ALL.a
 	$(CXX) -MMD $(CXXFLAGS) -Iobj_dir -c $< 

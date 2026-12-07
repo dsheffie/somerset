@@ -693,6 +693,16 @@ module core(clk,
    localparam N_ICC_PRF_ENTRIES = (1<<`LG_ICC_PRF_ENTRIES);
    /* somerset: one entry per flag register (uop.vh FLAG_*: CR0..CR7, CA) */
    localparam N_FLAG_REGS = 9;
+   /* the flag retire RAT for exec's serializing ops (in-place committed
+    * flags), and exec's committed XER (SO, OV, byte count) for decode */
+   wire [N_FLAG_REGS*`LG_ICC_PRF_ENTRIES-1:0] w_flag_rrat;
+   wire [31:0] 			       w_xer;
+   generate
+      for(genvar k = 0; k < N_FLAG_REGS; k = k + 1)
+	begin : flag_rrat_pack
+	   assign w_flag_rrat[k*`LG_ICC_PRF_ENTRIES +: `LG_ICC_PRF_ENTRIES] = r_icc_retire_rat[k];
+	end
+   endgenerate
    logic [`LG_ICC_PRF_ENTRIES-1:0] r_icc_alloc_rat[N_FLAG_REGS-1:0], n_icc_alloc_rat[N_FLAG_REGS-1:0];
    logic [`LG_ICC_PRF_ENTRIES-1:0] r_icc_retire_rat[N_FLAG_REGS-1:0], n_icc_retire_rat[N_FLAG_REGS-1:0];
    logic [N_ICC_PRF_ENTRIES-1:0]   r_icc_prf_free, n_icc_prf_free;
@@ -1530,6 +1540,11 @@ module core(clk,
    /* somerset: a cracked instruction's second uop (decode_ppc uop_b) */
    uop_t t_dec_uop_b, t_dec_uop2_b;
    wire w_dec0_crack, w_dec1_crack;
+   /* lmw/stmw sequencer: r_seq_k is the next register's offset from rD */
+   wire w_dec0_multi, w_dec1_multi;
+   logic [4:0] r_seq_k, n_seq_k;
+   /* the decoded rD's GPR number (arch index - 1) plus k reaches r31 */
+   wire w_seq_last = ((t_dec_uop.is_store ? t_dec_uop.srcB[4:0] : t_dec_uop.dst[4:0]) - 5'd1 + r_seq_k) == 5'd31;
 
    /* integer RAT read ports: 4 rename reads, 2 displaced-mapping reads.  A uop
     * that reads more than srcA/srcB from the GPRs (srcC: a reg+reg address
@@ -1550,12 +1565,13 @@ module core(clk,
       
    /* a cracked instruction takes both decode-queue slots: insn_two waits */
    assign insn_ack = !t_dq_full && insn_valid && (r_state == ACTIVE) && !r_oldest_first_pending &&
-		     !(w_dec0_crack && t_dq_next_full);
+		     !(w_dec0_crack && t_dq_next_full) &&
+		     !(w_dec0_multi && !w_seq_last);   /* lmw/stmw: held until its r31 uop */
    assign insn_ack_two = !t_dq_full &&
 			 insn_valid &&
 			 !t_dq_next_full &&
 			 insn_valid_two && (r_state == ACTIVE) && !r_oldest_first_pending &&
-			 !w_dec0_crack && !w_dec1_crack;
+			 !w_dec0_crack && !w_dec1_crack && !w_dec0_multi && !w_dec1_multi;
    
    assign restart_pc = r_restart_pc;
    assign restart_src_pc = r_restart_src_pc;
@@ -2395,7 +2411,9 @@ module core(clk,
 		    else
 		      begin
 			 t_clr_dq = 1'b1;
-			 n_restart_pc = t_rob_head.target_pc;
+			 /* somerset: no serializing op branches, so the next pc (a
+			  * multiply or divide completes with no target) */
+			 n_restart_pc = t_rob_head.pc + 'd4;
 			 n_restart_src_pc = t_rob_head.pc;
 			 n_restart_why = RST_WHY_SERIALIZE;
 			 n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
@@ -3966,7 +3984,7 @@ module core(clk,
 `endif
 
    decode_ppc dec0 (
-		    .xer(32'd0),   /* no XER SO/OV/count writers yet */
+		    .xer(w_xer),
 		    .irq(1'b0),   /* no interrupts yet */
 		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
 		    .xflush_op(w_xflush_op),
@@ -3983,10 +4001,11 @@ module core(clk,
 `endif
 		    .uop(t_dec_uop),
 		    .uop_b(t_dec_uop_b),
-		    .crack(w_dec0_crack));
+		    .crack(w_dec0_crack),
+		    .multi(w_dec0_multi));
 
    decode_ppc dec1 (
-		    .xer(32'd0),
+		    .xer(w_xer),
 		    .irq(1'b0),   /* no interrupts yet */
 		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
 		    .xflush_op(w_xflush_op),
@@ -4003,7 +4022,8 @@ module core(clk,
 `endif
 		    .uop(t_dec_uop2),
 		    .uop_b(t_dec_uop2_b),
-		    .crack(w_dec1_crack));
+		    .crack(w_dec1_crack),
+		    .multi(w_dec1_multi));
 
 
    
@@ -4034,6 +4054,8 @@ module core(clk,
 	   .clear_cnt(r_clear_cnt),
 `endif
 	   .ds_done(r_ds_done),
+	   .flag_rrat(w_flag_rrat),
+	   .xer(w_xer),
 	   .restart_complete(t_restart_complete),
 	   .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	   .head_of_rob_ptr(head_of_rob_ptr),
@@ -4098,9 +4120,11 @@ module core(clk,
 	     r_dq_next_tail_ptr <= 'd1;
 	     r_dq_tail_ptr <= 'd0;
 	     r_dq_cnt <= 'd0;
+	     r_seq_k <= 5'd0;
 	  end
 	else
 	  begin
+	     r_seq_k <= t_clr_rob ? 5'd0 : n_seq_k;
 	     r_dq_head_ptr <= t_clr_rob ? 'd0 :n_dq_head_ptr;
 	     r_dq_tail_ptr <= t_clr_rob ? 'd0 :n_dq_tail_ptr;	     
 	     r_dq_next_head_ptr <= t_clr_rob ? 'd1 : n_dq_next_head_ptr;
@@ -4165,6 +4189,16 @@ module core(clk,
 	
 	t_dq_push_uop = t_dec_uop;
 	t_dq_push_uop2 = w_dec0_crack ? t_dec_uop_b : t_dec_uop2;
+	n_seq_k = r_seq_k;
+	/* lmw/stmw: the access for rD + k at d + 4k; all but r31's leave the
+	 * instruction unretired (crack0) */
+	if(w_dec0_multi)
+	  begin
+	     t_dq_push_uop.dst = t_dec_uop.dst + {{(`LG_PRF_ENTRIES-5){1'b0}}, r_seq_k};
+	     t_dq_push_uop.srcB = t_dec_uop.srcB + {{(`LG_PRF_ENTRIES-5){1'b0}}, r_seq_k};
+	     t_dq_push_uop.imm = t_dec_uop.imm + {9'd0, r_seq_k, 2'b00};
+	     t_dq_push_uop.crack0 = !w_seq_last;
+	  end
 	if(t_clr_dq)
 	  begin
 	     n_dq_tail_ptr = 'd0;
@@ -4172,10 +4206,20 @@ module core(clk,
 	     n_dq_next_head_ptr = 'd1;
 	     n_dq_next_tail_ptr = 'd1;
 	     n_dq_cnt = 'd0;
+	     n_seq_k = 5'd0;
 	  end
 	else
 	  begin
-	     if(insn_valid && w_dec0_crack && !t_dq_full && !t_dq_next_full && !r_oldest_first_pending)
+	     if(insn_valid && w_dec0_multi && !t_dq_full && !r_oldest_first_pending)
+	       begin
+		  /* the lmw/stmw sequencer: one access per cycle */
+		  t_push_dq_one = 1'b1;
+		  n_dq_tail_ptr = r_dq_tail_ptr + 'd1;
+		  n_dq_next_tail_ptr = r_dq_next_tail_ptr + 'd1;
+		  n_dq_cnt = n_dq_cnt + 'd1;
+		  n_seq_k = w_seq_last ? 5'd0 : (r_seq_k + 5'd1);
+	       end
+	     else if(insn_valid && w_dec0_crack && !t_dq_full && !t_dq_next_full && !r_oldest_first_pending)
 	       begin
 		  /* one cracked instruction: its two uops */
 		  t_push_dq_one = 1'b1;
@@ -4184,7 +4228,8 @@ module core(clk,
 		  n_dq_next_tail_ptr = r_dq_next_tail_ptr + 'd2;
 		  n_dq_cnt = n_dq_cnt + 'd2;
 	       end
-	     else if(insn_valid && !w_dec0_crack && !t_dq_full && !(!t_dq_next_full && insn_valid_two && !w_dec1_crack) &&
+	     else if(insn_valid && !w_dec0_crack && !t_dq_full &&
+		     !(!t_dq_next_full && insn_valid_two && !w_dec1_crack && !w_dec1_multi) &&
 		     !r_oldest_first_pending)
 	       begin
 		  //push one instruction (a cracked second one waits)
@@ -4194,7 +4239,7 @@ module core(clk,
 		  n_dq_cnt = n_dq_cnt + 'd1;
 	       end
 	     else if(insn_valid && !w_dec0_crack && !t_dq_full && !t_dq_next_full && insn_valid_two && !w_dec1_crack &&
-		     !r_oldest_first_pending)
+		     !w_dec1_multi && !r_oldest_first_pending)
 	       begin
 		  //push two instructions
 		  t_push_dq_one = 1'b1;
