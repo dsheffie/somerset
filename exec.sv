@@ -65,6 +65,7 @@ module exec(clk,
 	    mem_rsp_valid,
 	    mem_rsp_lsu_hold,
 	    mem_rsp_lsu_idx,
+	    mem_rsp_partial,
 	    mem_blk_valid,
 	    mem_blk_code,
 	    mem_blk_st,
@@ -162,6 +163,8 @@ module exec(clk,
    input logic 			     mem_rsp_valid;
    input logic 			     mem_rsp_lsu_hold;
    input logic [`LG_MEM_SCHED_ENTRIES-1:0] mem_rsp_lsu_idx;
+   /* somerset: the first half of a line-crossing load answered (mem_rsp_load_data) */
+   input logic 			     mem_rsp_partial;
    input logic 			     mem_blk_valid;
    input 			     blk_code_t mem_blk_code;
    input logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] mem_blk_st;
@@ -424,6 +427,10 @@ module exec(clk,
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_old1, n_mem_sched_old1;      /* ldstub/swap: a held op that issues only when oldest */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_mg, n_mem_sched_mg;          /* LWL/LWR/LDL/LDR: needs the old rt (captured) before issue */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_issued, n_mem_sched_issued;  /* address pass issued */
+   /* somerset split loads: the entry replays as its second half (MEM_LWR) once
+    * the first (MEM_LWL) answers; its bytes so far are kept here */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ph, n_mem_sched_ph;
+   logic [31:0] 		   r_mem_sched_part[N_MEM_SCHED_ENTRIES-1:0];
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_sel, n_mem_sched_sd_sel;  /* store data read issued */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_ok, n_mem_sched_sd_ok;    /* store data in the l1d */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ret, n_mem_sched_ret;        /* store retired */
@@ -2856,7 +2863,8 @@ module exec(clk,
 	/* freed: a strict op at issue, a simple load at its data response, a plain
 	 * store when the l1d has written it */
 	t_mem_free_entry = t_mem_select_entry & t_mem_strict & ~r_mem_sched_ser & {N_MEM_SCHED_ENTRIES{t_mem_issue_addr}};
-	if(mem_rsp_valid && mem_rsp_lsu_hold && (r_mem_sched_ld[mem_rsp_lsu_idx] | r_mem_sched_ser[mem_rsp_lsu_idx]))
+	if(mem_rsp_valid && mem_rsp_lsu_hold && !mem_rsp_partial &&
+	   (r_mem_sched_ld[mem_rsp_lsu_idx] | r_mem_sched_ser[mem_rsp_lsu_idx]))
 	  begin
 	     t_mem_free_entry[mem_rsp_lsu_idx] = 1'b1;
 	  end
@@ -2898,6 +2906,7 @@ module exec(clk,
 	n_mem_sched_old1 = r_mem_sched_old1;
 	n_mem_sched_mg = r_mem_sched_mg;
 	n_mem_sched_issued = r_mem_sched_issued;
+	n_mem_sched_ph = r_mem_sched_ph;
 	n_mem_sched_sd_sel = r_mem_sched_sd_sel;
 	n_mem_sched_sd_ok = r_mem_sched_sd_ok;
 	n_mem_sched_ret = r_mem_sched_ret | t_mem_st_retire;
@@ -2939,6 +2948,12 @@ module exec(clk,
 	  begin
 	     n_mem_sched_sd_ok[r_sd_idx] = 1'b1;
 	  end
+	/* a split load's first half answered: replay as the second half */
+	if(mem_rsp_valid && mem_rsp_partial)
+	  begin
+	     n_mem_sched_issued[mem_rsp_lsu_idx] = 1'b0;
+	     n_mem_sched_ph[mem_rsp_lsu_idx] = 1'b1;
+	  end
 	if(mem_blk_valid)
 	  begin
 	     n_mem_sched_issued[mem_rsp_lsu_idx] = 1'b0;
@@ -2963,6 +2978,7 @@ module exec(clk,
 		  n_mem_sched_old1[i] = 1'b0;
 		  n_mem_sched_mg[i] = 1'b0;
 		  n_mem_sched_issued[i] = 1'b0;
+		  n_mem_sched_ph[i] = 1'b0;
 		  n_mem_sched_sd_sel[i] = 1'b0;
 		  n_mem_sched_sd_ok[i] = 1'b0;
 		  n_mem_sched_ret[i] = 1'b0;
@@ -2983,6 +2999,7 @@ module exec(clk,
 	     n_mem_sched_mg = 'd0;
 	     n_mem_sched_st = t_mem_survive;
 	     n_mem_sched_issued = n_mem_sched_issued & t_mem_survive;
+	     n_mem_sched_ph = n_mem_sched_ph & t_mem_survive;
 	     n_mem_sched_sd_sel = n_mem_sched_sd_sel & t_mem_survive;
 	     n_mem_sched_sd_ok = n_mem_sched_sd_ok & t_mem_survive;
 	     n_mem_sched_ret = n_mem_sched_ret & t_mem_survive;
@@ -2998,6 +3015,15 @@ module exec(clk,
 	n_mem_sched_valid = n_mem_sched_valid & MEM_SCHED_USABLE;
      end // always_comb
 
+   /* somerset: a split load's first-half bytes, sent back with its second half */
+   always_ff@(posedge clk)
+     begin
+	if(mem_rsp_valid && mem_rsp_partial)
+	  begin
+	     r_mem_sched_part[mem_rsp_lsu_idx] <= mem_rsp_load_data[31:0];
+	  end
+     end // always_ff@ (posedge clk)
+
    always_ff@(posedge clk)
      begin
 	if(reset)
@@ -3009,6 +3035,7 @@ module exec(clk,
 	     r_mem_sched_old1 <= 'd0;
 	     r_mem_sched_mg <= 'd0;
 	     r_mem_sched_issued <= 'd0;
+	     r_mem_sched_ph <= 'd0;
 	     r_mem_sched_sd_sel <= 'd0;
 	     r_mem_sched_sd_ok <= 'd0;
 	     r_mem_sched_ret <= 'd0;
@@ -3031,6 +3058,7 @@ module exec(clk,
 	     r_mem_sched_old1 <= n_mem_sched_old1;
 	     r_mem_sched_mg <= n_mem_sched_mg;
 	     r_mem_sched_issued <= n_mem_sched_issued;
+	     r_mem_sched_ph <= n_mem_sched_ph;
 	     r_mem_sched_sd_sel <= n_mem_sched_sd_sel;
 	     r_mem_sched_sd_ok <= n_mem_sched_sd_ok;
 	     r_mem_sched_ret <= n_mem_sched_ret;
@@ -3175,6 +3203,10 @@ module exec(clk,
     * uncached (device space).  The other ASIs (MMU registers, probe/flush, cache
     * diagnostics) are not plumbed yet and go out untranslated. */
    assign w_agu_la = w_agu;
+   /* somerset: a load that crosses a 16-byte line (words past offset 12,
+    * halfwords at 15) */
+   wire w_split_ld = ((mem_uq.op == LW) & (w_agu[3:0] > 4'd12)) |
+		     (((mem_uq.op == LH) | (mem_uq.op == LHU)) & (w_agu[3:0] == 4'd15));
    assign w_cached = (mem_uq.asi[7:4] != 4'h2) & asi_is_memory(mem_uq.asi);
    assign w_mapped = (mem_uq.asi[7:2] == 6'b000010);
    assign w_seg = 2'd0;
@@ -3210,6 +3242,7 @@ module exec(clk,
 	t_mem_tail.restart_id = r_mem_uq_color;
 	t_mem_tail.lsu_older_st = r_mem_uq_older_st;
 	t_mem_tail.lsu_older_ep = r_mem_uq_older_ep;
+	t_mem_tail.split_w = 2'd0;
 `ifdef VERILATOR
 	t_mem_tail.pc = mem_uq.pc;
 	t_mem_tail.uuid = {32'd0, r_cycle[31:0]};   /* r_cycle is now 64b; uuid keeps the low 32 */
@@ -3240,7 +3273,9 @@ module exec(clk,
 	    begin
 	       t_mem_tail.op = MEM_LW;
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
-	       t_mem_tail.bad_addr = (w_agu[1:0] != 2'd0) | w_bad_seg_perms;
+	       /* somerset: misaligned inside the 16-byte line: one access; across
+		* it, the LSU's two halves (w_split_*, below) */
+	       t_mem_tail.bad_addr = w_bad_seg_perms;
 	    end // case: LW
 	  LB:
 	    begin
@@ -3258,13 +3293,13 @@ module exec(clk,
 	    begin
 	       t_mem_tail.op = MEM_LHU;
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
-	       t_mem_tail.bad_addr = w_agu[0] | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad_seg_perms;
 	    end // case: LBU
 	  LH:
 	    begin
 	       t_mem_tail.op = MEM_LH;
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
-	       t_mem_tail.bad_addr = w_agu[0] | w_bad_seg_perms;
+	       t_mem_tail.bad_addr = w_bad_seg_perms;
 	    end // case: LH
 	  LWC1:
 	    begin
@@ -3308,6 +3343,18 @@ module exec(clk,
 	    begin
 	    end
 	endcase // case (mem_uq.op)
+	/* somerset: a load that crosses the 16-byte line runs as two aligned-word
+	 * halves from its LSU entry: LWL at EA, then (replayed with the first
+	 * half's bytes) LWR at EA + 3.  A crossing halfword is the top half of
+	 * that word (split_w) */
+	if(w_split_ld && !r_mem_uq_commit)
+	  begin
+	     t_mem_tail.op = r_mem_sched_ph[r_mem_uq_lsu_idx] ? MEM_LWR : MEM_LWL;
+	     t_mem_tail.addr = r_mem_sched_ph[r_mem_uq_lsu_idx] ? (`REQ_ADDR_WIDTH'(w_agu_la) + `REQ_ADDR_WIDTH'(3)) :
+			       `REQ_ADDR_WIDTH'(w_agu_la);
+	     t_mem_tail.data = {32'd0, r_mem_sched_part[r_mem_uq_lsu_idx]};
+	     t_mem_tail.split_w = (mem_uq.op == LHU) ? 2'd1 : (mem_uq.op == LH) ? 2'd2 : 2'd0;
+	  end
 	if(r_mem_uq_commit)
 	  begin
 	     /* retired plain store drain: the l1d rebuilds it from its store buffer

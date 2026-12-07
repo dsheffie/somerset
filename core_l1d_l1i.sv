@@ -1295,7 +1295,7 @@ module core_l1d_l1i(clk,
 	     .core_mem_req(core_mem_req),
 	     
 	     
-	     .core_mem_rsp_valid(core_mem_rsp_valid),
+	     .core_mem_rsp_valid_in(core_mem_rsp_valid),
 	     .core_mem_blk_valid(core_mem_blk_valid),
 	     .core_mem_wake_valid(core_mem_wake_valid),
 	     .core_mem_st_done_valid(core_mem_st_done_valid),

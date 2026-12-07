@@ -377,6 +377,9 @@ module l1d(clk,
       logic			  b,s,w;
       if(r.op == MEM_LD || r.op == MEM_SD)
 	return 16'hff << {r.addr[DWORD_START], 3'b0};
+      /* somerset: a split load's halves read the aligned word holding addr */
+      if(r.op == MEM_LWL || r.op == MEM_LWR)
+	return 16'h000f << {r.addr[3:2], 2'b00};
 
       b = 	(r.op == MEM_SB | r.op == MEM_LB | r.op == MEM_LBU | r.op == MEM_LDSTUB);
       s = 	(r.op == MEM_SH | r.op == MEM_LH | r.op == MEM_LHU);
@@ -403,6 +406,43 @@ function logic [L1D_CL_LEN_BITS-1:0] merge_cl32(logic [L1D_CL_LEN_BITS-1:0] cl, 
        cl_out = {w32, cl[95:0]};
    endcase // case (pos)
    return cl_out;
+endfunction
+
+/* somerset: the halves of a line-crossing load (MIPS big-endian LWL/LWR).  w is
+ * the aligned word's value, old the bytes so far, k = addr[1:0] */
+function logic [31:0] lwl_merge(logic [31:0] w, logic [31:0] old, logic [1:0] k);
+   logic [31:0] r;
+   case(k)
+     2'd0: r = w;
+     2'd1: r = {w[23:0], old[7:0]};
+     2'd2: r = {w[15:0], old[15:0]};
+     default: r = {w[7:0], old[23:0]};
+   endcase
+   return r;
+endfunction
+
+function logic [31:0] lwr_merge(logic [31:0] w, logic [31:0] old, logic [1:0] k);
+   logic [31:0] r;
+   case(k)
+     2'd0: r = {old[31:8], w[31:24]};
+     2'd1: r = {old[31:16], w[31:16]};
+     2'd2: r = {old[31:24], w[31:8]};
+     default: r = w;
+   endcase
+   return r;
+endfunction
+
+/* the final value of a split load (req.split_w) */
+function logic [31:0] split_fin(logic [31:0] v, logic [1:0] split_w);
+   return (split_w == 2'd1) ? {16'd0, v[31:16]} : (split_w == 2'd2) ? {{16{v[31]}}, v[31:16]} : v;
+endfunction
+
+/* somerset: the 4 bytes at byte offset off of the line, in memory order (line
+ * byte k is lanes [8k+7:8k]), for a load at any alignment inside the line */
+function logic [31:0] cl_bytes32(logic [L1D_CL_LEN_BITS-1:0] cl, logic [3:0] off);
+   logic [L1D_CL_LEN_BITS-1:0] t;
+   t = cl >> {off, 3'b000};
+   return t[31:0];
 endfunction
 
 function logic [31:0] select_cl32(logic [L1D_CL_LEN_BITS-1:0] cl, logic[LG_WORDS_PER_CL-1:0] pos);
@@ -518,6 +558,7 @@ endfunction
    logic [31:0] 			  t_w32, t_bswap_w32;
    logic [31:0] 			  t_cas_wd;   /* casa: the word it writes back */
    logic [31:0] 			  t_w32_2, t_bswap_w32_2;
+   logic [31:0] 			  t_ld, t_ld2;   /* somerset: cl_bytes32 at the load's offset */
 
    logic 				  t_got_rd_retry, t_port2_hit_cache;
 `ifdef L1D_PORT2_ALWAYS_MISS
@@ -2245,6 +2286,8 @@ endfunction
 	  end
 	t_w32_2 = (select_cl32(t_data2, r_req2.addr[WORD_STOP-1:WORD_START]));
 	t_bswap_w32_2 = bswap32(t_w32_2);
+	/* somerset: halfword/word loads at any alignment inside the line */
+	t_ld2 = cl_bytes32(t_data2, r_req2.addr[3:0]);
 
 	t_hit_cache2 = r_valid_out2 && (r_tag_out2 == w_tlb_tag2) && r_got_req2 && !r_fill_conflict2 &&
 		      ((r_state == ACTIVE) || (r_state == INJECT_RELOAD));
@@ -2299,26 +2342,27 @@ endfunction
 	    end
 	  MEM_LH:
 	    begin
-	       case(r_req2.addr[1])
-		 1'b0:
-		   begin
-		      t_rsp_data2 = {{48{sext16(t_w32_2[15:0])}}, bswap16(t_w32_2[15:0])};
-		   end
-		 1'b1:
-		   begin
-		      t_rsp_data2 = {{48{sext16(t_w32_2[31:16])}}, bswap16(t_w32_2[31:16])};	     
-		   end
-	       endcase 
+	       t_rsp_data2 = {{48{sext16(t_ld2[15:0])}}, bswap16(t_ld2[15:0])};
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LHU:
 	    begin
-	       t_rsp_data2 = {48'd0, bswap16(r_req2.addr[1] ? t_w32_2[31:16] : t_w32_2[15:0])};
+	       t_rsp_data2 = {48'd0, bswap16(t_ld2[15:0])};
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;	       
 	    end
 	  MEM_LW:
 	    begin
-	       t_rsp_data2 = {{32{t_bswap_w32_2[31]}}, t_bswap_w32_2};
+	       t_rsp_data2 = {{32{t_ld2[7]}}, bswap32(t_ld2)};
+	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
+	    end
+	  MEM_LWL:
+	    begin
+	       t_rsp_data2 = {32'd0, lwl_merge(t_bswap_w32_2, 32'd0, r_req2.addr[1:0])};
+	       t_rsp_dst_valid2 = 1'b0;   /* partial: the LSU keeps it */
+	    end
+	  MEM_LWR:
+	    begin
+	       t_rsp_data2 = {32'd0, split_fin(lwr_merge(t_bswap_w32_2, r_req2.data[31:0], r_req2.addr[1:0]), r_req2.split_w)};
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LD:
@@ -2339,6 +2383,7 @@ endfunction
 	
 	t_w32 = (select_cl32(t_data, r_req.addr[WORD_STOP-1:WORD_START]));
 	t_bswap_w32 = bswap32(t_w32);
+	t_ld = cl_bytes32(t_data, r_req.addr[3:0]);
 	/* casa: the swap value (data[63:32]) if the old word equals the compare
 	 * value (data[31:0]), else the old word again */
 	t_cas_wd = (t_bswap_w32 == r_req.data[31:0]) ? r_req.data[63:32] : t_bswap_w32;
@@ -2397,26 +2442,27 @@ endfunction
 	    end
 	  MEM_LH:
 	    begin
-	       case(r_req.addr[1])
-		 1'b0:
-		   begin
-		      t_rsp_data = {{48{sext16(t_w32[15:0])}}, bswap16(t_w32[15:0])};
-		   end
-		 1'b1:
-		   begin
-		      t_rsp_data = {{48{sext16(t_w32[31:16])}}, bswap16(t_w32[31:16])};	     
-		   end
-	       endcase // case (r_req.addr[1])
+	       t_rsp_data = {{48{sext16(t_ld[15:0])}}, bswap16(t_ld[15:0])};
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LHU:
 	    begin
-	       t_rsp_data = {48'd0, bswap16(r_req.addr[1] ? t_w32[31:16] : t_w32[15:0])};
+	       t_rsp_data = {48'd0, bswap16(t_ld[15:0])};
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;	       
 	    end
 	  MEM_LW:
 	    begin
-	       t_rsp_data = {{32{t_bswap_w32[31]}}, t_bswap_w32};
+	       t_rsp_data = {{32{t_ld[7]}}, bswap32(t_ld)};
+	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
+	    end
+	  MEM_LWL:
+	    begin
+	       t_rsp_data = {32'd0, lwl_merge(t_bswap_w32, 32'd0, r_req.addr[1:0])};
+	       t_rsp_dst_valid = 1'b0;
+	    end
+	  MEM_LWR:
+	    begin
+	       t_rsp_data = {32'd0, split_fin(lwr_merge(t_bswap_w32, r_req.data[31:0], r_req.addr[1:0]), r_req.split_w)};
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LD:
@@ -2945,6 +2991,7 @@ endfunction
 	n_core_mem_rsp.blk_st = 'd0;
 	n_core_mem_rsp.restart_id = r_req.restart_id;
 	n_core_mem_rsp.cached_ld = 1'b0;
+	n_core_mem_rsp.partial = 1'b0;
 	
 	n_cache_accesses = r_cache_accesses;
 	n_cache_hits = r_cache_hits;
@@ -3022,6 +3069,11 @@ endfunction
 	t_fill_rsp.dst_valid = r_req.dst_valid;
 	t_fill_rsp.bad_addr = r_req.bad_addr;
 	t_fill_rsp.cached_ld = 1'b1;
+	t_fill_rsp.partial = (r_req.op == MEM_LWL);
+	if(r_req.op == MEM_LWL)
+	  begin
+	     t_fill_rsp.dst_valid = 1'b0;
+	  end
 	if(r_fill_rsp_pend)
 	  begin
 	     n_core_mem_rsp = r_fill_rsp;
@@ -3226,7 +3278,8 @@ endfunction
 			 /* store->load forward (t_data2 already merged) */
 			 t_pt2 = "V";
 			 n_core_mem_rsp.data = t_rsp_data2[`MEM_WIDTH-1:0];
-			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
+			 n_core_mem_rsp.dst_valid = r_req2.dst_valid & (r_req2.op != MEM_LWL);
+			 n_core_mem_rsp.partial = (r_req2.op == MEM_LWL);
 			 n_core_mem_rsp.bad_addr = r_req2.bad_addr;
 			 n_core_mem_rsp.cached_ld = 1'b1;
 			 n_core_mem_rsp_valid = 1'b1;
@@ -3263,6 +3316,7 @@ endfunction
 			 t_pt2 = "H";
 			 n_core_mem_rsp.data = t_rsp_data2[`MEM_WIDTH-1:0];
                          n_core_mem_rsp.dst_valid = t_rsp_dst_valid2;
+			 n_core_mem_rsp.partial = (r_req2.op == MEM_LWL);
 			 n_core_mem_rsp.fp_dst = r_req2.fp_dst;   /* port2: route FP loads to the FP PRF */
 			 n_core_mem_rsp.fp_merge = r_req2.fp_merge;   /* FR=0 lwc1 merge */
 			 n_core_mem_rsp.fp_hi = r_req2.fp_hi;
@@ -3516,6 +3570,7 @@ endfunction
 			      t_pt1 = "P";
 			      n_core_mem_rsp.data = t_rsp_data[`MEM_WIDTH-1:0];
 			      n_core_mem_rsp.dst_valid = t_rsp_dst_valid;
+			      n_core_mem_rsp.partial = (r_req.op == MEM_LWL);
 			      n_core_mem_rsp.cached_ld = 1'b1;
 			      n_core_mem_rsp_valid = 1'b1;
 			      n_core_mem_rsp.bad_addr = r_req.bad_addr;
@@ -3840,7 +3895,8 @@ endfunction
 		     * recorded here (buserr_valid). */
 		    n_core_mem_rsp.data = w_buserr_trap ? `MEM_WIDTH'(r_req.addr[31:0]) :
 					  mem_rsp_bad ? 'd0 : t_rsp_data[`MEM_WIDTH-1:0];
-                    n_core_mem_rsp.dst_valid = r_req.dst_valid & !w_buserr_trap;
+                    n_core_mem_rsp.dst_valid = r_req.dst_valid & !w_buserr_trap & (r_req.op != MEM_LWL);
+		    n_core_mem_rsp.partial = (r_req.op == MEM_LWL);
 		    n_core_mem_rsp.bad_addr = r_req.bad_addr;		    
 		    n_core_mem_rsp.bus_err = w_buserr_trap;
                     n_core_mem_rsp_valid = 1'b1;

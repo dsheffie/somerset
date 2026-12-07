@@ -109,7 +109,7 @@ module core(clk,
 
 	    
 	    core_mem_rsp,
-	    core_mem_rsp_valid,
+	    core_mem_rsp_valid_in,
 	    core_mem_blk_valid,
 	    core_mem_wake_valid,
 	    core_mem_st_done_valid,
@@ -272,7 +272,10 @@ module core(clk,
 
   
    input 	 mem_rsp_t core_mem_rsp;
-   input logic 	 core_mem_rsp_valid;
+   input logic 	 core_mem_rsp_valid_in;
+   /* somerset: a split load's first half (partial) is the LSU's business only:
+    * it neither writes the ROB nor completes it */
+   wire core_mem_rsp_valid = core_mem_rsp_valid_in & !core_mem_rsp.partial;
    input logic 	 core_mem_blk_valid;   /* LSU block code (core_mem_rsp.blk/lsu_idx) */
    input logic 	 core_mem_wake_valid;  /* LSU wakeup (core_mem_rsp.lsu_idx) */
    input logic 	 core_mem_st_done_valid;   /* LSU plain store written */
@@ -4090,9 +4093,10 @@ module core(clk,
 	   .mem_rsp_load_data(core_mem_rsp.data),
 	   .mem_rsp_rob_ptr(core_mem_rsp.rob_ptr),
 	   .mem_rsp_faulted(core_mem_rsp.bad_addr | core_mem_rsp.bus_err | core_mem_rsp.mmu.fault),
-	   .mem_rsp_valid(core_mem_rsp_valid),
+	   .mem_rsp_valid(core_mem_rsp_valid_in),
 	   .mem_rsp_lsu_hold(core_mem_rsp.lsu_hold),
 	   .mem_rsp_lsu_idx(core_mem_rsp.lsu_idx),
+	   .mem_rsp_partial(core_mem_rsp.partial),
 	   .mem_blk_valid(core_mem_blk_valid),
 	   .mem_blk_code(core_mem_rsp.blk),
 	   .mem_blk_st(core_mem_rsp.blk_st),

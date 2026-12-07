@@ -604,6 +604,11 @@ typedef enum logic [5:0] {
    MEM_CAS  = 6'd10,   /* SPARC casa: old word back; data {swap, compare}: the swap value
                         * written if the old word equals compare (one l1d RMW, cached only:
                         * never sent to the memory side) */
+   /* somerset: the two halves of a load that crosses a 16-byte line (exec.sv's
+    * LSU replays the entry): MIPS big-endian LWL at EA, then LWR at EA + 3 with
+    * the first half's bytes in req.data -- each an aligned word access */
+   MEM_LWL  = 6'd11,
+   MEM_LWR  = 6'd12,
    MEM_LD   = 6'd14,
    MEM_SD   = 6'd15,
    MEM_INVL = 6'd24,   /* L2 line invalidate -- CACHE DMA-in drop; a dirty L2 line (or a dirty

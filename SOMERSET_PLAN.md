@@ -118,11 +118,31 @@ crack0 on all but the r31 access.  String ops (lswi/lswx/stswi/stswx) are still
 illegal (byte-granular, unaligned EAs: wait for the misaligned-access work).
 Regression: rtl_regress.sh adds slow.S and lmw.S (7 tests).
 
+## Misaligned loads (2026-12-06)
+Inside a 16-byte line: the normal path (l1d.sv cl_bytes32 extracts at any
+offset).  Across a line (and so across a page): exec.sv's LSU replays the
+entry as two aligned-word halves -- MEM_LWL at EA, then MEM_LWR at EA + 3
+with the first half's bytes in req.data (MIPS big-endian LWL/LWR semantics,
+from r9999).  The first answer is flagged `partial`: no register write, the
+core ignores it (no ROB count), the LSU keeps the bytes (r_mem_sched_part)
+and re-arms (r_mem_sched_ph).  A crossing halfword is the top half of the
+merged word (req.split_w).  Each half is its own aligned access, so
+forwarding/disambiguation stay word-granular and a page split gets two
+translations.  ppc_tests/misld.S.
+Known gap: snoop replay (core.sv r_ld_line) records only the line of the
+half last issued, so a DMA snoop to the first half's line between the halves
+is not caught.  Stores still trap when misaligned.
+
 ## Deferred (user, 2026-12-06)
 Misaligned and cache-line-crossing accesses: still trap (as the SPARC LSU did)
 until the bigger pieces are done.  Then: unaligned within a line in hardware,
 line-crossing -> alignment exception (OS emulates), as axpcore-fixes'
 nu_l1d.sv does (it faults; it does not replay the second half).
+String ops (lswi/lswx/stswi/stswx) land with it: the lmw/stmw sequencer with a
+decode-time length (NB immediate, or XER's byte count -- also a decode
+constant), a register count that wraps r31 -> r0, and special last-uop
+opcodes for a partial register (left-justified 1-3 byte load, byte-masked
+store).  Every access is EA + 4k, so unaligned support covers the rest.
 
 ## Milestones
 1. straight-line integer code (ALU, compares, record forms, loads/stores)

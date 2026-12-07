@@ -251,6 +251,10 @@ typedef struct packed {
    /* load: plain stores older than it at issue, with their slot epochs */
    logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] lsu_older_st;
    logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] lsu_older_ep;
+   /* somerset MEM_LWR: the final width -- 0 word, 1 halfword (zero-extend),
+    * 2 halfword (sign-extend): a crossing halfword is the top half of the
+    * merged word */
+   logic [1:0] 		       split_w;
 `ifdef VERILATOR
    logic [63:0] 	       uuid;
 `endif
@@ -291,6 +295,9 @@ typedef struct packed {
     * may be replayed on a snoop (core.sv r_snp_replay) -- an uncached or ASI
     * register read may have a side effect and must not run twice */
    logic 		       cached_ld;
+   /* somerset: the first half (MEM_LWL) of a line-crossing load: no register
+    * write and no completion -- the LSU keeps the bytes and replays the entry */
+   logic 		       partial;
 } mem_rsp_t;
 
 
