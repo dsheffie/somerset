@@ -217,7 +217,10 @@
  * HILO one: 16 versions of {N, Z, V, C}.  It used to ride in the integer PRF
  * beside each icc writer's value, which made a register ownable by both a GPR
  * mapping and the flags RAT (reference counts on every physical register). */
-`define LG_ICC_PRF_ENTRIES 5   /* somerset: the flag PRF -- 9 flag registers (CR0-7, CA) always committed */
+`define LG_ICC_PRF_ENTRIES 5   /* somerset: the flag PRF -- 8 flag registers (CR0-7) always committed */
+/* somerset: XER's two renamed register files, CA (1 bit) and {SO, OV} (2
+ * bits), each with its own RAT and free list (core.sv, exec.sv) */
+`define LG_XER_PRF_ENTRIES 4
 
 
 //queue between decode and alloc

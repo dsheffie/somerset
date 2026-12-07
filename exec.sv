@@ -27,6 +27,7 @@ module exec(clk,
 	    divide_ready,
 	    ds_done,
 	    flag_rrat,
+	    xso_rrat,
 	    restart_complete,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
@@ -104,7 +105,9 @@ module exec(clk,
    input logic ds_done;
    /* somerset: the flag retire RAT (CR0..CR7, CA), for the serializing ops'
     * in-place reads and writes of the committed flag registers */
-   input logic [9*`LG_ICC_PRF_ENTRIES-1:0] flag_rrat;
+   input logic [8*`LG_ICC_PRF_ENTRIES-1:0] flag_rrat;
+   /* the committed XER {SO, OV} entry (serializing mullwo/divwo/divwuo) */
+   input logic [`LG_XER_PRF_ENTRIES-1:0] xso_rrat;
    input logic restart_complete;
    input logic head_of_rob_ptr_valid;
    input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
@@ -886,9 +889,19 @@ module exec(clk,
    localparam N_ICC_PRF_ENTRIES = (1<<`LG_ICC_PRF_ENTRIES);
    logic [3:0] 			   r_icc_prf[N_ICC_PRF_ENTRIES-1:0];   /* {N, Z, V, C}, by icc version */
    logic [N_ICC_PRF_ENTRIES-1:0]   r_icc_inflight, n_icc_inflight;
+   /* somerset: XER's renamed files (core.sv), CA and {SO, OV}, written by the
+    * ALU writeback only; readers wake on it as on the icc */
+   localparam N_XER_PRF_ENTRIES = (1 << `LG_XER_PRF_ENTRIES);
+   logic 			   r_xca_prf[N_XER_PRF_ENTRIES-1:0];
+   logic [1:0] 			   r_xso_prf[N_XER_PRF_ENTRIES-1:0];   /* {SO, OV} */
+   logic [N_XER_PRF_ENTRIES-1:0]   r_x_inflight[1:0], n_x_inflight[1:0];
+   logic [1:0] 			   t_iwb_x;   /* the ALU writeback writes XCA / XSO */
+   logic 			   t_xca_out;
+   logic [1:0] 			   t_xso_out;
 `ifdef VERILATOR
    /* the co-sim checker's mirror of the flag registers (top.cc) */
    import "DPI-C" function void flag_prf_wr(input int ptr, input int data);
+   import "DPI-C" function void xer_prf_wr(input int file, input int ptr, input int data);
 `endif
    logic [3:0] 			   t_icc_out;
    logic [N_INT_SCHED_ENTRIES-1:0] r_alu_srcC_rdy, t_alu_srcC_match;
@@ -900,6 +913,10 @@ module exec(clk,
    /* icc readers (flags_src_valid): the icc version they read is written */
    logic [N_INT_SCHED_ENTRIES-1:0] r_alu_icc_rdy, t_alu_icc_match;
    logic 			   t_alu_alloc_icc_match, t_alu_alloc2_icc_match;
+   /* XER readers (xsrc_valid): likewise, per file */
+   logic [N_INT_SCHED_ENTRIES-1:0] r_alu_xca_rdy, t_alu_xca_match, r_alu_xso_rdy, t_alu_xso_match;
+   logic [1:0] 			   t_alu_alloc_x_match, t_alu_alloc2_x_match;
+   logic [1:0] 			   t_uq_x_rdy, t_uq2_x_rdy;
 
 
 
@@ -1129,6 +1146,14 @@ module exec(clk,
 				(t_iwb & t_iwb_flags & (t_iwb_icc_dst == uq.icc_src));
 	t_alu_alloc2_icc_match = uq2.flags_src_valid &&
 				 (t_iwb & t_iwb_flags & (t_iwb_icc_dst == uq2.icc_src));
+	for(integer x = 0; x < 2; x = x + 1)
+	  begin
+	     t_alu_alloc_x_match[x] = uq.xsrc_valid[x] && t_iwb_x[x] && (int_uop.xdst[x] == uq.xsrc[x]);
+	     t_alu_alloc2_x_match[x] = uq2.xsrc_valid[x] && t_iwb_x[x] && (int_uop.xdst[x] == uq2.xsrc[x]);
+	     /* an XER source ready as the uop enters the scheduler */
+	     t_uq_x_rdy[x] = uq.xsrc_valid[x] ? (!r_x_inflight[x][uq.xsrc[x]] | t_alu_alloc_x_match[x]) : 1'b1;
+	     t_uq2_x_rdy[x] = uq2.xsrc_valid[x] ? (!r_x_inflight[x][uq2.xsrc[x]] | t_alu_alloc2_x_match[x]) : 1'b1;
+	  end
 `ifdef ENABLE_INT_SRCC
 	t_alu_alloc_srcC_match = uq.srcC_valid && (
 						   (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == uq.srcC)) ||
@@ -1201,6 +1226,10 @@ module exec(clk,
 
 		t_alu_icc_match[i] = r_alu_sched_uops[i].flags_src_valid &&
 				     (t_iwb & t_iwb_flags & (t_iwb_icc_dst == r_alu_sched_uops[i].icc_src));
+		t_alu_xca_match[i] = r_alu_sched_uops[i].xsrc_valid[`XCA] && t_iwb_x[`XCA] &&
+				     (int_uop.xdst[`XCA] == r_alu_sched_uops[i].xsrc[`XCA]);
+		t_alu_xso_match[i] = r_alu_sched_uops[i].xsrc_valid[`XSO] && t_iwb_x[`XSO] &&
+				     (int_uop.xdst[`XSO] == r_alu_sched_uops[i].xsrc[`XSO]);
 `ifdef ENABLE_INT_SRCC
 		t_alu_srcC_match[i] = r_alu_sched_uops[i].srcC_valid && (
 									 (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == r_alu_sched_uops[i].srcC)) ||
@@ -1218,6 +1247,8 @@ module exec(clk,
 					(t_alu_srcA_match[i] |r_alu_srcA_rdy[i]) &
 					(t_alu_srcB_match[i] |r_alu_srcB_rdy[i]) &
 					(t_alu_icc_match[i] |r_alu_icc_rdy[i]) &
+					(t_alu_xca_match[i] | r_alu_xca_rdy[i]) &
+					(t_alu_xso_match[i] | r_alu_xso_rdy[i]) &
 					t_alu_srcC_ok[i] &
 					(!r_alu_sched_uops[i].oldest_first ||
 					 (head_of_rob_ptr_valid &&
@@ -1235,17 +1266,23 @@ module exec(clk,
 		     r_alu_srcA_rdy[i] <= 1'b0;
 		     r_alu_srcB_rdy[i] <= 1'b0;
 		     r_alu_icc_rdy[i] <= 1'b0;
+		     r_alu_xca_rdy[i] <= 1'b0;
+		     r_alu_xso_rdy[i] <= 1'b0;
 		  end
 		else
 		  begin
 		     if(t_alu_alloc_entry[i])
 		       begin //allocating to this entry
+			  r_alu_xca_rdy[i] <= t_uq_x_rdy[`XCA];
+			  r_alu_xso_rdy[i] <= t_uq_x_rdy[`XSO];
 			  r_alu_srcA_rdy[i] <= uq.srcA_valid ? (!r_prf_inflight[uq.srcA] | t_alu_alloc_srcA_match) : 1'b1;
 			  r_alu_srcB_rdy[i] <= uq.srcB_valid ? (!r_prf_inflight[uq.srcB] | t_alu_alloc_srcB_match) : 1'b1;
 			  r_alu_icc_rdy[i] <= uq.flags_src_valid ? (!r_icc_inflight[uq.icc_src] | t_alu_alloc_icc_match) : 1'b1;
 		       end
 		     else if(t_alu_alloc2_entry[i])
 		       begin
+			  r_alu_xca_rdy[i] <= t_uq2_x_rdy[`XCA];
+			  r_alu_xso_rdy[i] <= t_uq2_x_rdy[`XSO];
 			  r_alu_srcA_rdy[i] <= uq2.srcA_valid ? (!r_prf_inflight[uq2.srcA] | t_alu_alloc2_srcA_match) : 1'b1;
 			  r_alu_srcB_rdy[i] <= uq2.srcB_valid ? (!r_prf_inflight[uq2.srcB] | t_alu_alloc2_srcB_match) : 1'b1;
 			  r_alu_icc_rdy[i] <= uq2.flags_src_valid ? (!r_icc_inflight[uq2.icc_src] | t_alu_alloc2_icc_match) : 1'b1;
@@ -1255,9 +1292,13 @@ module exec(clk,
 			  r_alu_srcA_rdy[i] <= 1'b0;
 			  r_alu_srcB_rdy[i] <= 1'b0;
 			  r_alu_icc_rdy[i] <= 1'b0;
+			  r_alu_xca_rdy[i] <= 1'b0;
+			  r_alu_xso_rdy[i] <= 1'b0;
 		       end
 		     else if(r_alu_sched_valid[i])
 		       begin
+			  r_alu_xca_rdy[i] <= r_alu_xca_rdy[i] | t_alu_xca_match[i];
+			  r_alu_xso_rdy[i] <= r_alu_xso_rdy[i] | t_alu_xso_match[i];
 			  r_alu_srcA_rdy[i] <= r_alu_srcA_rdy[i] | t_alu_srcA_match[i];
 			  r_alu_srcB_rdy[i] <= r_alu_srcB_rdy[i] | t_alu_srcB_match[i];
 			  r_alu_icc_rdy[i] <= r_alu_icc_rdy[i] | t_alu_icc_match[i];
@@ -1319,7 +1360,8 @@ module exec(clk,
 		      !is_div(uq.op) && !is_mult(uq.op) && !uq.oldest_first && !r_wb_bitvec[1] &&
 		      (uq.srcA_valid ? (!r_prf_inflight[uq.srcA] | t_alu_alloc_srcA_match) : 1'b1) &&
 		      (uq.srcB_valid ? (!r_prf_inflight[uq.srcB] | t_alu_alloc_srcB_match) : 1'b1) &&
-		      (uq.flags_src_valid ? (!r_icc_inflight[uq.icc_src] | t_alu_alloc_icc_match) : 1'b1)
+		      (uq.flags_src_valid ? (!r_icc_inflight[uq.icc_src] | t_alu_alloc_icc_match) : 1'b1) &&
+		      t_uq_x_rdy[`XCA] && t_uq_x_rdy[`XSO]
 `ifdef ENABLE_INT_SRCC
 		      && (uq.srcC_valid ? (!r_prf_inflight[uq.srcC] | t_alu_alloc_srcC_match) : 1'b1)
 `endif
@@ -1440,6 +1482,7 @@ module exec(clk,
 	t_iwb_icc = w_mul_wb ? {t_mul_result[31], (t_mul_result[31:0] == 32'd0), 2'b00} :
 		    w_div_wb ? {w_div_rd[31], (w_div_rd == 32'd0), w_div_ovf, 1'b0} :
 		    t_icc_out;
+	t_iwb_x = (r_start_int & t_wr_int_prf & !w_mul_wb & !w_div_wb) ? int_uop.xdst_valid : 2'b00;
      end // always_comb
 `ifdef VERILATOR
    always_ff@(negedge clk)
@@ -2266,10 +2309,10 @@ module exec(clk,
     * A serializing op is alone in the machine, so the flag retire RAT names the
     * versions every later reader will see: it reads and writes those in place. */
    localparam LGI = `LG_ICC_PRF_ENTRIES;
-   wire [LGI-1:0] w_frat[8:0];
-   wire [3:0]	  w_cflag[8:0];
+   wire [LGI-1:0] w_frat[7:0];
+   wire [3:0]	  w_cflag[7:0];
    generate
-      for(genvar k = 0; k < 9; k = k + 1)
+      for(genvar k = 0; k < 8; k = k + 1)
 	begin : committed_flags
 	   assign w_frat[k] = flag_rrat[k*LGI +: LGI];
 	   assign w_cflag[k] = r_icc_prf[w_frat[k]];
@@ -2277,9 +2320,15 @@ module exec(clk,
    endgenerate
    wire [31:0]	  w_ccr = {w_cflag[0], w_cflag[1], w_cflag[2], w_cflag[3],
 			   w_cflag[4], w_cflag[5], w_cflag[6], w_cflag[7]};
-   /* the in-place writes, per flag register (8 = XER {SO, OV, CA, 0}) */
-   logic [8:0]	  t_cf_we;
-   logic [3:0]	  t_cf_val[8:0];
+   /* the in-place writes, per flag register, and of the committed {SO, OV} */
+   logic [7:0]	  t_cf_we;
+   logic [3:0]	  t_cf_val[7:0];
+   logic	  t_cso_we;
+   logic [1:0]	  t_cso_val;
+   wire [1:0]	  w_cso = r_xso_prf[xso_rrat];
+   /* the XER sources: CA, {SO, OV} */
+   wire		  w_xca_in = r_xca_prf[int_uop.xsrc[`XCA]];
+   wire [1:0]	  w_xso_in = r_xso_prf[int_uop.xsrc[`XSO]];
    /* mullwo / divwo / divwuo: OV (and CR0) when the unit completes */
    logic	  r_oe_mul, r_oe_div, r_oe_rc;
 
@@ -2288,16 +2337,12 @@ module exec(clk,
    /* add/subtract with carry: (~)srcA + operand 2 + cin */
    wire        w_p_inv = (int_uop.op == P_SUBF) | (int_uop.op == P_SUBFC) | (int_uop.op == P_SUBFE);
    wire        w_p_cin = ((int_uop.op == P_SUBF) | (int_uop.op == P_SUBFC)) ? 1'b1 :
-		 ((int_uop.op == P_ADDE) | (int_uop.op == P_SUBFE)) ? w_s_icc[1] : 1'b0;
+		 ((int_uop.op == P_ADDE) | (int_uop.op == P_SUBFE)) ? w_xca_in : 1'b0;
    wire [32:0] w_p_sum = {1'b0, (w_p_inv ? ~t_srcA[31:0] : t_srcA[31:0])} + {1'b0, w_s_op2} + {32'd0, w_p_cin};
-   /* the OE=1 forms: signed overflow of the sum; FLAG_XER out (CA passed
-    * through unless the op writes it) */
+   /* the OE=1 forms: signed overflow of the sum */
    wire [31:0] w_oe_x = w_p_inv ? ~t_srcA[31:0] : t_srcA[31:0];
    wire        w_oe_ov = (int_uop.op == S_ADD) ? w_s_add_v :
 	       ((~(w_oe_x[31] ^ w_s_op2[31])) & (w_oe_x[31] ^ w_p_sum[31]));
-   wire        w_oe_ca = (int_uop.op == P_ADDC) | (int_uop.op == P_ADDE) | (int_uop.op == P_SUBFC) |
-	       (int_uop.op == P_SUBFE);
-   wire [3:0]  w_oe_xer = {w_s_icc[3] | w_oe_ov, w_oe_ov, w_oe_ca ? w_p_sum[32] : w_s_icc[1], 1'b0};
    /* shifts: the amount is operand 2's low six bits */
    wire [5:0]  w_p_sh = w_s_op2[5:0];
    wire [31:0] w_p_sraw = 32'($signed(t_srcA[31:0]) >>> w_p_sh[4:0]);
@@ -2370,6 +2415,8 @@ module exec(clk,
 	t_overflow = 1'b0;
 	t_trap = 1'b0;
 	t_icc_out = 4'd0;
+	t_xca_out = 1'b0;
+	t_xso_out = 2'd0;
 	
 	case(int_uop.op)
 	  /* Overflow-check forms: raise the trap, write NOTHING.  Deliberately no
@@ -2405,7 +2452,7 @@ module exec(clk,
 	  P_SUBF, P_ADDC, P_ADDE, P_SUBFC, P_SUBFE:
 	    begin
 	       t_result = `M_WIDTH'(w_p_sum[31:0]);
-	       t_icc_out = {w_s_icc[3:2], w_p_sum[32], 1'b0};   /* CA (the flag writers only) */
+	       t_xca_out = w_p_sum[32];   /* CA (the XCA writers only) */
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
@@ -2430,15 +2477,15 @@ module exec(clk,
 	    begin
 	       t_result = w_p_sh[5] ? `M_WIDTH'({32{t_srcA[31]}}) : `M_WIDTH'(w_p_sraw);
 	       /* CA: a negative source shifted 1s out */
-	       t_icc_out = {w_s_icc[3:2], t_srcA[31] & (w_p_sh[5] | (w_p_sraw_lost != 32'd0)), 1'b0};
+	       t_xca_out = t_srcA[31] & (w_p_sh[5] | (w_p_sraw_lost != 32'd0));
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
 	  P_CMP, P_CMPL:
 	    begin
-	       /* SO from the FLAG_XER source */
-	       t_icc_out = (int_uop.op == P_CMP) ? {w_p_slt, w_p_sgt, w_p_eq, w_s_icc[3]} :
-			   {w_p_ult, w_p_ugt, w_p_eq, w_s_icc[3]};
+	       /* SO from the XSO source */
+	       t_icc_out = (int_uop.op == P_CMP) ? {w_p_slt, w_p_sgt, w_p_eq, w_xso_in[1]} :
+			   {w_p_ult, w_p_ugt, w_p_eq, w_xso_in[1]};
 	       t_result = 'd0;
 	       t_wr_int_prf = int_uop.dst_valid;   /* the flag rides the dummy register's write */
 	       t_alu_valid = 1'b1;
@@ -2471,14 +2518,22 @@ module exec(clk,
 	    end
 	  P_MFXER:
 	    begin
-	       t_result = `M_WIDTH'({w_s_icc[3:1], 22'd0, t_srcA[6:0]});
+	       t_result = `M_WIDTH'({w_xso_in, w_xca_in, 22'd0, t_srcA[6:0]});
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
 	  P_MTXER:
 	    begin
 	       t_result = `M_WIDTH'({25'd0, t_srcA[6:0]});   /* the byte count */
-	       t_icc_out = {t_srcA[31:29], 1'b0};
+	       t_xso_out = t_srcA[31:30];
+	       t_xca_out = t_srcA[29];
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_MCRXR:
+	    begin
+	       t_icc_out = {w_xso_in, w_xca_in, 1'b0};   /* then SO, OV, CA = 0 */
+	       t_result = 'd0;
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
@@ -2544,16 +2599,17 @@ module exec(clk,
 	       t_alu_valid = 1'b1;
 	    end
 	endcase // case (int_uop.op)
-	/* somerset OE=1 forms in the ALU: OV, SO (and CA) to FLAG_XER */
+	/* somerset OE=1 forms in the ALU: OV, and SO |= OV */
 	if(int_uop.ppc[`PPC_OE] && !int_uop.serializing_op)
 	  begin
-	     t_icc_out = w_oe_xer;
+	     t_xso_out = {w_xso_in[1] | w_oe_ov, w_oe_ov};
 	  end
-	/* somerset record form: the flag result is CR0 of the int result, SO
-	 * from the FLAG_XER source */
+	/* somerset record form: the flag result is CR0 of the int result, with
+	 * the op's new SO (OE=1) or the XSO source's */
 	if(int_uop.ppc[`PPC_REC])
 	  begin
-	     t_icc_out = cr0_of(t_result[31:0], w_s_icc[3]);
+	     t_icc_out = cr0_of(t_result[31:0], (int_uop.ppc[`PPC_OE] && !int_uop.serializing_op) ?
+				t_xso_out[1] : w_xso_in[1]);
 	  end
 	
      end // always_comb
@@ -2572,7 +2628,7 @@ module exec(clk,
 		  (w_cr_ser_op == 3'd5) ? !(w_cr_ser_a[31] ^ w_cr_ser_b[31]) :
 		  (w_cr_ser_op == 3'd6) ? (w_cr_ser_a[31] & !w_cr_ser_b[31]) :
 		  (w_cr_ser_a[31] | !w_cr_ser_b[31]);
-   wire [3:0]	  w_cr_ser_bf = {1'b0, w_p_imm[4:2]};
+   wire [2:0]	  w_cr_ser_bf = w_p_imm[4:2];
    wire [3:0]	  w_cr_ser_bit = 4'b1000 >> w_p_imm[1:0];
    wire		  w_oe_div0 = ((int_uop.op == P_DIVW) | (int_uop.op == P_DIVWU)) & (w_s_op2 == 32'd0);
    wire		  w_mul_ov = (t_mul_result[63:32] != {32{t_mul_result[31]}});
@@ -2587,8 +2643,10 @@ module exec(clk,
 
    always_comb
      begin
-	t_cf_we = 9'd0;
-	for(integer k = 0; k < 9; k = k + 1)
+	t_cf_we = 8'd0;
+	t_cso_we = 1'b0;
+	t_cso_val = w_cso;
+	for(integer k = 0; k < 8; k = k + 1)
 	  begin
 	     t_cf_val[k] = 4'd0;
 	  end
@@ -2614,8 +2672,8 @@ module exec(clk,
 		    /* divwo / divwuo by 0 (done in the ALU): OV, SO */
 		    if(int_uop.ppc[`PPC_OE] && w_oe_div0)
 		      begin
-			 t_cf_we[8] = 1'b1;
-			 t_cf_val[8] = {2'b11, w_cflag[8][1], 1'b0};
+			 t_cso_we = 1'b1;
+			 t_cso_val = 2'b11;
 			 if(int_uop.ppc[`PPC_RC])
 			   begin
 			      t_cf_we[0] = 1'b1;
@@ -2628,12 +2686,12 @@ module exec(clk,
 	/* mullwo / divwo / divwuo completing */
 	if((w_mul_wb & r_oe_mul) | (w_div_wb & r_oe_div))
 	  begin
-	     t_cf_we[8] = 1'b1;
-	     t_cf_val[8] = {w_cflag[8][3] | w_oe_unit_ov, w_oe_unit_ov, w_cflag[8][1], 1'b0};
+	     t_cso_we = 1'b1;
+	     t_cso_val = {w_cso[1] | w_oe_unit_ov, w_oe_unit_ov};
 	     if(r_oe_rc)
 	       begin
 		  t_cf_we[0] = 1'b1;
-		  t_cf_val[0] = cr0_of(t_iwb_data[31:0], w_cflag[8][3] | w_oe_unit_ov);
+		  t_cf_val[0] = cr0_of(t_iwb_data[31:0], w_cso[1] | w_oe_unit_ov);
 	       end
 	  end
      end // always_comb
@@ -3445,7 +3503,7 @@ module exec(clk,
 `endif
 	       end
 	     /* somerset: a serializing op's in-place writes of committed flags */
-	     for(integer k = 0; k < 9; k = k + 1)
+	     for(integer k = 0; k < 8; k = k + 1)
 	       begin
 		  if(t_cf_we[k])
 		    begin
@@ -3454,6 +3512,74 @@ module exec(clk,
 		       flag_prf_wr(32'(w_frat[k]), 32'(t_cf_val[k]));
 `endif
 		    end
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+
+   /* somerset: XER's files, written by the ALU writeback (and, for a
+    * serializing mullwo/divwo/divwuo, {SO, OV} in place at the committed entry) */
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_xca_prf <= '{default:1'b0};
+	     r_xso_prf <= '{default:2'd0};
+	  end
+	else
+	  begin
+	     if(t_iwb_x[`XCA])
+	       begin
+		  r_xca_prf[int_uop.xdst[`XCA]] <= t_xca_out;
+`ifdef VERILATOR
+		  xer_prf_wr(`XCA, 32'(int_uop.xdst[`XCA]), 32'(t_xca_out));
+`endif
+	       end
+	     if(t_iwb_x[`XSO])
+	       begin
+		  r_xso_prf[int_uop.xdst[`XSO]] <= t_xso_out;
+`ifdef VERILATOR
+		  xer_prf_wr(`XSO, 32'(int_uop.xdst[`XSO]), 32'(t_xso_out));
+`endif
+	       end
+	     if(t_cso_we)
+	       begin
+		  r_xso_prf[xso_rrat] <= t_cso_val;
+`ifdef VERILATOR
+		  xer_prf_wr(`XSO, 32'(xso_rrat), 32'(t_cso_val));
+`endif
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+   always_comb
+     begin
+	n_x_inflight = r_x_inflight;
+	for(integer x = 0; x < 2; x = x + 1)
+	  begin
+	     if(uq_push && uq_uop.xdst_valid[x])
+	       begin
+		  n_x_inflight[x][uq_uop.xdst[x]] = 1'b1;
+	       end
+	     if(uq_push_two && uq_uop_two.xdst_valid[x])
+	       begin
+		  n_x_inflight[x][uq_uop_two.xdst[x]] = 1'b1;
+	       end
+	     if(t_iwb_x[x])
+	       begin
+		  n_x_inflight[x][int_uop.xdst[x]] = 1'b0;
+	       end
+	  end
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	for(integer x = 0; x < 2; x = x + 1)
+	  begin
+	     if(reset || t_flash_clear || ds_done)
+	       begin
+		  r_x_inflight[x] <= 'd0;
+	       end
+	     else
+	       begin
+		  r_x_inflight[x] <= n_x_inflight[x];
 	       end
 	  end
      end // always_ff@ (posedge clk)

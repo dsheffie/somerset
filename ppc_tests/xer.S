@@ -1,4 +1,4 @@
-/* xer.S: the renamed XER (FLAG_XER = {SO, OV, CA}; the byte count in arch 42).
+/* xer.S: the renamed XER (CA and {SO, OV} files; the byte count in arch 42).
  * A loop over xorshift data mixing the OE=1 forms (record, carrying), plain
  * carry chains, srawi, compares and record forms that read SO, mtxer/mfxer
  * with random values and mcrxr, with data-dependent branches on the CR bits
@@ -25,11 +25,17 @@ _start:
 	rlwinm 6, 20, 1, 0, 31
 	xori 7, 20, 0x5a5a
 	addco. 8, 6, 7		/* rD, CA, OV, SO; CR0 with the new SO */
-	adde 9, 8, 20		/* CA in, CA out, keeps SO/OV */
+	adde 9, 8, 20		/* CA in, CA out (XCA only) */
 	subfeo 10, 9, 6
-	srawi 11, 10, 3		/* CA, keeps SO/OV */
+	srawi 11, 10, 3		/* CA (XCA only) */
 	addze. 12, 11
-	cmpw 1, 12, 6		/* SO from FLAG_XER */
+	addeo. 24, 12, 7	/* CA and SO/OV in and out, CR0: one uop */
+	addic. 25, 24, -7	/* CA and CR0: one uop */
+	addc 26, 6, 7		/* back-to-back CA writers: both rename slots */
+	addc 27, 7, 20
+	adde 28, 26, 27
+	add 21, 21, 28
+	cmpw 1, 12, 6		/* SO from the XSO file */
 	add. 13, 12, 7		/* record: SO */
 	bso 2f			/* data-dependent: SO set about half the time */
 	addo 14, 13, 20

@@ -35,6 +35,9 @@ typedef struct packed {
    logic [(`LG_ICC_PRF_ENTRIES-1):0] icc_pdst;       /* the icc version written */
    logic [(`LG_ICC_PRF_ENTRIES-1):0] old_icc_pdst;   /* the icc RAT's previous version */
    logic [3:0] fdst;     /* somerset: the flag register icc_pdst maps (uop.vh FLAG_*) */
+   logic [1:0] xdst_valid;   /* somerset: writes XER's CA / {SO, OV} file (uop.vh XCA/XSO) */
+   logic [1:0][(`LG_XER_PRF_ENTRIES-1):0] xpdst;
+   logic [1:0][(`LG_XER_PRF_ENTRIES-1):0] old_xpdst;
    logic crack0;         /* somerset: uop0 of a cracked instruction (no architectural retirement) */
    logic [(`M_WIDTH-1):0] 	 pc;
    logic [(`M_WIDTH-1):0] 	 target_pc;
@@ -98,6 +101,9 @@ typedef struct packed {
    logic [(`LG_ICC_PRF_ENTRIES-1):0] icc_pdst;
    logic [(`LG_ICC_PRF_ENTRIES-1):0] old_icc_pdst;
    logic [3:0] fdst;
+   logic [1:0] xdst_valid;
+   logic [1:0][(`LG_XER_PRF_ENTRIES-1):0] xpdst;
+   logic [1:0][(`LG_XER_PRF_ENTRIES-1):0] old_xpdst;
    logic crack0;
    logic [(`M_WIDTH-1):0] pc;
    logic is_br;

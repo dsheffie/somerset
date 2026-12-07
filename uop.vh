@@ -187,11 +187,12 @@ typedef enum logic [8:0]
     *   the plain loads/stores and S_ADD/S_AND/S_OR/S_XOR/S_ANDN/S_ORN/S_XNOR are
     *   shared with SPARC;
     *   flag registers (the icc machinery, one source and one destination per
-    *   uop): fsrc/fdst name the field, 0..7 = CR0..CR7, 8 = XER {SO, OV, CA, 0}
-    *   (FLAG_XER).  A flag writer always has dst_valid (a dummy arch-0 dst when
-    *   it writes no GPR); ppc[PPC_REC]: the flag result is CR0 from the int
-    *   result (LT/GT/EQ, SO from the FLAG_XER source) instead of the op's own
-    *   flag output.  XER writers pass the XER bits they do not change through. */
+    *   uop): fsrc/fdst name the field, 0..7 = CR0..CR7.  XER's CA and {SO, OV}
+    *   are two more renamed files (xsrc/xdst, XCA/XSO), read and written beside
+    *   the CR field.  A flag or XER writer always has dst_valid (a dummy arch-0
+    *   dst when it writes no GPR); ppc[PPC_REC]: the flag result is CR0 from the
+    *   int result (LT/GT/EQ, and SO: the op's new SO, else the XSO source)
+    *   instead of the op's own flag output. */
    P_SUBF,      /* ~srcA + op2 + 1 (subf, neg) */
    P_ADDC,      /* srcA + op2, CA out (addc, addic) */
    P_ADDE,      /* srcA + op2 + CA, CA out (adde, addze op2 0, addme op2 -1) */
@@ -220,8 +221,9 @@ typedef enum logic [8:0]
 		 * (bit 0 = the field's MSB, LT) */
    P_MTCRF1,    /* one field from R[srcA]: imm[2:0] = the field; imm[15] (mcrf): the
 		 * flag source's value instead */
-   P_MFXER,     /* rd = FLAG_XER {SO, OV, CA} << 29 | R[srcA = XER byte count] */
-   P_MTXER,     /* rd (XER byte count) = R[srcA] & 0x7f, FLAG_XER from R[srcA][31:29] */
+   P_MFXER,     /* rd = {SO, OV, CA} << 29 | R[srcA = XER byte count] */
+   P_MTXER,     /* rd (XER byte count) = R[srcA] & 0x7f; SO, OV, CA = R[srcA][31:29] */
+   P_MCRXR,     /* CR field fdst = {SO, OV, CA, 0}; SO, OV, CA = 0 */
    P_B,         /* target = (ppc[PPC_AA] ? 0 : pc) + {jmp_imm, imm}; LK: rd = pc + 4 */
    P_BC,        /* BO[4:1] in cond, BI bit in ppc[PPC_BI]; decrement: srcA = CTR, rd = CTR - 1 */
    P_BCLR,      /* target R[srcA] = LR & ~3 */
@@ -238,13 +240,14 @@ typedef enum logic [8:0]
 `define PPC_BI 2:1
 `define PPC_AA 3
 `define PPC_LK 4
-/* the OE=1 forms: OV/SO in FLAG_XER (mullwo/divwo/divwuo serialize: OV and
+/* the OE=1 forms: OV/SO to XSO (mullwo/divwo/divwuo serialize: OV/SO and
  * (PPC_RC) CR0 in place at the unit's completion) */
 `define PPC_OE 5
 `define PPC_RC 6
 `define PPC_REC 7
-/* flag register numbers (uop.fsrc / uop.fdst) */
-`define FLAG_XER 4'd8
+/* XER's renamed files (uop.xsrc / uop.xdst index) */
+`define XCA 0
+`define XSO 1
 
 function logic is_mult(opcode_t op);
    logic     x;
@@ -364,6 +367,13 @@ typedef struct packed {
    logic [3:0] 		    cond;              /* SPARC Bicc/FBfcc/Ticc condition; PPC bc: BO[4:1] */
    logic [3:0] 		    fsrc;              /* PPC: the flag register flags_src_valid reads */
    logic [3:0] 		    fdst;              /* PPC: the flag register flags_dst_valid writes */
+   /* PPC: XER's renamed files, [XCA] CA and [XSO] {SO, OV}: which a uop reads
+    * and writes (a writer always has dst_valid, as a flag writer), and the
+    * physical entries rename gives it */
+   logic [1:0] 		    xsrc_valid;
+   logic [1:0] 		    xdst_valid;
+   logic [1:0][`LG_XER_PRF_ENTRIES-1:0] xsrc;
+   logic [1:0][`LG_XER_PRF_ENTRIES-1:0] xdst;
    logic [7:0] 		    ppc;               /* PPC: PPC_* bits */
    logic 		    crack0;            /* uop0 of a cracked instruction: not an architectural retirement */
    logic 			    is_call;           /* SPARC call / jmpl rd=%o7 (return stack push) */

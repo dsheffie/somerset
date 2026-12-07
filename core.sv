@@ -39,6 +39,7 @@ import "DPI-C" function int check_insn_bytes(input longint pc, input int data);
 /* the co-sim checker's copy of the FP retire RAT (top.cc: the FP register compare) */
 import "DPI-C" function void fp_rrat_wr(input int arch, input int preg);
 import "DPI-C" function void flag_rrat_wr(input int arch, input int preg);
+import "DPI-C" function void xer_rrat_wr(input int file, input int preg);
 
 
 `endif
@@ -474,6 +475,9 @@ module core(clk,
       r.icc_pdst = e.icc_pdst;
       r.old_icc_pdst = e.old_icc_pdst;
       r.fdst = e.fdst;
+      r.xdst_valid = e.xdst_valid;
+      r.xpdst = e.xpdst;
+      r.old_xpdst = e.old_xpdst;
       r.crack0 = e.crack0;
       r.ldst = e.ldst;
       r.srcA_ptr = e.srcA_ptr;
@@ -544,6 +548,9 @@ module core(clk,
       r.icc_pdst = m.icc_pdst;
       r.old_icc_pdst = m.old_icc_pdst;
       r.fdst = m.fdst;
+      r.xdst_valid = m.xdst_valid;
+      r.xpdst = m.xpdst;
+      r.old_xpdst = m.old_xpdst;
       r.crack0 = m.crack0;
       r.ldst = m.ldst;
       r.srcA_ptr = m.srcA_ptr;
@@ -694,8 +701,8 @@ module core(clk,
     * lists; two writers can rename in one cycle (the lowest free version for
     * the first, the highest for the second) */
    localparam N_ICC_PRF_ENTRIES = (1<<`LG_ICC_PRF_ENTRIES);
-   /* somerset: one entry per flag register (uop.vh FLAG_*: CR0..CR7, CA) */
-   localparam N_FLAG_REGS = 9;
+   /* somerset: one entry per flag register (CR0..CR7) */
+   localparam N_FLAG_REGS = 8;
    /* the flag retire RAT for exec's serializing ops (in-place committed
     * flags) */
    wire [N_FLAG_REGS*`LG_ICC_PRF_ENTRIES-1:0] w_flag_rrat;
@@ -723,6 +730,40 @@ module core(clk,
    endgenerate
    find_lowest_set_bit#(`LG_ICC_PRF_ENTRIES) ffs_icc_lo(.in(r_icc_prf_free), .y(w_icc_ffs_lo));
    find_lowest_set_bit#(`LG_ICC_PRF_ENTRIES) ffs_icc_hi(.in(w_icc_free_rev), .y(w_icc_ffs_hi_rev));
+
+   /* somerset: XER's two renamed files, [XCA] CA and [XSO] {SO, OV} (uop.vh):
+    * one RAT entry each, their own free lists, and like the icc rename two
+    * writers per cycle (the lowest free entry for slot 0, the highest for slot
+    * 1).  Entry 0 of each holds the reset value. */
+   localparam LGX = `LG_XER_PRF_ENTRIES;
+   localparam N_XER_PRF_ENTRIES = (1 << LGX);
+   logic [LGX-1:0] 		   r_x_alloc_rat[1:0], n_x_alloc_rat[1:0];
+   logic [LGX-1:0] 		   r_x_retire_rat[1:0], n_x_retire_rat[1:0];
+   logic [N_XER_PRF_ENTRIES-1:0]   r_x_prf_free[1:0], n_x_prf_free[1:0];
+   logic [N_XER_PRF_ENTRIES-1:0]   r_retire_x_prf_free[1:0], n_retire_x_prf_free[1:0];
+   wire [LGX-1:0] 		   w_x_entry[1:0];    /* slot 0's */
+   wire [LGX-1:0] 		   w_x_entry2[1:0];   /* slot 1's */
+   wire [1:0] 			   w_x_two_free;
+   wire [1:0] 			   w_x_none_free;
+   generate
+      for(genvar x = 0; x < 2; x = x + 1)
+	begin : xer_free
+	   wire [LGX:0] w_lo, w_hi_rev;
+	   wire [N_XER_PRF_ENTRIES-1:0] w_rev;
+	   for(genvar k = 0; k < N_XER_PRF_ENTRIES; k = k + 1)
+	     begin : rev
+		assign w_rev[k] = r_x_prf_free[x][N_XER_PRF_ENTRIES - 1 - k];
+	     end
+	   find_lowest_set_bit#(LGX) ffs_lo(.in(r_x_prf_free[x]), .y(w_lo));
+	   find_lowest_set_bit#(LGX) ffs_hi(.in(w_rev), .y(w_hi_rev));
+	   assign w_x_entry[x] = w_lo[LGX-1:0];
+	   assign w_x_entry2[x] = (N_XER_PRF_ENTRIES - 1) - w_hi_rev[LGX-1:0];
+	   assign w_x_two_free[x] = (w_x_entry[x] != w_x_entry2[x]);
+	   assign w_x_none_free[x] = (r_x_prf_free[x] == 'd0);
+	end
+   endgenerate
+   /* the committed {SO, OV} entry, for exec's serializing mullwo/divwo/divwuo */
+   wire [LGX-1:0] 		   w_xso_rrat = r_x_retire_rat[`XSO];
    /* committed reference counts: how many committed mappings (GPR RAT entries
     * plus the flags RAT) hold each integer physical register.  Changed only at
     * retire; a register is freed when its count reaches 0.  p0 (%g0, also the
@@ -2043,7 +2084,9 @@ module core(clk,
 	
 	
 	t_enough_iprfs = !((t_uop.dst_valid) && t_gpr_ffs_full) &&
-			 !(t_uop.flags_dst_valid && (r_icc_prf_free == 'd0));
+			 !(t_uop.flags_dst_valid && (r_icc_prf_free == 'd0)) &&
+			 !(t_uop.xdst_valid[`XCA] && w_x_none_free[`XCA]) &&
+			 !(t_uop.xdst_valid[`XSO] && w_x_none_free[`XSO]);
 	t_enough_fprfs = !((t_uop.fp_dst_valid) && (t_uop.is_mem ? t_fp_b1_full : t_fp_b0_full));
 
 
@@ -2052,7 +2095,12 @@ module core(clk,
 			      !w_uop_cd && !w_uop2_cd &&
 			      /* a second icc writer needs a second free version */
 			      !(t_uop2.flags_dst_valid && ((r_icc_prf_free == 'd0) ||
-							   (t_uop.flags_dst_valid && !w_icc_two_free)));
+							   (t_uop.flags_dst_valid && !w_icc_two_free))) &&
+			      /* and a second XER writer a second free entry */
+			      !(t_uop2.xdst_valid[`XCA] && (w_x_none_free[`XCA] ||
+							    (t_uop.xdst_valid[`XCA] && !w_x_two_free[`XCA]))) &&
+			      !(t_uop2.xdst_valid[`XSO] && (w_x_none_free[`XSO] ||
+							    (t_uop.xdst_valid[`XSO] && !w_x_two_free[`XSO])));
 	/* one FP dst alloc per cycle: slot 1 FP-dst needs a free FP reg AND slot 0 not also FP-dst */
 	t_enough_next_fprfs = !((t_uop2.fp_dst_valid) && ((t_uop2.is_mem ? t_fp_b1_full : t_fp_b0_full) || t_uop.fp_dst_valid));
 
@@ -2565,6 +2613,20 @@ module core(clk,
 
    always_ff@(posedge clk)
      begin
+	/* XER's files start in entry 0 */
+	for(integer x = 0; x < 2; x = x + 1)
+	  begin
+	     if(reset)
+	       begin
+		  r_x_alloc_rat[x] <= 'd0;
+		  r_x_retire_rat[x] <= 'd0;
+	       end
+	     else
+	       begin
+		  r_x_alloc_rat[x] <= t_rat_copy ? r_x_retire_rat[x] : n_x_alloc_rat[x];
+		  r_x_retire_rat[x] <= n_x_retire_rat[x];
+	       end
+	  end
 	/* flag register k starts in version k */
 	for(integer k = 0; k < N_FLAG_REGS; k = k + 1)
 	  begin
@@ -2641,6 +2703,13 @@ module core(clk,
 		       flag_rrat_wr(i, 32'(n_icc_retire_rat[i]));
 		    end
 	       end
+	     for(integer x = 0; x < 2; x = x + 1)
+	       begin
+		  if(n_x_retire_rat[x] != r_x_retire_rat[x])
+		    begin
+		       xer_rrat_wr(x, 32'(n_x_retire_rat[x]));
+		    end
+	       end
 	  end
      end // always_ff@ (posedge clk)
 `endif
@@ -2683,10 +2752,17 @@ module core(clk,
 	n_alloc_rat = r_alloc_rat;
 	t_rat_wr1 = 1'b0;
 	n_icc_alloc_rat = r_icc_alloc_rat;
+	n_x_alloc_rat = r_x_alloc_rat;
 	n_fp_alloc_rat = r_fp_alloc_rat;
 	
 	t_alloc_uop = t_uop;
 	t_alloc_uop2 = t_uop2;
+	/* XER's files: the youngest entry (slot 1 bypasses slot 0's write) */
+	for(integer x = 0; x < 2; x = x + 1)
+	  begin
+	     t_alloc_uop.xsrc[x] = r_x_alloc_rat[x];
+	     t_alloc_uop2.xsrc[x] = t_uop.xdst_valid[x] ? w_x_entry[x] : r_x_alloc_rat[x];
+	  end
 `ifdef VERILATOR
 	t_alloc_uop.clear_id = r_clear_cnt;
 	t_alloc_uop2.clear_id = r_clear_cnt;
@@ -2708,7 +2784,7 @@ module core(clk,
 	/* an icc reader takes the youngest icc version (srcC carries nothing) */
 	if(t_uop.flags_src_valid)
 	  begin
-	     t_alloc_uop.icc_src = r_icc_alloc_rat[t_uop.fsrc];
+	     t_alloc_uop.icc_src = r_icc_alloc_rat[t_uop.fsrc[2:0]];
 	     t_alloc_uop.srcC_valid = 1'b0;
 	  end
 	else if(t_uop.srcC_valid)
@@ -2741,7 +2817,7 @@ module core(clk,
 	if(t_uop2.flags_src_valid)
 	  begin
 	     t_alloc_uop2.icc_src = (t_uop.flags_dst_valid && (t_uop.fdst == t_uop2.fsrc)) ? w_icc_entry :
-				    r_icc_alloc_rat[t_uop2.fsrc];
+				    r_icc_alloc_rat[t_uop2.fsrc[2:0]];
 	     t_alloc_uop2.srcC_valid = 1'b0;
 	  end
 
@@ -2761,8 +2837,16 @@ module core(clk,
 		    end
 		  if(t_uop.flags_dst_valid)
 		    begin
-		       n_icc_alloc_rat[t_uop.fdst] = w_icc_entry;
+		       n_icc_alloc_rat[t_uop.fdst[2:0]] = w_icc_entry;
 		       t_alloc_uop.icc_dst = w_icc_entry;
+		    end
+		  for(integer x = 0; x < 2; x = x + 1)
+		    begin
+		       if(t_uop.xdst_valid[x])
+			 begin
+			    n_x_alloc_rat[x] = w_x_entry[x];
+			    t_alloc_uop.xdst[x] = w_x_entry[x];
+			 end
 		    end
 		  t_alloc_uop.dst = n_prf_entry;
 	       end
@@ -2785,8 +2869,16 @@ module core(clk,
 		    end
 		  if(t_uop2.flags_dst_valid)
 		    begin
-		       n_icc_alloc_rat[t_uop2.fdst] = w_icc_entry2;
+		       n_icc_alloc_rat[t_uop2.fdst[2:0]] = w_icc_entry2;
 		       t_alloc_uop2.icc_dst = w_icc_entry2;
+		    end
+		  for(integer x = 0; x < 2; x = x + 1)
+		    begin
+		       if(t_uop2.xdst_valid[x])
+			 begin
+			    n_x_alloc_rat[x] = w_x_entry2[x];
+			    t_alloc_uop2.xdst[x] = w_x_entry2[x];
+			 end
 		    end
 		  t_alloc_uop2.dst = n_prf_entry2;
 	       end
@@ -2821,6 +2913,7 @@ module core(clk,
 	t_rrat_idx1 = 'd0;
 	t_rrat_val1 = 'd0;
 	n_icc_retire_rat = r_icc_retire_rat;
+	n_x_retire_rat = r_x_retire_rat;
 	n_fp_retire_rat = r_fp_retire_rat;
 	
 	
@@ -2853,7 +2946,14 @@ module core(clk,
 		    end
 		  if(t_rob_head.valid_flags_dst)
 		    begin
-		       n_icc_retire_rat[t_rob_head.fdst] = t_rob_head.icc_pdst;
+		       n_icc_retire_rat[t_rob_head.fdst[2:0]] = t_rob_head.icc_pdst;
+		    end
+		  for(integer x = 0; x < 2; x = x + 1)
+		    begin
+		       if(t_rob_head.xdst_valid[x])
+			 begin
+			    n_x_retire_rat[x] = t_rob_head.xpdst[x];
+			 end
 		    end
 	       end
 	     else if(t_rob_head.valid_fp_dst)
@@ -2875,7 +2975,14 @@ module core(clk,
 		    end
 		  if(t_rob_next_head.valid_flags_dst)
 		    begin
-		       n_icc_retire_rat[t_rob_next_head.fdst] = t_rob_next_head.icc_pdst;
+		       n_icc_retire_rat[t_rob_next_head.fdst[2:0]] = t_rob_next_head.icc_pdst;
+		    end
+		  for(integer x = 0; x < 2; x = x + 1)
+		    begin
+		       if(t_rob_next_head.xdst_valid[x])
+			 begin
+			    n_x_retire_rat[x] = t_rob_next_head.xpdst[x];
+			 end
 		    end
 	       end
 	     else if(t_retire_two && t_rob_next_head.valid_fp_dst)
@@ -2922,6 +3029,9 @@ module core(clk,
 	t_rob_tail.valid_flags_dst = 1'b0;
 	t_rob_tail.icc_pdst = 'd0;
 	t_rob_tail.old_icc_pdst = 'd0;
+	t_rob_tail.xdst_valid = 2'd0;
+	t_rob_tail.xpdst = '0;
+	t_rob_tail.old_xpdst = '0;
 	t_rob_tail.fdst = t_uop.fdst;
 	t_rob_tail.crack0 = t_uop.crack0;
 	/* renamed srcA + its arch name, for the retire trace's rename self-check */
@@ -2968,6 +3078,9 @@ module core(clk,
 	t_rob_next_tail.valid_flags_dst = 1'b0;
 	t_rob_next_tail.icc_pdst = 'd0;
 	t_rob_next_tail.old_icc_pdst = 'd0;
+	t_rob_next_tail.xdst_valid = 2'd0;
+	t_rob_next_tail.xpdst = '0;
+	t_rob_next_tail.old_xpdst = '0;
 	t_rob_next_tail.fdst = t_uop2.fdst;
 	t_rob_next_tail.crack0 = t_uop2.crack0;
 	t_rob_next_tail.srcA_ptr  = t_alloc_uop2.srcA;
@@ -3026,7 +3139,13 @@ module core(clk,
 		  t_rob_tail.old_pdst = w_rat_old0;
 		  t_rob_tail.valid_flags_dst = t_uop.flags_dst_valid;
 		  t_rob_tail.icc_pdst = w_icc_entry;
-		  t_rob_tail.old_icc_pdst = r_icc_alloc_rat[t_uop.fdst];
+		  t_rob_tail.old_icc_pdst = r_icc_alloc_rat[t_uop.fdst[2:0]];
+		  t_rob_tail.xdst_valid = t_uop.xdst_valid;
+		  for(integer x = 0; x < 2; x = x + 1)
+		    begin
+		       t_rob_tail.xpdst[x] = w_x_entry[x];
+		       t_rob_tail.old_xpdst[x] = r_x_alloc_rat[x];
+		    end
 	       end
 	     else if(t_uop.fp_dst_valid)
 	       begin
@@ -3073,7 +3192,13 @@ module core(clk,
 		  t_rob_next_tail.valid_flags_dst = t_uop2.flags_dst_valid;
 		  t_rob_next_tail.icc_pdst = w_icc_entry2;
 		  t_rob_next_tail.old_icc_pdst = (t_uop.flags_dst_valid && (t_uop.fdst == t_uop2.fdst)) ? w_icc_entry :
-						 r_icc_alloc_rat[t_uop2.fdst];
+						 r_icc_alloc_rat[t_uop2.fdst[2:0]];
+		  t_rob_next_tail.xdst_valid = t_uop2.xdst_valid;
+		  for(integer x = 0; x < 2; x = x + 1)
+		    begin
+		       t_rob_next_tail.xpdst[x] = w_x_entry2[x];
+		       t_rob_next_tail.old_xpdst[x] = t_uop.xdst_valid[x] ? w_x_entry[x] : r_x_alloc_rat[x];
+		    end
 	       end
 	     else if(t_uop2.fp_dst_valid)
 	       begin
@@ -3868,6 +3993,53 @@ module core(clk,
 	  end
      end // always_ff@ (posedge clk)
 
+   /* XER's files: allocated at rename, the displaced entry freed at retire
+    * (as the icc versions) */
+   always_comb
+     begin
+	n_x_prf_free = r_x_prf_free;
+	n_retire_x_prf_free = r_retire_x_prf_free;
+	for(integer x = 0; x < 2; x = x + 1)
+	  begin
+	     if(t_alloc & t_uop.dst_valid & t_uop.xdst_valid[x])
+	       begin
+		  n_x_prf_free[x][w_x_entry[x]] = 1'b0;
+	       end
+	     if(t_alloc_two & t_uop2.dst_valid & t_uop2.xdst_valid[x])
+	       begin
+		  n_x_prf_free[x][w_x_entry2[x]] = 1'b0;
+	       end
+	     if(t_retire & t_rob_head.valid_dst & t_rob_head.xdst_valid[x])
+	       begin
+		  n_x_prf_free[x][t_rob_head.old_xpdst[x]] = 1'b1;
+		  n_retire_x_prf_free[x][t_rob_head.xpdst[x]] = 1'b0;
+		  n_retire_x_prf_free[x][t_rob_head.old_xpdst[x]] = 1'b1;
+	       end
+	     if(t_retire & t_retire_two & t_rob_next_head.valid_dst & t_rob_next_head.xdst_valid[x])
+	       begin
+		  n_x_prf_free[x][t_rob_next_head.old_xpdst[x]] = 1'b1;
+		  n_retire_x_prf_free[x][t_rob_next_head.xpdst[x]] = 1'b0;
+		  n_retire_x_prf_free[x][t_rob_next_head.old_xpdst[x]] = 1'b1;
+	       end
+	  end
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	for(integer x = 0; x < 2; x = x + 1)
+	  begin
+	     if(reset)
+	       begin
+		  r_x_prf_free[x] <= {{(N_XER_PRF_ENTRIES-1){1'b1}}, 1'b0};
+		  r_retire_x_prf_free[x] <= {{(N_XER_PRF_ENTRIES-1){1'b1}}, 1'b0};
+	       end
+	     else
+	       begin
+		  r_x_prf_free[x] <= t_rat_copy ? r_retire_x_prf_free[x] : n_x_prf_free[x];
+		  r_retire_x_prf_free[x] <= n_retire_x_prf_free[x];
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+
 `ifdef VERILATOR
    /* debug only: physical-register ownership invariants (silicon deadlocked on a
     * register handed out twice: mfc0 k1 and a younger li k0 both got P1) */
@@ -4055,6 +4227,7 @@ module core(clk,
 `endif
 	   .ds_done(r_ds_done),
 	   .flag_rrat(w_flag_rrat),
+	   .xso_rrat(w_xso_rrat),
 	   .restart_complete(t_restart_complete),
 	   .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	   .head_of_rob_ptr(head_of_rob_ptr),
