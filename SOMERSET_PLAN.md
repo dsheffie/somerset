@@ -151,6 +151,66 @@ is not caught.  Stores still trap when misaligned.  A fault on either half
 See "XER: two renamed files" above.  ppc_tests/xer.S (OE/carry/compare/record
 mix with random mtxer/mcrxr and SO-dependent branches); rtl_regress.sh 9 tests.
 
+## FPGA (2026-12-07)
+Out-of-context synth + P&R of core_l1d_l1i, xczu3eg, 100 MHz:
+* integer PRF 512 -> 128 (LG_PRF_ENTRIES 7): 55.0K -> 46.8K LUTs post-synth,
+  46.3K routed (Kodiak's core: 61.6K).
+* TLB sizes: deferred until virtual memory exists (user).  N_ITLB_ENTRIES 16
+  takes the icache tag -> ITLB CAM -> pa_reg path out of the top 40 (-0.4K LUT,
+  -0.6K FF), but there is no miss-rate data yet.
+* The worst path is the shared L1D <-> LSU loop (l1d r_req2 -> store-buffer
+  mask -> exec mem scheduler pick -> r_sb_op LUTRAM -> DTLB hit -> L1D next
+  state -> tag/data BRAM address), 26-32 levels, ~70% route.  Henry and Kodiak
+  ship with the same path at +0.028 (it came with r9999 4c161c7, the store
+  queue / non-blocking L1D); a fix belongs in the shared L1D, not here.
+
+## FP plan (user, 2026-12-07; not started)
+* FMA: reuse the r9999 MIPS IV madd plumbing somerset still carries (ENABLE_MIPS4:
+  uop fp_srcC / fp_regfile rd4 / scheduler srcC wakeup / exec's 2*FPU_LAT+1 slot
+  reservation / fpu.sv two-pass w_restart), but FUSED: the mul pass hands the
+  unrounded product to a widened add pass that rounds once.  PPC frA*frC + frB:
+  frB rides srcC.  rd2 (mfc1) has no PPC user -> fp_regfile can drop to 4R.
+* FP PRF: 32 arch FPRs, banked by producer -> LG_FP_PRF_ENTRIES 7.
+* FPR format: Hauser's recoded format (Berkeley hardfloat recFN), 65 bits:
+  sign, 12-bit exponent (top 3 bits classify: 000 zero, 110 inf, 111 NaN),
+  52-bit fraction; denormals held normalized.  Lossless both ways (NaN payloads,
+  -0).  Denormals in full hardware at fixed latency -- no microcode assists, no
+  replays, no data-dependent FPU stalls (user, 2026-12-07; the 604e instead
+  stalls per case, MPC604EUM 6.5.3).
+  - PPC has no GPR<->FPR moves, so the only conversions are FP loads (recode:
+    lzc + shift; lfs single -> double in the same step) and FP stores (decode:
+    right shift), plus the raw-bit-pattern ops through the same converters:
+    mffs, mtfsf, fctiw/fctiwz results (stored by stfd/stfiwx).
+  - The recoder sits in the FP load writeback (L1D response -> fp_regfile MEM
+    bank), NOT in the L1D: the L1D <-> LSU loop is already the critical path.
+    Expect +1 FP load-use cycle; integer loads unaffected.  The decoder sits on
+    the store-data read (rd3) before the store queue.
+  - The units never see a denormal input: no hidden-bit / max(exp,1) handling,
+    no divider prenormalize; class = 3-bit compare (FPRF, NaN).  The rounder
+    still rounds tiny results at denormal precision (hardfloat
+    roundRawFNToRecFN), in double or single (fadds/fmadds/frsp).
+  - Checker: the FPR DPI mirror decodes to IEEE double; the ISS keeps doubles.
+* Divide: fdiv/fdivs/fres need hardware (no unimplemented-FPop trap on PPC;
+  Mac OS has no emulation).  An iterative unit (r9999 fpu_iter.sv as a start).
+  fsqrt optional (-mpowerpc-gpopt for the Linux bakeoff only).
+* ISS FP first: ppc_iss has no FP; bit-exact FP + FPSCR (FPRF, FR/FI, sticky,
+  denormals) validated against qemu-ppc (CFP95 test inputs + directed tests)
+  before the RTL.
+* FPSCR: not renamed, as the 604e (MPC604EUM 6.4.7.3: every FPSCR instruction
+  and FP record form is postdispatch-serialized; its FPU, like our fp_uq, issues
+  in order).  Every field at retire: an FP op leaves FPRF/FR/FI and its exception
+  flags in a ROB side table; retire writes FPRF/FR/FI (last retiree wins) and ORs
+  in the sticky bits.  mffs, mtfs*, mcrfs and FP record forms take the existing
+  serializing slow path; FP ops read RN as a stable value.
+  Evidence (fp95run/fpstatic.py, 2026-12-07): no CFP95 benchmark code touches
+  FPSCR; all of it is glibc libm's save/force-RN/restore around sqrt (software on
+  604e) and sin/cos/tan/atan/sincos/trunc, called at loop depth 2-4 in mgrid,
+  hydro2d, apsi, wave5, turb3d; Mac OS boot: mffs/mtfsf pairs at 277/M insns.
+  FPRF is read only by mffs (save/restore).  Refinements if measured to matter:
+  mtfs* restarts only when RN/NI/enables change (libm rewrites the same RN);
+  mffs executes at the ROB head without the restart.
+* Exceptions: MSR[FE0,FE1] = 0 (ignore mode) first; enabled traps later.
+
 ## Deferred (user, 2026-12-06)
 Misaligned and cache-line-crossing accesses: still trap (as the SPARC LSU did)
 until the bigger pieces are done.  Then: unaligned within a line in hardware,

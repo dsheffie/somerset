@@ -177,21 +177,16 @@
 //page size
 `define LG_PG_SZ 12
 
-/* 512: the RF is banked (core.sv: ALU results allocate only from the low half,
- * loads only from the high half), and any one bank must be able to hold all
- * 136 SPARC windowed arch registers (8 globals + 16*NWINDOWS) plus in-flight
- * destinations.  At 256 (128 per bank) ALU writes migrated the arch registers
- * into the ALU bank until it was full: no ALU op could allocate, with half the
- * MEM bank free (the OpenBIOS console loop hung after a few hundred window
- * traps).  512x32 is twice r9999's 128x64 bit count. */
-/* 512 with every window group resident (WIN_RESIDENT_GROUPS 8: 16 * 8 + 16 arch
- * registers per half, plus in flight); TINY_CORE keeps 256 with 5 groups. */
+/* 128 (r9999's size).  The RF is banked (core.sv: ALU results allocate only
+ * from the low half, loads only from the high half), so any one bank must be
+ * able to hold every arch register (N_INT_ARCH_REGS 48, all of which may migrate
+ * into one bank) plus the in-flight destinations: 64 per bank leaves 16 free
+ * beyond the 48, one per ROB entry.  The parity pools (32 each) may fill, but
+ * r_bank_sel alternates the parity every cycle.  The SPARC windows needed 512
+ * (136 arch registers per bank); 512 -> 128 saved ~8K LUTs post-synth
+ * (2026-12-07: exec's preg-indexed scoreboards shrink with the RF). */
 `ifndef LG_PRF_ENTRIES
-`ifdef TINY_CORE
- `define LG_PRF_ENTRIES 8
-`else
- `define LG_PRF_ENTRIES 9
-`endif
+ `define LG_PRF_ENTRIES 7
 `endif
 
 /* FP physical registers: their own size, not the integer PRF's.  SPARC
