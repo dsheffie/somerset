@@ -11,7 +11,17 @@
  * RTL halts in error mode (any fault: `sc', an illegal or not-yet-implemented
  * instruction); the ISS must halt at the same pc with the same
  * memory.  The SPARC testbench (devices, checkpoints, snoop storms) is in
- * superdupersparc's top.cc. */
+ * superdupersparc's top.cc.
+ *
+ * --user: Linux ppc32 user programs (static glibc).  An `sc' still halts the
+ * RTL (FLUSH_FOR_HALT writes back and invalidates the L1D and L2); the ISS runs
+ * the syscall once (the checker's ss, or s without the checker), the bytes it
+ * wrote are copied into the RTL's memory, and the RTL resumes at sc_stub, which
+ * loads the result (r3, CR0 with SO = error) from sc_slot and halts again at
+ * its own sc; the RTL then resumes at the program's sc + 4.  The process entry
+ * state (r1, r3-r7: loadelf.cc setup_user_stack) gets in the same way: the RTL
+ * starts at the entry stub, which loads r1-r31 and halts.  The checker skips
+ * the stubs' retirements. */
 
 bool globals::enClockFuncts = false;
 uint64_t globals::cycle = 0;
@@ -21,6 +31,23 @@ bool globals::report_syscalls = false;
 
 static state_t *s = nullptr;
 static state_t *ss = nullptr;
+
+/* --user: the syscall return and process entry stubs and their data slots,
+ * outside any user mapping (rA = 0 with a negative displacement reaches them):
+ *   SC_STUB:    lwz r3, -0x7f00(0); mtcrf 0x80, r3; lwz r3, -0x7efc(0); sc
+ *   ENTRY_STUB: lmw r1, -0x7e00(0); sc */
+static const uint32_t SC_STUB = 0xffff8000u;
+static const uint32_t SC_STUB_END = SC_STUB + 12;      /* its sc */
+static const uint32_t ENTRY_STUB = 0xffff8010u;
+static const uint32_t ENTRY_STUB_END = ENTRY_STUB + 4;
+static const uint32_t STUBS_END = ENTRY_STUB + 8;
+static const uint32_t SC_SLOT = 0xffff8100u;           /* CR0 << 28, then r3 */
+static const uint32_t ENTRY_SLOT = 0xffff8200u;        /* r1-r31 */
+static const uint32_t SC_INSN = 0x44000002u;
+
+static void put_word(sparse_mem *m, uint32_t a, uint32_t v) {
+  m->set<uint32_t>(a, __builtin_bswap32(v));
+}
 
 /* ---- checker mirrors of the registers that do not leave through the retire
  * ports: the flag registers (CR fields: exec.sv flag_prf_wr, core.sv
@@ -191,8 +218,10 @@ static void dump_regs(const state_t *st) {
 
 int main(int argc, char **argv) {
   namespace po = boost::program_options;
-  bool enable_checker = true;
+  bool enable_checker = true, user = false;
   std::string binary, pipelog, bplog;
+  std::vector<std::string> args;
+  std::string guest_stdout;
   uint64_t max_cycle = 1UL << 34, max_icnt = 1UL << 40, mem_lat = 2, heartbeat = 1UL << 36;
   try {
     po::options_description desc("Options");
@@ -205,12 +234,19 @@ int main(int argc, char **argv) {
       ("mem_lat", po::value<uint64_t>(&mem_lat)->default_value(2), "memory latency (cycles per beat)")
       ("heartbeat,h", po::value<uint64_t>(&heartbeat), "print a line every this many retired instructions")
       ("trace,t", po::bool_switch(&globals::trace_retirement), "print every retired instruction")
+      ("user,u", po::bool_switch(&user), "linux ppc32 user-mode syscall emulation")
+      ("args,a", po::value<std::vector<std::string>>(&args)->multitoken(), "--user: the guest's arguments (argv[1..])")
+      ("guest-stdout", po::value<std::string>(&guest_stdout), "--user: write the guest's stdout to this file")
       ("pipelog,p", po::value<std::string>(&pipelog), "pipeline trace log (render with gen_html)")
       ("bplog", po::value<std::string>(&bplog), "per-retired-branch predictor history log")
       ("pipestart", po::value<uint64_t>(&pipestart)->default_value(0), "first retired instruction to log")
       ("pipeend", po::value<uint64_t>(&pipeend)->default_value(~0UL), "stop logging at this retired instruction");
     po::variables_map vm;
-    po::store(po::parse_command_line(argc, argv, desc), vm);
+    /* the guest's arguments may also follow the options (after --, for ones
+     * that start with a dash) */
+    po::positional_options_description pos;
+    pos.add("args", -1);
+    po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
     po::notify(vm);
     if(vm.count("help") or binary.empty()) {
       std::cout << desc << "\n";
@@ -238,8 +274,28 @@ int main(int argc, char **argv) {
   initState(s);
   initState(ss);
   initCapstone();
+  s->user_emu = ss->user_emu = user;
+  if(not guest_stdout.empty()) {
+    s->guest_stdout = ss->guest_stdout = open(guest_stdout.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if(s->guest_stdout < 0) {
+      std::cerr << "cannot open " << guest_stdout << "\n";
+      return -1;
+    }
+  }
+  s->args = ss->args = args;
   load_elf(binary.c_str(), s);
   load_elf(binary.c_str(), ss);
+  if(user) {
+    const uint32_t stub[6] = {0x80608100u, 0x7c680120u, 0x80608104u, SC_INSN, 0xb8208200u, SC_INSN};
+    for(sparse_mem *m : {sm0, sm1}) {
+      for(uint32_t i = 0; i < 6; i++) {
+	put_word(m, SC_STUB + 4 * i, stub[i]);
+      }
+      for(uint32_t i = 1; i < 32; i++) {
+	put_word(m, ENTRY_SLOT + 4 * (i - 1), s->gpr(i));
+      }
+    }
+  }
 
   std::unique_ptr<Vcore_l1d_l1i> tb(new Vcore_l1d_l1i);
   uint64_t insns_retired = 0, last_match_pc = 0, last_retire = 0, last_check = 0;
@@ -247,6 +303,31 @@ int main(int argc, char **argv) {
   std::map<uint32_t, uint64_t> mispredict_pcs;   /* mispredicts by branch pc */
   int64_t mem_reply_cycle = -1;
   bool incorrect = false, passed = false;
+  /* --user: a halt to resume from (sc_resume), at sc_resume_pc */
+  bool sc_resume = false;
+  uint32_t sc_resume_pc = 0, sc_return_pc = s->pc;
+  uint64_t n_syscalls = 0, sc_cycles = 0;
+  /* the RTL's memory against the ISS's (after a halt: the caches are flushed) */
+  auto memory_matches = [&]() {
+    uint64_t n_bad_pages = 0, first_bad = 0;
+    for(uint64_t pa = 0; pa < sparse_mem::sz; pa += sparse_mem::pgsize) {
+      if(memcmp(sm0->mem + pa, sm1->mem + pa, sparse_mem::pgsize) != 0) {
+	if(n_bad_pages == 0) {
+	  first_bad = pa;
+	  while(sm0->mem[first_bad] == sm1->mem[first_bad]) {
+	    ++first_bad;
+	  }
+	}
+	++n_bad_pages;
+      }
+    }
+    if(n_bad_pages != 0) {
+      std::cout << "FAIL: memory differs in " << n_bad_pages << " pages, first at " << std::hex << first_bad
+		<< " : rtl " << static_cast<uint32_t>(sm0->mem[first_bad]) << " simulator "
+		<< static_cast<uint32_t>(sm1->mem[first_bad]) << std::dec << "\n";
+    }
+    return n_bad_pages == 0;
+  };
 
   /* reset (>= 128 cycles: exec.sv seeds its backing RF one entry per cycle) */
   tb->retire_allowed = 1;
@@ -257,7 +338,9 @@ int main(int argc, char **argv) {
     tb->reset = 1;
     clock_tb(tb.get());
   }
-  tb->resume_pc = s->pc;
+  /* --user: the entry stub first (it halts; then sc_return_pc, the entry) */
+  const uint32_t start_pc = user ? ENTRY_STUB : s->pc;
+  tb->resume_pc = start_pc;
   contextp->timeInc(1);
   tb->reset = 0;
   clock_tb(tb.get());
@@ -267,7 +350,7 @@ int main(int argc, char **argv) {
   }
   for(int k = 0; k < 2; k++) {
     tb->resume = 1;
-    tb->resume_pc = s->pc;
+    tb->resume_pc = start_pc;
     clock_tb(tb.get());
     tb->resume = 0;
     clock_tb(tb.get());
@@ -302,8 +385,15 @@ int main(int argc, char **argv) {
 	retire_pcs[n_retire++] = tb->retire_two_pc;
       }
     }
+    bool stub_retired = false;
     for(int i = 0; i < n_retire; i++) {
       const uint32_t rpc = static_cast<uint32_t>(retire_pcs[i]);
+      if(user and (rpc >= SC_STUB) and (rpc < STUBS_END)) {
+	/* the stubs: not the program's, the ISS never runs them */
+	stub_retired = true;
+	last_retire = 0;
+	continue;
+      }
       ++insns_retired;
       last_retire = 0;
       last_retired_pc = rpc;
@@ -342,7 +432,7 @@ int main(int argc, char **argv) {
     }
 
     /* architectural compare once the cycle's writebacks have landed */
-    if(enable_checker and (n_retire != 0)) {
+    if(enable_checker and (n_retire != 0) and not stub_retired) {
       sync_flags(s);
       s->r[AR_ZERO] = 0;
       for(uint32_t i = 0; i < N_ARCH_REGS; i++) {
@@ -374,7 +464,69 @@ int main(int argc, char **argv) {
       incorrect = true;
       break;
     }
-    if(tb->got_break) {
+    tb->resume = 0;
+    if(user and ((tb->core_state == 0) or (tb->core_state == 1) or (tb->core_state == 7))) {
+      ++sc_cycles;   /* FLUSH_FOR_HALT, HALT, HALT_WAIT_FOR_RESTART */
+    }
+    if(sc_resume) {
+      if(tb->ready_for_resume) {
+	tb->resume = 1;
+	tb->resume_pc = sc_resume_pc;
+	sc_resume = false;
+      }
+    }
+    else if(tb->got_break and user and ((tb->epc == SC_STUB_END) or (tb->epc == ENTRY_STUB_END))) {
+      /* a stub has loaded the registers: back to the program */
+      sc_resume = true;
+      sc_resume_pc = sc_return_pc;
+    }
+    else if(tb->got_break and user and (get_insn(tb->epc, s) == SC_INSN)) {
+      /* a syscall: the ISS runs it once */
+      const uint32_t epc = static_cast<uint32_t>(tb->epc);
+      ++n_syscalls;
+      state_t *e = s;
+      if(enable_checker) {
+	if(ss->pc != epc) {
+	  std::cout << "FAIL: the RTL halted at sc pc " << std::hex << epc << ", the ISS is at " << ss->pc
+		    << std::dec << "\n";
+	  incorrect = true;
+	  break;
+	}
+	execPPC(ss);
+	e = ss;
+	/* the syscall's writes, into the RTL's memory */
+	for(const auto &w : ss->sc_wr) {
+	  for(uint32_t i = 0; i < w.second; i++) {
+	    sm0->set<uint8_t>(w.first + i, sm1->get<uint8_t>(w.first + i));
+	  }
+	}
+      }
+      else {
+	sync_flags(s);
+	s->pc = epc;
+	emu_syscall(s);
+	s->pc = epc + 4;
+      }
+      if(e->brk) {
+	std::cout << "exit(" << e->exit_code << ") at pc " << std::hex << epc << std::dec << "\n";
+	if(enable_checker and not memory_matches()) {
+	  incorrect = true;
+	}
+	else {
+	  std::cout << "PASS: exit with " << n_syscalls << " syscalls\n";
+	  passed = true;
+	}
+	break;
+      }
+      for(sparse_mem *m : {sm0, sm1}) {
+	put_word(m, SC_SLOT, (e->r[AR_CR0] & 0xf) << 28);
+	put_word(m, SC_SLOT + 4, e->gpr(3));
+      }
+      sc_return_pc = epc + 4;
+      sc_resume = true;
+      sc_resume_pc = SC_STUB;
+    }
+    else if(tb->got_break) {
       /* the RTL halted in error mode at epc without retiring it: the ISS must
        * halt there too, with the same memory (the caches were flushed first) */
       std::cout << "RTL error mode at pc " << std::hex << tb->epc << std::dec << " : "
@@ -383,22 +535,7 @@ int main(int argc, char **argv) {
 	if(ss->pc == static_cast<uint32_t>(tb->epc)) {
 	  execPPC(ss);
 	}
-	uint64_t n_bad_pages = 0, first_bad = 0;
-	for(uint64_t pa = 0; pa < sparse_mem::sz; pa += sparse_mem::pgsize) {
-	  if(memcmp(sm0->mem + pa, sm1->mem + pa, sparse_mem::pgsize) != 0) {
-	    if(n_bad_pages == 0) {
-	      first_bad = pa;
-	      while(sm0->mem[first_bad] == sm1->mem[first_bad]) {
-		++first_bad;
-	      }
-	    }
-	    ++n_bad_pages;
-	  }
-	}
-	if(n_bad_pages != 0) {
-	  std::cout << "FAIL: memory differs in " << n_bad_pages << " pages, first at " << std::hex << first_bad
-		    << " : rtl " << static_cast<uint32_t>(sm0->mem[first_bad]) << " simulator "
-		    << static_cast<uint32_t>(sm1->mem[first_bad]) << std::dec << "\n";
+	if(not memory_matches()) {
 	  incorrect = true;
 	}
 	else if(ss->error_mode and (ss->pc == static_cast<uint32_t>(tb->epc))) {
@@ -465,6 +602,9 @@ int main(int argc, char **argv) {
 	    << ", ipc = " << (globals::cycle ? static_cast<double>(insns_retired) / globals::cycle : 0.0) << "\n";
   std::cout << "branches = " << n_branches << ", mispredicts = " << n_mispredicts
 	    << ", checked = " << n_checks << "\n";
+  if(user) {
+    std::cout << "syscalls = " << n_syscalls << ", cycles in flush/halt for them = " << sc_cycles << "\n";
+  }
   {
     /* the most-mispredicted branches */
     std::vector<std::pair<uint64_t, uint32_t>> v;

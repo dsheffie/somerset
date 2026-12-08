@@ -200,7 +200,8 @@ static int host_open_flags(uint32_t f) {
  * programs (CFP95).  Number in r0, args in r3-r8, result in r3; an error
  * returns the positive errno with CR0.SO set.  File descriptors are the
  * host's (0-2 shared).  A 64-bit argument takes an aligned register pair. */
-static void emu_syscall(state_t *s) {
+void emu_syscall(state_t *s) {
+  s->sc_wr.clear();
   const uint32_t num = s->gpr(0);
   const uint32_t a0 = s->gpr(3), a1 = s->gpr(4), a2 = s->gpr(5), a3 = s->gpr(6);
   const uint32_t a4 = s->gpr(7);
@@ -221,6 +222,9 @@ static void emu_syscall(state_t *s) {
       for(int64_t i = 0; i < r; i++) {
 	s->mem.set<uint8_t>(a1 + i, b[i]);
       }
+      if(r > 0) {
+	s->sc_wr.emplace_back(a1, static_cast<uint32_t>(r));
+      }
       break;
     }
     case 4: {   /* write */
@@ -231,7 +235,7 @@ static void emu_syscall(state_t *s) {
       if(a0 == 1) {
 	fflush(stdout);
       }
-      r = host(write(static_cast<int>(a0), b.data(), a2));
+      r = host(write((a0 == 1) ? s->guest_stdout : static_cast<int>(a0), b.data(), a2));
       break;
     }
     case 6:     /* close */
@@ -246,6 +250,7 @@ static void emu_syscall(state_t *s) {
       r = host(lseek(static_cast<int>(a0), off, static_cast<int>(a4)));
       if(r >= 0) {
 	st_mem<uint64_t>(s, a3, static_cast<uint64_t>(r));
+	s->sc_wr.emplace_back(a3, 8);
 	r = 0;
       }
       break;
@@ -255,10 +260,11 @@ static void emu_syscall(state_t *s) {
       break;
     case 383: { /* statx(dirfd, path, flags, mask, *buf) */
       struct statx x;
-      r = host(statx(static_cast<int32_t>(a0) == -100 ? AT_FDCWD : static_cast<int>(a0),
+      r = host(statx(static_cast<int32_t>(a0) == -100 ? AT_FDCWD : (a0 == 1) ? s->guest_stdout : static_cast<int>(a0),
 		     guest_str(s, a1).c_str(), static_cast<int>(a2), a3, &x));
       if(r == 0) {
 	put_statx(s, a4, x);
+	s->sc_wr.emplace_back(a4, 256);
       }
       break;
     }
@@ -272,6 +278,9 @@ static void emu_syscall(state_t *s) {
       if(a0 >= s->brk_base) {
 	for(uint32_t p = s->brk_cur; p < a0; p++) {
 	  s->mem.set<uint8_t>(p, 0);
+	}
+	if(a0 > s->brk_cur) {
+	  s->sc_wr.emplace_back(s->brk_cur, a0 - s->brk_cur);
 	}
 	s->brk_cur = a0;
       }
@@ -287,6 +296,7 @@ static void emu_syscall(state_t *s) {
       for(uint32_t i = 0; i < len; i++) {
 	s->mem.set<uint8_t>(at + i, 0);
       }
+      s->sc_wr.emplace_back(at, len);
       if(not (a3 & 0x10)) {
 	s->mmap_cur += len;
       }
@@ -306,6 +316,7 @@ static void emu_syscall(state_t *s) {
 	for(uint32_t i = 0; i < 20; i++) {
 	  s->mem.set<uint8_t>(a2 + i, 0);
 	}
+	s->sc_wr.emplace_back(a2, 20);
       }
       r = 0;
       break;
@@ -315,12 +326,14 @@ static void emu_syscall(state_t *s) {
     case 190:   /* ugetrlimit: unlimited, an 8MB stack */
       st_mem<uint32_t>(s, a1, (a0 == 3) ? (8u << 20) : ~0u);
       st_mem<uint32_t>(s, a1 + 4, ~0u);
+      s->sc_wr.emplace_back(a1, 8);
       r = 0;
       break;
     case 359:   /* getrandom: deterministic bytes */
       for(uint32_t i = 0; i < a1; i++) {
 	s->mem.set<uint8_t>(a0 + i, static_cast<uint8_t>(0xa5 ^ (i * 13)));
       }
+      s->sc_wr.emplace_back(a0, a1);
       r = a1;
       break;
     default:
@@ -593,7 +606,9 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
     }
     case 150: { /* stwcx. */
       const uint32_t ea = a0 + vb;
-      const bool ok = s->resv_valid and (s->resv_addr == ea);
+      /* the reservation's address is not compared (the architecture leaves a
+       * mismatch undefined): as the RTL (core.sv r_resv), not qemu */
+      const bool ok = s->resv_valid;
       if(ok) {
 	st_mem<uint32_t>(s, ea, vs);
       }

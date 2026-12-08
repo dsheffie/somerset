@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <ostream>
 #include <cassert>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "sparse_mem.hh"
 
@@ -70,6 +73,15 @@ public:
   uint32_t brk_base = 0;
   uint32_t brk_cur = 0;
   uint32_t mmap_cur = 0x60000000;
+  /* --user: the host fd behind the guest's fd 1 (top.cc --guest-stdout keeps
+   * the program's output apart from the testbench's) */
+  int guest_stdout = 1;
+  /* --user: the guest's argv after argv[0] (the binary's name) */
+  std::vector<std::string> args;
+  /* --user: the guest byte ranges (address, length) the last syscall wrote.
+   * The RTL testbench, whose ISS runs each syscall once, copies them into the
+   * RTL's memory */
+  std::vector<std::pair<uint32_t, uint32_t>> sc_wr;
 
   sparse_mem &mem;
   state_t(sparse_mem &m) : mem(m) {}
@@ -119,5 +131,7 @@ std::ostream &operator<<(std::ostream &out, const state_t &s);
 
 void initState(state_t *s);
 void execPPC(state_t *s);
+/* --user: one Linux ppc32 syscall (sc at s->pc; the caller advances pc) */
+void emu_syscall(state_t *s);
 
 #endif

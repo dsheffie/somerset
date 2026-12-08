@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
 #include <boost/program_options.hpp>
 
 #include "interpret.hh"
@@ -27,6 +28,7 @@ int main(int argc, char *argv[]) {
   std::string filename, pctrace;
   uint64_t max_icnt = ~0ULL;
   bool user = false, trace = false, dump = false;
+  std::vector<std::string> args;
   try {
     po::options_description desc("Options");
     desc.add_options()
@@ -35,10 +37,15 @@ int main(int argc, char *argv[]) {
       ("pctrace", po::value<std::string>(&pctrace), "write every executed pc (hex, one per line) to this file")
       ("maxicnt,m", po::value<uint64_t>(&max_icnt), "max instructions to execute")
       ("user,u", po::bool_switch(&user), "linux ppc32 user-mode syscall emulation")
+      ("args,a", po::value<std::vector<std::string>>(&args)->multitoken(), "--user: the guest's arguments (argv[1..])")
       ("trace,t", po::bool_switch(&trace), "print every executed instruction")
       ("dump,d", po::bool_switch(&dump), "dump register state at exit");
     po::variables_map vm;
-    po::store(po::parse_command_line(argc, argv, desc), vm);
+    /* the guest's arguments may also follow the options (after --, for ones
+     * that start with a dash) */
+    po::positional_options_description pos;
+    pos.add("args", -1);
+    po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
     po::notify(vm);
     if(vm.count("help") or filename.empty()) {
       std::cout << desc << "\n";
@@ -54,6 +61,7 @@ int main(int argc, char *argv[]) {
   state_t *s = new state_t(mem);
   initState(s);
   s->user_emu = user;
+  s->args = args;
   load_elf(filename.c_str(), s);
   FILE *pcfp = pctrace.empty() ? nullptr : fopen(pctrace.c_str(), "w");
   initCapstone();

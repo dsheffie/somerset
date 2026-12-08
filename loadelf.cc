@@ -205,6 +205,11 @@ void setup_user_stack(state_t *ms, const char *fn, uint32_t phdr, uint32_t phnum
   const char *base = strrchr(fn, '/');
   base = base ? (base + 1) : fn;
   const uint32_t argv0 = put_bytes(base, strlen(base) + 1);
+  std::vector<uint32_t> argp(1, argv0);
+  for(const std::string &a : ms->args) {
+    argp.push_back(put_bytes(a.c_str(), a.size() + 1));
+  }
+  const uint32_t argc = argp.size();
   const uint32_t platform = put_bytes("ppc", 4);
   uint8_t rnd[16];
   for(uint32_t i = 0; i < 16; i++) {
@@ -223,8 +228,8 @@ void setup_user_stack(state_t *ms, const char *fn, uint32_t phdr, uint32_t phnum
     {0, 0}
   };
   const uint32_t n_aux = sizeof(aux) / sizeof(aux[0]);
-  /* argc, argv[0], NULL, envp NULL, auxv: 16-byte aligned at argc */
-  const uint32_t words = 4 + 2 * n_aux;
+  /* argc, argv[], NULL, envp NULL, auxv: 16-byte aligned at argc */
+  const uint32_t words = argc + 3 + 2 * n_aux;
   sp = (sp - 4 * words) & ~15u;
   const uint32_t argc_at = sp;
   uint32_t w = sp;
@@ -232,8 +237,10 @@ void setup_user_stack(state_t *ms, const char *fn, uint32_t phdr, uint32_t phnum
     mem.set<uint32_t>(w, bswap_(v));
     w += 4;
   };
-  put_word(1);
-  put_word(argv0);
+  put_word(argc);
+  for(uint32_t a : argp) {
+    put_word(a);
+  }
   put_word(0);
   put_word(0);
   for(uint32_t i = 0; i < n_aux; i++) {
@@ -241,10 +248,10 @@ void setup_user_stack(state_t *ms, const char *fn, uint32_t phdr, uint32_t phnum
     put_word(aux[i][1]);
   }
   ms->gpr(1) = argc_at;
-  ms->gpr(3) = 1;
+  ms->gpr(3) = argc;
   ms->gpr(4) = argc_at + 4;
-  ms->gpr(5) = argc_at + 12;
-  ms->gpr(6) = argc_at + 16;
+  ms->gpr(5) = argc_at + 8 + 4 * argc;
+  ms->gpr(6) = argc_at + 12 + 4 * argc;
   ms->gpr(7) = 0;
   ms->brk_base = (image_end + 4095) & ~4095u;
   ms->brk_cur = ms->brk_base;
