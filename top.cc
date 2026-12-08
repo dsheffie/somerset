@@ -1,5 +1,8 @@
 #include "top.hh"
 #include <cstring>
+#include <map>
+#include <vector>
+#include <algorithm>
 
 /* somerset (32-bit PowerPC) Verilator testbench: bare metal, no devices.
  * s = the architectural state the RTL's retire stream writes back (and the
@@ -73,9 +76,6 @@ extern "C" {
   void topdown_fetch(int, int, int) {}
   void topdown_uop(int, int) {}
   void topdown_retire_uop(int, long long, long long, long long, int, int) {}
-  void pt_alloc(int) {}
-  void pt_event(int, int, long long) {}
-  void pt_retire(int) {}
 }
 
 void record_branches(int) {}
@@ -86,7 +86,51 @@ void record_l1d(int, int, int, int, int) {}
 void report_exec(int, int, int, int, int, int, int, int, int, int, int) {}
 void record_alloc(int, int, int, int, int, int, int, int, int) {}
 void record_fetch(int, int, int, int, long long, long long, long long, long long, int, int) {}
-void record_retirement(long long, long long, long long, long long, long long, int, int, int, int) {}
+/* pipetrace (--pipelog): each retired instruction's fetch/alloc/complete/retire
+ * cycles plus the stage events the +define+PIPETRACE hooks in core/exec/l1d
+ * post (pt_event, keyed by rob index: cleared at allocation, attached to the
+ * record when pt_retire names the slot record_retirement is about to retire).
+ * gen_html renders the log.  Only inside the --pipestart/--pipeend window of
+ * retired instructions. */
+static pipeline_logger *pl = nullptr;
+static uint64_t pipestart = 0, pipeend = ~0UL, pt_insns_retired = 0;
+namespace pt {
+  static std::list<std::pair<uint64_t, char>> ev[64];
+  static int cur = -1;
+}
+/* --bplog: one line per retired branch from l1i's bp_retire hook: pc, taken,
+ * mispredicted, the retired history it saw, the speculative history its fetch
+ * group's T1/T2 lookup used, the T1/T2 hits and indices (all hex) */
+static FILE *g_bplog = nullptr;
+extern "C" void bp_retire(int pc, int took, int fault, long long arch_hist, long long fetch_hist,
+			  int t1_hit, int t2_hit, int t1_idx, int t2_idx) {
+  if(g_bplog != nullptr) {
+    fprintf(g_bplog, "%x %d %d %llx %llx %d %d %x %x\n", pc, took, fault,
+	    static_cast<unsigned long long>(arch_hist), static_cast<unsigned long long>(fetch_hist),
+	    t1_hit, t2_hit, t1_idx, t2_idx);
+  }
+}
+extern "C" void pt_alloc(int rob_ptr) {
+  pt::ev[rob_ptr & 63].clear();
+}
+extern "C" void pt_event(int rob_ptr, int letter, long long cycle) {
+  if(pl != nullptr) {
+    pt::ev[rob_ptr & 63].emplace_back(static_cast<uint64_t>(cycle), static_cast<char>(letter));
+  }
+}
+extern "C" void pt_retire(int rob_ptr) {
+  pt::cur = rob_ptr & 63;
+}
+void record_retirement(long long pc, long long fetch_cycle, long long alloc_cycle, long long complete_cycle,
+		       long long retire_cycle, int faulted, int, int, int) {
+  if((pl != nullptr) and (pt_insns_retired >= pipestart) and (pt_insns_retired < pipeend)) {
+    static const std::list<std::pair<uint64_t, char>> no_events;
+    pl->append(pt_insns_retired, getAsmString(get_insn(pc, s), pc), pc, fetch_cycle, alloc_cycle, complete_cycle,
+	       retire_cycle, faulted, (pt::cur >= 0) ? pt::ev[pt::cur] : no_events);
+  }
+  pt::cur = -1;
+  ++pt_insns_retired;
+}
 
 int check_insn_bytes(long long pc, int data) {
   const uint32_t insn = get_insn(pc, s);
@@ -148,7 +192,7 @@ static void dump_regs(const state_t *st) {
 int main(int argc, char **argv) {
   namespace po = boost::program_options;
   bool enable_checker = true;
-  std::string binary;
+  std::string binary, pipelog, bplog;
   uint64_t max_cycle = 1UL << 34, max_icnt = 1UL << 40, mem_lat = 2, heartbeat = 1UL << 36;
   try {
     po::options_description desc("Options");
@@ -160,7 +204,11 @@ int main(int argc, char **argv) {
       ("maxicnt,m", po::value<uint64_t>(&max_icnt), "stop after this many retired instructions")
       ("mem_lat", po::value<uint64_t>(&mem_lat)->default_value(2), "memory latency (cycles per beat)")
       ("heartbeat,h", po::value<uint64_t>(&heartbeat), "print a line every this many retired instructions")
-      ("trace,t", po::bool_switch(&globals::trace_retirement), "print every retired instruction");
+      ("trace,t", po::bool_switch(&globals::trace_retirement), "print every retired instruction")
+      ("pipelog,p", po::value<std::string>(&pipelog), "pipeline trace log (render with gen_html)")
+      ("bplog", po::value<std::string>(&bplog), "per-retired-branch predictor history log")
+      ("pipestart", po::value<uint64_t>(&pipestart)->default_value(0), "first retired instruction to log")
+      ("pipeend", po::value<uint64_t>(&pipeend)->default_value(~0UL), "stop logging at this retired instruction");
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
     po::notify(vm);
@@ -172,6 +220,12 @@ int main(int argc, char **argv) {
   catch(po::error &e) {
     std::cerr << "command-line error : " << e.what() << "\n";
     return -1;
+  }
+  if(not bplog.empty()) {
+    g_bplog = fopen(bplog.c_str(), "w");
+  }
+  if(not pipelog.empty()) {
+    pl = new pipeline_logger(pipelog);
   }
 
   const std::unique_ptr<VerilatedContext> contextp{new VerilatedContext};
@@ -190,6 +244,7 @@ int main(int argc, char **argv) {
   std::unique_ptr<Vcore_l1d_l1i> tb(new Vcore_l1d_l1i);
   uint64_t insns_retired = 0, last_match_pc = 0, last_retire = 0, last_check = 0;
   uint64_t last_retired_pc = 0, n_checks = 0, n_branches = 0, n_mispredicts = 0;
+  std::map<uint32_t, uint64_t> mispredict_pcs;   /* mispredicts by branch pc */
   int64_t mem_reply_cycle = -1;
   bool incorrect = false, passed = false;
 
@@ -235,6 +290,7 @@ int main(int argc, char **argv) {
     }
     if(tb->branch_fault) {
       ++n_mispredicts;
+      ++mispredict_pcs[static_cast<uint32_t>(tb->branch_pc)];
     }
 
     /* the checker: the ISS must be at each retiring pc, then steps once */
@@ -396,12 +452,31 @@ int main(int argc, char **argv) {
     ++globals::cycle;
   }
   tb->final();
+  if(pl != nullptr) {
+    delete pl;   /* writes the log */
+    pl = nullptr;
+  }
+  if(g_bplog != nullptr) {
+    fclose(g_bplog);
+  }
   const double t = timestamp() - t0;
 
   std::cout << "instructions retired = " << insns_retired << ", cycles = " << globals::cycle
 	    << ", ipc = " << (globals::cycle ? static_cast<double>(insns_retired) / globals::cycle : 0.0) << "\n";
   std::cout << "branches = " << n_branches << ", mispredicts = " << n_mispredicts
 	    << ", checked = " << n_checks << "\n";
+  {
+    /* the most-mispredicted branches */
+    std::vector<std::pair<uint64_t, uint32_t>> v;
+    for(const auto &p : mispredict_pcs) {
+      v.emplace_back(p.second, p.first);
+    }
+    std::sort(v.rbegin(), v.rend());
+    for(size_t k = 0; k < v.size() and k < 8; k++) {
+      std::cout << "mispredicts at " << std::hex << v[k].second << std::dec << " : " << v[k].first
+		<< " " << getAsmString(get_insn(v[k].second, s), v[k].second) << "\n";
+    }
+  }
   std::cout << "simulation took " << t << " seconds, " << (insns_retired / t) << " insns per second\n";
   stopCapstone();
   delete s;
