@@ -6,6 +6,8 @@
 #define __LOAD_ELF_H__
 
 void load_elf(const char* fn, state_t *ms);
+void setup_user_stack(state_t *ms, const char *fn, uint32_t phdr, uint32_t phnum,
+		      uint32_t entry, uint32_t image_end);
 /* Walk a big-endian ELF32's PT_LOAD segments: f(vaddr, file bytes, filesz,
  * memsz) for each.  *entry = e_entry, *total = the sum of memsz (qemu's
  * load_elf return value).  False if the file is not a PowerPC ELF. */

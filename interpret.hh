@@ -66,6 +66,10 @@ public:
    * r3-r8, result in r3, CR0.SO set on error) so the same static ELF runs
    * under qemu-ppc for comparison */
   bool user_emu = false;
+  /* --user: the program break (brk) and the anonymous mmap2 bump pointer */
+  uint32_t brk_base = 0;
+  uint32_t brk_cur = 0;
+  uint32_t mmap_cur = 0x60000000;
 
   sparse_mem &mem;
   state_t(sparse_mem &m) : mem(m) {}

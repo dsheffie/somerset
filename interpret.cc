@@ -2,6 +2,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <string>
+#include <vector>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 #include "interpret.hh"
 #include "disassemble.hh"
@@ -141,12 +147,67 @@ static void halt_error(state_t *s, const char *why, uint32_t insn) {
   s->error_mode = true;
 }
 
-/* Linux ppc32 syscall numbers the freestanding tests use */
+/* --user: a guest NUL-terminated string */
+static std::string guest_str(state_t *s, uint32_t a) {
+  std::string r;
+  for(char c = static_cast<char>(s->mem.get<uint8_t>(a)); c != 0; c = static_cast<char>(s->mem.get<uint8_t>(++a))) {
+    r.push_back(c);
+  }
+  return r;
+}
+
+/* --user: host struct statx -> the guest's (big-endian, same layout) */
+static void put_statx(state_t *s, uint32_t a, const struct statx &x) {
+  for(uint32_t i = 0; i < 256; i++) {
+    s->mem.set<uint8_t>(a + i, 0);
+  }
+  st_mem<uint32_t>(s, a + 0, x.stx_mask);
+  st_mem<uint32_t>(s, a + 4, x.stx_blksize);
+  st_mem<uint64_t>(s, a + 8, x.stx_attributes);
+  st_mem<uint32_t>(s, a + 16, x.stx_nlink);
+  st_mem<uint32_t>(s, a + 20, x.stx_uid);
+  st_mem<uint32_t>(s, a + 24, x.stx_gid);
+  st_mem<uint16_t>(s, a + 28, x.stx_mode);
+  st_mem<uint64_t>(s, a + 32, x.stx_ino);
+  st_mem<uint64_t>(s, a + 40, x.stx_size);
+  st_mem<uint64_t>(s, a + 48, x.stx_blocks);
+  st_mem<uint64_t>(s, a + 56, x.stx_attributes_mask);
+  const struct statx_timestamp *ts[4] = {&x.stx_atime, &x.stx_btime, &x.stx_ctime, &x.stx_mtime};
+  for(uint32_t i = 0; i < 4; i++) {
+    st_mem<uint64_t>(s, a + 64 + 16 * i, static_cast<uint64_t>(ts[i]->tv_sec));
+    st_mem<uint32_t>(s, a + 72 + 16 * i, ts[i]->tv_nsec);
+  }
+  st_mem<uint32_t>(s, a + 128, x.stx_rdev_major);
+  st_mem<uint32_t>(s, a + 132, x.stx_rdev_minor);
+  st_mem<uint32_t>(s, a + 136, x.stx_dev_major);
+  st_mem<uint32_t>(s, a + 140, x.stx_dev_minor);
+}
+
+/* --user: the ppc32 open flags the host spells differently (O_DIRECTORY,
+ * O_NOFOLLOW, O_LARGEFILE, O_DIRECT); the low ones and O_CLOEXEC agree */
+static int host_open_flags(uint32_t f) {
+  int h = static_cast<int>(f & (03 | 0100 | 0200 | 0400 | 01000 | 02000 | 04000 | 010000 | 02000000));
+  if(f & 040000) {
+    h |= O_DIRECTORY;
+  }
+  if(f & 0100000) {
+    h |= O_NOFOLLOW;
+  }
+  return h;
+}
+
+/* --user: Linux ppc32 syscall emulation, enough for static glibc and gfortran
+ * programs (CFP95).  Number in r0, args in r3-r8, result in r3; an error
+ * returns the positive errno with CR0.SO set.  File descriptors are the
+ * host's (0-2 shared).  A 64-bit argument takes an aligned register pair. */
 static void emu_syscall(state_t *s) {
   const uint32_t num = s->gpr(0);
-  const uint32_t a0 = s->gpr(3), a1 = s->gpr(4), a2 = s->gpr(5);
-  uint32_t ret = 0;
-  bool err = false;
+  const uint32_t a0 = s->gpr(3), a1 = s->gpr(4), a2 = s->gpr(5), a3 = s->gpr(6);
+  const uint32_t a4 = s->gpr(7);
+  int64_t r = 0;   /* host-style: negative = -errno */
+  auto host = [](int64_t v) {
+    return (v < 0) ? -static_cast<int64_t>(errno) : v;
+  };
   switch(num)
     {
     case 1:     /* exit */
@@ -154,22 +215,121 @@ static void emu_syscall(state_t *s) {
       s->exit_code = static_cast<int32_t>(a0);
       s->brk = true;
       return;
-    case 4: {   /* write */
-      for(uint32_t i = 0; i < a2; i++) {
-	const char c = static_cast<char>(s->mem.get<uint8_t>(a1 + i));
-	fputc(c, (a0 == 2) ? stderr : stdout);
+    case 3: {   /* read */
+      std::vector<uint8_t> b(a2);
+      r = host(read(static_cast<int>(a0), b.data(), a2));
+      for(int64_t i = 0; i < r; i++) {
+	s->mem.set<uint8_t>(a1 + i, b[i]);
       }
-      fflush(stdout);
-      ret = a2;
       break;
     }
+    case 4: {   /* write */
+      std::vector<uint8_t> b(a2);
+      for(uint32_t i = 0; i < a2; i++) {
+	b[i] = s->mem.get<uint8_t>(a1 + i);
+      }
+      if(a0 == 1) {
+	fflush(stdout);
+      }
+      r = host(write(static_cast<int>(a0), b.data(), a2));
+      break;
+    }
+    case 6:     /* close */
+      r = (a0 <= 2) ? 0 : host(close(static_cast<int>(a0)));
+      break;
+    case 286:   /* openat */
+      r = host(openat(static_cast<int32_t>(a0) == -100 ? AT_FDCWD : static_cast<int>(a0),
+		      guest_str(s, a1).c_str(), host_open_flags(a2), a3));
+      break;
+    case 140: { /* _llseek(fd, hi, lo, *result, whence) */
+      const off_t off = static_cast<off_t>((static_cast<uint64_t>(a1) << 32) | a2);
+      r = host(lseek(static_cast<int>(a0), off, static_cast<int>(a4)));
+      if(r >= 0) {
+	st_mem<uint64_t>(s, a3, static_cast<uint64_t>(r));
+	r = 0;
+      }
+      break;
+    }
+    case 194:   /* ftruncate64(fd, pad, hi, lo) */
+      r = host(ftruncate(static_cast<int>(a0), static_cast<off_t>((static_cast<uint64_t>(a2) << 32) | a3)));
+      break;
+    case 383: { /* statx(dirfd, path, flags, mask, *buf) */
+      struct statx x;
+      r = host(statx(static_cast<int32_t>(a0) == -100 ? AT_FDCWD : static_cast<int>(a0),
+		     guest_str(s, a1).c_str(), static_cast<int>(a2), a3, &x));
+      if(r == 0) {
+	put_statx(s, a4, x);
+      }
+      break;
+    }
+    case 54:    /* ioctl: no terminals here */
+      r = -ENOTTY;
+      break;
+    case 296:   /* readlinkat (/proc/self/exe for gfortran's backtrace) */
+      r = -ENOENT;
+      break;
+    case 45:    /* brk: grow or shrink, never below the image */
+      if(a0 >= s->brk_base) {
+	for(uint32_t p = s->brk_cur; p < a0; p++) {
+	  s->mem.set<uint8_t>(p, 0);
+	}
+	s->brk_cur = a0;
+      }
+      r = s->brk_cur;
+      break;
+    case 192: { /* mmap2: anonymous only, a bump allocator */
+      if(static_cast<int32_t>(a4) != -1) {
+	r = -ENODEV;
+	break;
+      }
+      const uint32_t len = (a1 + 4095) & ~4095u;
+      const uint32_t at = (a3 & 0x10) ? a0 : s->mmap_cur;   /* MAP_FIXED */
+      for(uint32_t i = 0; i < len; i++) {
+	s->mem.set<uint8_t>(at + i, 0);
+      }
+      if(not (a3 & 0x10)) {
+	s->mmap_cur += len;
+      }
+      r = at;
+      break;
+    }
+    case 91:    /* munmap */
+    case 125:   /* mprotect */
+    case 300:   /* set_robust_list */
+      r = 0;
+      break;
+    case 232:   /* set_tid_address */
+      r = 1000;
+      break;
+    case 173:   /* rt_sigaction: no handlers; the old action reads as default */
+      if(a2 != 0) {
+	for(uint32_t i = 0; i < 20; i++) {
+	  s->mem.set<uint8_t>(a2 + i, 0);
+	}
+      }
+      r = 0;
+      break;
+    case 174:   /* rt_sigprocmask */
+      r = 0;
+      break;
+    case 190:   /* ugetrlimit: unlimited, an 8MB stack */
+      st_mem<uint32_t>(s, a1, (a0 == 3) ? (8u << 20) : ~0u);
+      st_mem<uint32_t>(s, a1 + 4, ~0u);
+      r = 0;
+      break;
+    case 359:   /* getrandom: deterministic bytes */
+      for(uint32_t i = 0; i < a1; i++) {
+	s->mem.set<uint8_t>(a0 + i, static_cast<uint8_t>(0xa5 ^ (i * 13)));
+      }
+      r = a1;
+      break;
     default:
       fprintf(stderr, "ISS: unimplemented syscall %u at pc 0x%x\n", num, s->pc);
-      ret = 38;   /* ENOSYS */
-      err = true;
+      r = -ENOSYS;
       break;
     }
-  s->gpr(3) = ret;
+  const bool err = (r < 0) and (r > -4096);
+  s->gpr(3) = err ? static_cast<uint32_t>(-r) : static_cast<uint32_t>(r);
   /* CR0.SO is the error flag; the kernel leaves the rest of CR0 alone */
   set_crf(s, 0, err ? (get_crf(s, 0) | 1) : (get_crf(s, 0) & ~1u));
 }

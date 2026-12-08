@@ -16,6 +16,7 @@
 
 #include "helper.hh"
 #include "interpret.hh"
+#include "loadelf.hh"
 #include "globals.hh"
 
 #ifdef __APPLE__
@@ -169,9 +170,84 @@ void load_elf(const char* fn, state_t *ms) {
     }
     
   }
+  /* --user: the Linux ppc32 process entry state static glibc expects */
+  if(ms->user_emu) {
+    uint32_t phdr = 0;
+    ph32 = reinterpret_cast<Elf32_Phdr*>(buf + e_phoff);
+    for(int32_t i = 0; i < e_phnum; i++) {
+      if(bswap_(ph32[i].p_type) == PT_LOAD and bswap_(ph32[i].p_offset) == 0) {
+	phdr = bswap_(ph32[i].p_vaddr) + e_phoff;
+      }
+    }
+    setup_user_stack(ms, fn, phdr, e_phnum, bswap_(eh32->e_entry), hiaddr);
+  }
   /* again, stolen from QEMU */
   munmap(buf, s.st_size);
   //exit(-1);
+}
+
+/* the initial stack of a Linux ppc32 process: argc, argv, envp, then the aux
+ * vector (as the kernel's create_elf_tables: AT_IGNOREPPC pairs and the cache
+ * block sizes first), and r1 pointing at argc.  The kernel also passes argc /
+ * argv / envp / auxv in r3-r6.  The break starts at the page above the image. */
+void setup_user_stack(state_t *ms, const char *fn, uint32_t phdr, uint32_t phnum,
+		      uint32_t entry, uint32_t image_end) {
+  sparse_mem &mem = ms->mem;
+  const uint32_t top = 0xbf000000u;
+  uint32_t sp = top;
+  auto put_bytes = [&](const void *p, uint32_t n) {
+    sp -= n;
+    for(uint32_t i = 0; i < n; i++) {
+      mem.set<uint8_t>(sp + i, static_cast<const uint8_t *>(p)[i]);
+    }
+    return sp;
+  };
+  const char *base = strrchr(fn, '/');
+  base = base ? (base + 1) : fn;
+  const uint32_t argv0 = put_bytes(base, strlen(base) + 1);
+  const uint32_t platform = put_bytes("ppc", 4);
+  uint8_t rnd[16];
+  for(uint32_t i = 0; i < 16; i++) {
+    rnd[i] = static_cast<uint8_t>(0x5a ^ (i * 37));
+  }
+  const uint32_t random = put_bytes(rnd, 16);
+  const uint32_t aux[][2] = {
+    {22, 22}, {22, 22},		/* AT_IGNOREPPC x2 */
+    {19, DCBZ_BLOCK}, {20, DCBZ_BLOCK}, {21, 0},	/* AT_{D,I,U}CACHEBSIZE */
+    {16, 0x80000000u | 0x08000000u | 0x04000000u},	/* AT_HWCAP: 32-bit, FPU, MMU */
+    {6, 4096}, {17, 100},		/* AT_PAGESZ, AT_CLKTCK */
+    {3, phdr}, {4, 32}, {5, phnum},	/* AT_PHDR, AT_PHENT, AT_PHNUM */
+    {7, 0}, {8, 0}, {9, entry},	/* AT_BASE, AT_FLAGS, AT_ENTRY */
+    {11, 1000}, {12, 1000}, {13, 1000}, {14, 1000}, {23, 0},	/* uid euid gid egid secure */
+    {25, random}, {15, platform}, {31, argv0},	/* AT_RANDOM, AT_PLATFORM, AT_EXECFN */
+    {0, 0}
+  };
+  const uint32_t n_aux = sizeof(aux) / sizeof(aux[0]);
+  /* argc, argv[0], NULL, envp NULL, auxv: 16-byte aligned at argc */
+  const uint32_t words = 4 + 2 * n_aux;
+  sp = (sp - 4 * words) & ~15u;
+  const uint32_t argc_at = sp;
+  uint32_t w = sp;
+  auto put_word = [&](uint32_t v) {
+    mem.set<uint32_t>(w, bswap_(v));
+    w += 4;
+  };
+  put_word(1);
+  put_word(argv0);
+  put_word(0);
+  put_word(0);
+  for(uint32_t i = 0; i < n_aux; i++) {
+    put_word(aux[i][0]);
+    put_word(aux[i][1]);
+  }
+  ms->gpr(1) = argc_at;
+  ms->gpr(3) = 1;
+  ms->gpr(4) = argc_at + 4;
+  ms->gpr(5) = argc_at + 12;
+  ms->gpr(6) = argc_at + 16;
+  ms->gpr(7) = 0;
+  ms->brk_base = (image_end + 4095) & ~4095u;
+  ms->brk_cur = ms->brk_base;
 }
 
 
