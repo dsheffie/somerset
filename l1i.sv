@@ -46,6 +46,11 @@ module l1i(clk,
 	   retire_reg_ptr,
 	   retire_reg_data,
 	   retire_reg_valid,
+	   retire_reg_two_ptr,
+	   retire_reg_two_data,
+	   retire_reg_two_valid,
+	   retire_op,
+	   retire_two_op,
 	   branch_pc_valid,
 	   branch_pc,
 	   branch_target,
@@ -141,6 +146,13 @@ module l1i(clk,
    input logic [`LG_PRF_ENTRIES-1:0] retire_reg_ptr;
    input logic [`M_WIDTH-1:0]	retire_reg_data;
    input logic 			retire_reg_valid;
+   /* the second retire port and both retiring opcodes: the committed CTR and
+    * the mtctr values for the speculative CTR (r_ctr_spec) */
+   input logic [`LG_PRF_ENTRIES-1:0] retire_reg_two_ptr;
+   input logic [`M_WIDTH-1:0]	retire_reg_two_data;
+   input logic 			retire_reg_two_valid;
+   input logic [8:0] 		retire_op;
+   input logic [8:0] 		retire_two_op;
 
    input logic 			branch_pc_valid;
    input logic [`M_WIDTH-1:0] 		branch_pc;
@@ -230,7 +242,21 @@ module l1i(clk,
    logic 				  t_bpu_alloc;
    /* per-slot predicted direction: the bimodal/gshare counter MSBs, with the tagged
     * table's slot overridden on a hit */
-   logic [3:0] 				  t_pred_vec;
+   logic [3:0] 				  t_pred_vec, t_pred_fin;
+   /* speculative CTR for bdnz / bdz (predecode 2).  On the fetched path:
+    * r_ctr_spec is CTR before the next fetched insn when r_ctr_ok; after an mtctr
+    * is fetched it is -k (k = CTR-decrementing branches fetched since), and the
+    * mtctr's value V arrives at its retirement (r_ctr_spec = V - k) if it is
+    * still the latest fetched one (r_mtctr_pend = mtctrs fetched, not retired).
+    * A restart reloads the committed CTR (r_ctr_arch): this core restarts from
+    * the ROB head, so everything older has retired. */
+   logic 				  t_ctr_is1;
+   logic [31:0] 			  t_ctr_w;
+   logic [`M_WIDTH-1:0] 		  r_ctr_spec, n_ctr_spec, r_ctr_arch, n_ctr_arch;
+   logic 				  r_ctr_ok, n_ctr_ok;
+   logic [2:0] 				  r_mtctr_pend, n_mtctr_pend;
+   wire 				  w_ctr_eq1 = (r_ctr_spec == `M_WIDTH'(1));
+   wire 				  w_ctr_eq2 = (r_ctr_spec == `M_WIDTH'(2));
    /* tagged table entry: [16] valid, [15:7] tag, [6:5] slot, [4:2] 3b ctr, [1:0] useful */
    localparam T1_W = 1 + `TAGE_TAG_W + 2 + 3 + 2;
    localparam N_T1 = 1 << `LG_TAGE_SZ;
@@ -346,6 +372,18 @@ function logic [31:0] select_cl32(logic [L1I_CL_LEN_BITS-1:0] cl, logic[LG_WORDS
    return w32;
 endfunction
 
+/* predecode 1 (bc) and 2 (bdnz / bdz) are the conditional relative branches */
+function logic is_cond_pd(logic [3:0] pd);
+   is_cond_pd = (pd == 4'd1) | (pd == 4'd2);
+endfunction
+/* a bc / bclr that decrements CTR (BO[2] = 0, insn bit 23) */
+function logic is_dec_bc(logic [31:0] w);
+   is_dec_bc = !w[23] & ((w[31:26] == 6'd16) | ((w[31:26] == 6'd19) & (w[10:1] == 10'd16)));
+endfunction
+/* mtspr CTR (spr 9: insn[20:16] = 9, insn[15:11] = 0) */
+function logic is_mtctr(logic [31:0] w);
+   is_mtctr = (w[31:26] == 6'd31) & (w[10:1] == 10'd467) & (w[20:11] == 10'b01001_00000);
+endfunction
 function logic [3:0] select_pd(logic [15:0] cl, logic[LG_WORDS_PER_CL-1:0] pos);
    logic [3:0] j;
    case(pos)
@@ -437,6 +475,9 @@ endfunction
    logic 		  r_fline_complete, n_fline_complete;
    logic 		  t_take_br, t_is_cflow;
    logic 		  t_update_spec_hist;
+   /* the second insn of a sequential pair is a branch: only a predicted-not-taken
+    * conditional can be (t_first_branch >= 2), so it shifts a 0 into the history */
+   logic 		  t_update_spec_hist2;
    
    logic [31:0] 	  t_insn_data, t_insn_data2;
    logic [`M_WIDTH-1:0]   t_simm;
@@ -937,22 +978,22 @@ endfunction
 
 	/* the 2-bit counter for the instruction actually being fetched */
 	/* only the MSB (the direction) is consumed; the LSB stays the bimodal's */
-	t_pht_out = (t_insn_idx == 2'd0) ? {t_pred_vec[0], r_pht_out_vec[0]} :
-		    (t_insn_idx == 2'd1) ? {t_pred_vec[1], r_pht_out_vec[2]} :
-		    (t_insn_idx == 2'd2) ? {t_pred_vec[2], r_pht_out_vec[4]} :
-		    {t_pred_vec[3], r_pht_out_vec[6]};
+	t_pht_out = (t_insn_idx == 2'd0) ? {t_pred_fin[0], r_pht_out_vec[0]} :
+		    (t_insn_idx == 2'd1) ? {t_pred_fin[1], r_pht_out_vec[2]} :
+		    (t_insn_idx == 2'd2) ? {t_pred_fin[2], r_pht_out_vec[4]} :
+		    {t_pred_fin[3], r_pht_out_vec[6]};
 
 	/* Predicted-TAKEN per slot: a conditional branch (pd==1) predicted not-taken
 	 * does NOT end the fetch group, and neither does a non-branch.  This is the
 	 * whole point -- the old marker used (pd != 0), so ~7-8% of instructions
 	 * (not-taken conditional branches) truncated a group for no reason. */
-	t_tcb0 = ~((((select_pd(t_jump_out, 'd0) == 4'd1) & ~t_pred_vec[0]) |
+	t_tcb0 = ~((((is_cond_pd(select_pd(t_jump_out, 'd0))) & ~t_pred_fin[0]) |
 		    (select_pd(t_jump_out, 'd0) == 4'd0)));
-	t_tcb1 = ~((((select_pd(t_jump_out, 'd1) == 4'd1) & ~t_pred_vec[1]) |
+	t_tcb1 = ~((((is_cond_pd(select_pd(t_jump_out, 'd1))) & ~t_pred_fin[1]) |
 		    (select_pd(t_jump_out, 'd1) == 4'd0)));
-	t_tcb2 = ~((((select_pd(t_jump_out, 'd2) == 4'd1) & ~t_pred_vec[2]) |
+	t_tcb2 = ~((((is_cond_pd(select_pd(t_jump_out, 'd2))) & ~t_pred_fin[2]) |
 		    (select_pd(t_jump_out, 'd2) == 4'd0)));
-	t_tcb3 = ~((((select_pd(t_jump_out, 'd3) == 4'd1) & ~t_pred_vec[3]) |
+	t_tcb3 = ~((((is_cond_pd(select_pd(t_jump_out, 'd3))) & ~t_pred_fin[3]) |
 		    (select_pd(t_jump_out, 'd3) == 4'd0)));
 
 	t_spec_branch_marker = ({1'b1, t_tcb3, t_tcb2, t_tcb1, t_tcb0} >> t_insn_idx);
@@ -1007,6 +1048,7 @@ endfunction
 	t_is_cflow = 1'b0;
 	t_gb_take1 = 1'b0;
 	t_update_spec_hist = 1'b0;
+	t_update_spec_hist2 = 1'b0;
 	t_is_call = 1'b0;
 	t_is_ret = 1'b0;
 	t_init_pht = 1'b0;
@@ -1154,7 +1196,7 @@ endfunction
 			 n_pc = r_cache_pc + t_simm;
 			 n_req = 1'b0;
 		      end
-		    else if(t_pd == 4'd1 && t_pht_out[1])
+		    else if(is_cond_pd(t_pd) && t_pht_out[1])
 		      begin
 			 t_is_cflow = 1'b1;
 			 t_take_br = 1'b1;
@@ -1211,6 +1253,8 @@ endfunction
 			      /* two sequential insns (no predicted-taken cflow among them);
 			       * idx <= 2 here since the 16B line end bounds t_first_branch */
 			      t_push_insn2 = 1'b1;
+			      /* one history bit per branch, as retirement shifts them */
+			      t_update_spec_hist2 = (select_pd(t_jump_out, t_insn_idx + 2'd1) != 4'd0);
 			      n_cache_pc = r_cache_pc + 'd8;
 			      t_cache_tag = N_TAG_BITS'(n_cache_pc[(`M_WIDTH-1):TAG_LSB]);
 			      n_pc = r_cache_pc + 'd12;
@@ -1497,6 +1541,33 @@ endfunction
    
    compute_pht_idx cpi0 (.pc(n_cache_pc), .idx(n_pht_idx));
 
+   /* the prediction the fetch steering uses: the PHT / TAGE vector, with bdnz /
+    * bdz (predecode 2) from the speculative CTR when it is known.  The CTR a slot
+    * sees is r_ctr_spec, less one for a bdnz / bdz ahead of it in the same fetch
+    * group (the head slot and the next).  bdnz is taken unless CTR is 1, bdz
+    * only when it is (BO[1], insn bit 22).  A bdnzt-style op ahead in the group,
+    * or an mtctr, is not counted here: at worst a mispredict. */
+   /* (the line and slot from their sources, not the fetch block's t_jump_out /
+    * t_array_out / t_insn_idx: that block consumes t_pred_fin) */
+   wire [15:0] w_ctr_jump = w_hit1 ? r_jump_out1 : r_jump_out0;
+   wire [LG_WORDS_PER_CL-1:0] w_ctr_idx = r_cache_pc[WORD_STOP-1:WORD_START];
+   always_comb
+     begin
+	t_pred_fin = t_pred_vec;
+	t_ctr_is1 = 1'b0;
+	t_ctr_w = 'd0;
+	for(integer k = 0; k < 4; k = k + 1)
+	  begin
+	     if(r_ctr_ok && (select_pd(w_ctr_jump, 2'(k)) == 4'd2))
+	       begin
+		  t_ctr_is1 = ((2'(k) == (w_ctr_idx + 2'd1)) && (select_pd(w_ctr_jump, w_ctr_idx) == 4'd2)) ?
+			      w_ctr_eq2 : w_ctr_eq1;
+		  t_ctr_w = select_cl32(w_hit1 ? r_array_out1 : r_array_out0, 2'(k));
+		  t_pred_fin[k] = t_ctr_w[22] ? t_ctr_is1 : !t_ctr_is1;
+	       end
+	  end
+     end // always_comb
+
    always_comb
      begin
 	t_pred_vec = {r_pht_out_vec[7], r_pht_out_vec[5], r_pht_out_vec[3], r_pht_out_vec[1]};
@@ -1734,6 +1805,33 @@ endfunction
 	     r_bpu_t2_ent[r_bpu_idx] <= r_t2_out;
 	  end
      end
+
+`ifdef VERILATOR
+   /* sim-only predictor check (top.cc --bplog): the speculative history each fetch
+    * group's T1/T2 lookup used, kept per BPU entry, and at every branch retirement
+    * logged beside the retired (true) history that branch saw */
+   import "DPI-C" function void bp_retire(input int pc, input int took, input int fault,
+					   input longint arch_hist, input longint fetch_hist,
+					   input int t1_hit, input int t2_hit,
+					   input int t1_idx, input int t2_idx);
+   logic [`GBL_HIST_LEN-1:0] r_t1_hist;
+   logic [`GBL_HIST_LEN-1:0] r_bpu_hist[N_BPU_TBL-1:0];
+   always_ff@(posedge clk)
+     begin
+	r_t1_hist <= r_spec_gbl_hist;
+	if(t_bpu_alloc)
+	  begin
+	     r_bpu_hist[r_bpu_idx] <= r_t1_hist;
+	  end
+	if(!reset && branch_pc_valid)
+	  begin
+	     bp_retire(branch_pc[31:0], {31'd0, took_branch}, {31'd0, branch_fault},
+		       64'(r_arch_gbl_hist), 64'(r_bpu_hist[branch_bpu_idx]),
+		       {31'd0, r_bpu_t1_hit[branch_bpu_idx]}, {31'd0, r_bpu_t2_hit[branch_bpu_idx]},
+		       32'(r_bpu_t1_idx[branch_bpu_idx]), 32'(r_bpu_t2_idx[branch_bpu_idx]));
+	  end
+     end // always_ff
+`endif
 
    always_ff@(posedge clk)
      begin
@@ -2088,6 +2186,74 @@ endfunction
 	  end
      end
 
+   /* the speculative CTR (see r_ctr_spec) */
+   localparam AR_CTR = 44;
+   wire w_ctr_ret1 = retire_reg_valid && (retire_reg_ptr == `LG_PRF_ENTRIES'(AR_CTR));
+   wire w_ctr_ret2 = retire_reg_two_valid && (retire_reg_two_ptr == `LG_PRF_ENTRIES'(AR_CTR));
+   wire w_mtctr_ret1 = w_ctr_ret1 && (retire_op == 9'(S_OR));
+   wire w_mtctr_ret2 = w_ctr_ret2 && (retire_two_op == 9'(S_OR));
+   wire [2:0] w_mtctr_nret = {2'd0, w_mtctr_ret1} + {2'd0, w_mtctr_ret2};
+   wire w_push_h = t_push_insn | t_push_insn2;
+   always_comb
+     begin
+	n_ctr_arch = w_ctr_ret2 ? retire_reg_two_data : w_ctr_ret1 ? retire_reg_data : r_ctr_arch;
+	n_ctr_spec = r_ctr_spec;
+	n_ctr_ok = r_ctr_ok;
+	n_mtctr_pend = r_mtctr_pend - w_mtctr_nret;
+	/* the latest fetched mtctr retires: CTR = its value less the decrements
+	 * fetched since */
+	if((w_mtctr_nret != 3'd0) && (r_mtctr_pend == w_mtctr_nret))
+	  begin
+	     n_ctr_spec = r_ctr_spec + (w_mtctr_ret2 ? retire_reg_two_data : retire_reg_data);
+	     n_ctr_ok = 1'b1;
+	  end
+	/* this cycle's fetched insns, in order: the head slot, then the next */
+	if(w_push_h && is_mtctr(t_insn_data))
+	  begin
+	     n_ctr_spec = 'd0;
+	     n_ctr_ok = 1'b0;
+	     n_mtctr_pend = n_mtctr_pend + 3'd1;
+	  end
+	if(w_push_h && is_dec_bc(t_insn_data))
+	  begin
+	     n_ctr_spec = n_ctr_spec - 'd1;
+	  end
+	if(t_push_insn2 && is_mtctr(t_insn_data2))
+	  begin
+	     n_ctr_spec = 'd0;
+	     n_ctr_ok = 1'b0;
+	     n_mtctr_pend = n_mtctr_pend + 3'd1;
+	  end
+	if(t_push_insn2 && is_dec_bc(t_insn_data2))
+	  begin
+	     n_ctr_spec = n_ctr_spec - 'd1;
+	  end
+	if(n_restart_ack)
+	  begin
+	     n_ctr_spec = n_ctr_arch;
+	     n_ctr_ok = 1'b1;
+	     n_mtctr_pend = 3'd0;
+	  end
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_ctr_spec <= 'd0;
+	     r_ctr_arch <= 'd0;
+	     r_ctr_ok <= 1'b0;
+	     r_mtctr_pend <= 3'd0;
+	  end
+	else
+	  begin
+	     r_ctr_spec <= n_ctr_spec;
+	     r_ctr_arch <= n_ctr_arch;
+	     r_ctr_ok <= n_ctr_ok;
+	     r_mtctr_pend <= n_mtctr_pend;
+	  end
+     end // always_ff@ (posedge clk)
+
    always_comb
      begin
 	n_spec_gbl_hist = r_spec_gbl_hist;
@@ -2095,9 +2261,16 @@ endfunction
 	  begin
 	     n_spec_gbl_hist = n_arch_gbl_hist;
 	  end
-	else if(t_update_spec_hist)
+	else
 	  begin
-	     n_spec_gbl_hist = {r_spec_gbl_hist[`GBL_HIST_LEN-2:0], t_take_br | t_gb_take1};
+	     if(t_update_spec_hist)
+	       begin
+		  n_spec_gbl_hist = {n_spec_gbl_hist[`GBL_HIST_LEN-2:0], t_take_br | t_gb_take1};
+	       end
+	     if(t_update_spec_hist2)
+	       begin
+		  n_spec_gbl_hist = {n_spec_gbl_hist[`GBL_HIST_LEN-2:0], 1'b0};
+	       end
 	  end
      end // always_comb
 

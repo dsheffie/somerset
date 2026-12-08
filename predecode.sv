@@ -7,6 +7,8 @@
  *      targets, conditional bclr/bcctr): fetch runs on sequentially and a taken
  *      one restarts from exec
  *   1  conditional bc (relative): the PHT predicts it
+ *   2  bdnz / bdz (relative bc that tests only CTR): l1i.sv predicts it from
+ *      its speculative CTR when that is known, else as 1
  *   4  bcctr, always: indirect, target from the BTB / ITT
  *   5  bl: direct, target pc + LI, pushes the return stack
  *   6  bcctrl / bclrl, always: an indirect call
@@ -37,7 +39,7 @@ module predecode(insn_, pd);
 	  end
 	else if((opcd == 6'd16) && !aa)
 	  begin
-	     pd = w_always ? 4'd10 : 4'd1;
+	     pd = w_always ? 4'd10 : (bo[4] & !bo[2]) ? 4'd2 : 4'd1;
 	  end
 	else if((opcd == 6'd19) && w_always)
 	  begin
