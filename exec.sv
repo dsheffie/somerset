@@ -45,6 +45,8 @@ module exec(clk,
 	    uq_push_two,
 	    complete_bundle_1,
 	    complete_valid_1,
+	    ea_complete_valid,
+	    ea_complete_ptr,
 	    complete_bundle_2,
 	    complete_valid_2,
 	    mem_req,
@@ -136,6 +138,11 @@ module exec(clk,
    
    output 	complete_t complete_bundle_1;
    output logic complete_valid_1;
+   /* the int half of a store with update (uop.ea_upd) has written rA: the ROB
+    * entry's second completion (core.sv r_rob_ea_complete); the store half
+    * completes it through the l1d's ack */
+   output logic ea_complete_valid;
+   output logic [`LG_ROB_ENTRIES-1:0] ea_complete_ptr;
    output 	complete_t complete_bundle_2;
    output logic complete_valid_2;
 
@@ -661,16 +668,50 @@ module exec(clk,
    
    always_ff@(posedge clk)
      begin
+	ea_complete_ptr <= int_uop.rob_ptr;
+     end
+
+   /* a store with update (ea_upd) goes into both queues.  Its mem copy is a
+    * plain store (no dst: the ack completes the ROB entry); its int copy is
+    * rA = rA + (rB | d), not waiting on the store data (srcB) */
+   function automatic uop_t mem_copy(input uop_t u);
+      begin
+	 mem_copy = u;
+	 if(u.ea_upd)
+	   begin
+	      mem_copy.dst_valid = 1'b0;
+	      mem_copy.is_int = 1'b0;
+	      mem_copy.ea_upd = 1'b0;
+	   end
+      end
+   endfunction // mem_copy
+   function automatic uop_t int_copy(input uop_t u);
+      begin
+	 int_copy = u;
+	 if(u.ea_upd)
+	   begin
+	      int_copy.op = S_ADD;
+	      int_copy.srcB = u.srcC;
+	      int_copy.srcB_valid = u.srcC_valid;
+	      int_copy.srcC_valid = 1'b0;
+	      int_copy.is_mem = 1'b0;
+	      int_copy.is_store = 1'b0;
+	   end
+      end
+   endfunction // int_copy
+
+   always_ff@(posedge clk)
+     begin
 	if(t_push_two_mem)
 	  begin
 	     //$display("cycle %d : pushing mem ops for rob slots %d & %d", r_cycle, uq_uop_two.rob_ptr, uq_uop.rob_ptr);
-	     r_mem_uq[r_mem_uq_next_tail_ptr[`LG_MEM_UQ_ENTRIES-1:0]] <= uq_uop_two;
-	     r_mem_uq[r_mem_uq_tail_ptr[`LG_MEM_UQ_ENTRIES-1:0]] <= uq_uop;
+	     r_mem_uq[r_mem_uq_next_tail_ptr[`LG_MEM_UQ_ENTRIES-1:0]] <= mem_copy(uq_uop_two);
+	     r_mem_uq[r_mem_uq_tail_ptr[`LG_MEM_UQ_ENTRIES-1:0]] <= mem_copy(uq_uop);
 	  end
 	else if(t_push_one_mem)
 	  begin
 	     //$display("cycle %d : pushing mem ops for rob slots %d", r_cycle, uq_uop.rob_ptr);
-	     r_mem_uq[r_mem_uq_tail_ptr[`LG_MEM_UQ_ENTRIES-1:0]] <= uq_uop.is_mem ? uq_uop : uq_uop_two;
+	     r_mem_uq[r_mem_uq_tail_ptr[`LG_MEM_UQ_ENTRIES-1:0]] <= mem_copy(uq_uop.is_mem ? uq_uop : uq_uop_two);
 	  end	
      end // always_ff@ (posedge clk)
 
@@ -734,8 +775,8 @@ module exec(clk,
 	t_uq_odd_waddr = r_uq_tail_ptr[0] ? r_uq_tail_ptr[`LG_UQ_ENTRIES-1:1] : r_uq_next_tail_ptr[`LG_UQ_ENTRIES-1:1];
 	t_uq_even_we = t_push_two_int | (t_push_one_int & !r_uq_tail_ptr[0]);
 	t_uq_odd_we = t_push_two_int | (t_push_one_int & r_uq_tail_ptr[0]);
-	t_uq_even_wdata = ((t_push_two_int & r_uq_tail_ptr[0]) | (t_push_one_int & !uq_uop.is_int)) ? uq_uop_two : uq_uop;
-	t_uq_odd_wdata = ((t_push_two_int & !r_uq_tail_ptr[0]) | (t_push_one_int & !uq_uop.is_int)) ? uq_uop_two : uq_uop;
+	t_uq_even_wdata = int_copy(((t_push_two_int & r_uq_tail_ptr[0]) | (t_push_one_int & !uq_uop.is_int)) ? uq_uop_two : uq_uop);
+	t_uq_odd_wdata = int_copy(((t_push_two_int & !r_uq_tail_ptr[0]) | (t_push_one_int & !uq_uop.is_int)) ? uq_uop_two : uq_uop);
      end // always_comb
 
    always_ff@(posedge clk)
@@ -3665,10 +3706,12 @@ module exec(clk,
 	if(reset)
 	  begin
 	     complete_valid_1 <= 1'b0;
+	     ea_complete_valid <= 1'b0;
 	  end
 	else
 	  begin
-	     complete_valid_1 <= r_start_int && t_alu_valid || t_mul_complete || t_div_complete;
+	     complete_valid_1 <= r_start_int && t_alu_valid && !int_uop.ea_upd || t_mul_complete || t_div_complete;
+	     ea_complete_valid <= r_start_int && int_uop.ea_upd && !ds_done;
 	  end
      end // always_ff@ (posedge clk)
 

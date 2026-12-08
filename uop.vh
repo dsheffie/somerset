@@ -392,6 +392,9 @@ typedef struct packed {
    logic 		       is_br;
    logic 		       is_mem;
    logic 		       is_store;
+   logic 		       ea_upd;     /* store with update: one ROB entry, dispatched to the
+					    * mem queue (the store) and the int queue (rA = EA,
+					    * exec.sv int_copy); retire waits for both halves */
    logic 		       is_cache;   /* MIPS CACHE op (serializing flush) */
    cache_act_t 	       cache_act;  /* the CACHE op's retire-time action (machine.vh) */
    logic 		       is_fp;   /* compute FP op (routes to the FP issue queue) */

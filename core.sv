@@ -593,6 +593,11 @@ module core(clk,
    
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_complete;
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_sd_complete;
+   /* a store with update (uop.ea_upd) also waits for its int half to write rA
+    * (exec.sv ea_complete_*) */
+   logic [N_ROB_ENTRIES-1:0] 		  r_rob_ea_complete;
+   logic 				  t_ea_complete_valid;
+   logic [`LG_ROB_ENTRIES-1:0] 		  t_ea_complete_ptr;
    /* TSO load->load against DMA.  A load younger than an uncached one (a driver's
     * status poll, which issues only at the head) runs first; if a DMA snoop then
     * completes on its line, the older load can see the device's "done" while the
@@ -2040,9 +2045,11 @@ module core(clk,
    wire w_rob_empty = (r_rob_head_ptr == r_rob_tail_ptr);
 
    wire w_rob_head_complete = r_rob_sd_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] &
+	r_rob_ea_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 	r_rob_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
    
    wire	w_rob_next_head_complete = r_rob_sd_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
+	r_rob_ea_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 	r_rob_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
    
 								      
@@ -3240,6 +3247,7 @@ module core(clk,
 	  begin
 	     r_rob_complete <= 'd0;
 	     r_rob_sd_complete <= 'd0;
+	     r_rob_ea_complete <= 'd0;
 	     r_rob_is_mem <= 'd0;
 	  end
 	else
@@ -3256,12 +3264,14 @@ module core(clk,
 		   * (applu jacld_ wedge), or to an op that completes -> wrong store data. */
 		  /* a store waits for its data */
 		  r_rob_sd_complete[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop.is_mem & (t_uop.srcB_valid | (t_uop.fp_srcB_valid & t_uop.is_store)));
+		  r_rob_ea_complete[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !t_uop.ea_upd;
 	       end
 	     if(t_alloc_two)
 	       begin
 		  r_rob_is_mem[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.is_mem;
 		  r_rob_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_fold_uop2;
 		  r_rob_sd_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !(t_uop2.is_mem & (t_uop2.srcB_valid | (t_uop2.fp_srcB_valid & t_uop2.is_store)));
+		  r_rob_ea_complete[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= !t_uop2.ea_upd;
 	       end
 	     if(t_complete_valid_1)
 	       begin
@@ -3282,6 +3292,10 @@ module core(clk,
 	     if(t_core_store_data_ptr_valid)
 	       begin
 		  r_rob_sd_complete[t_core_store_data_ptr] <= 1'b1;
+	       end
+	     if(t_ea_complete_valid)
+	       begin
+		  r_rob_ea_complete[t_ea_complete_ptr] <= 1'b1;
 	       end
 	  end
      end // always_ff@ (posedge clk)
@@ -3738,9 +3752,11 @@ module core(clk,
 	  rob_merge(r_mrob_even[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:1]], r_rob_even[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:1]]);
 	
 	t_rob_head_complete = r_rob_sd_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] &
+			      r_rob_ea_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 			      r_rob_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
 	
 	t_rob_next_head_complete = r_rob_sd_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
+				   r_rob_ea_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 				   r_rob_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
      end // always_comb
 
@@ -3811,8 +3827,9 @@ module core(clk,
    always_comb
      begin
 	/* uop1 takes the bank_sel parity, uop2 the opposite (the two renamed dsts
-	 * differ even within one bank); bank chosen by is_mem. */
-	if(t_uop.is_mem)
+	 * differ even within one bank); bank chosen by is_mem.  A store with
+	 * update's dst (rA) is written by its int half: the ALU bank. */
+	if(t_uop.is_mem & !t_uop.ea_upd)
 	  begin
 	     t_gpr_ffs      = r_bank_sel ? w_ffs_mem_even : w_ffs_mem_odd;
 	     t_gpr_ffs_full = r_bank_sel ? w_mem_even_full : w_mem_odd_full;
@@ -3824,7 +3841,7 @@ module core(clk,
 	     t_gpr_ffs_full = r_bank_sel ? w_alu_even_full : w_alu_odd_full;
 	     t_gpr_pool     = {1'b0, ~r_bank_sel};
 	  end
-	if(t_uop2.is_mem)
+	if(t_uop2.is_mem & !t_uop2.ea_upd)
 	  begin
 	     t_gpr_ffs2      = r_bank_sel ? w_ffs_mem_odd : w_ffs_mem_even;
 	     t_gpr_ffs2_full = r_bank_sel ? w_mem_odd_full : w_mem_even_full;
@@ -4245,6 +4262,8 @@ module core(clk,
 	   	   
 	   .complete_bundle_1(t_complete_bundle_1),
 	   .complete_valid_1(t_complete_valid_1),
+	   .ea_complete_valid(t_ea_complete_valid),
+	   .ea_complete_ptr(t_ea_complete_ptr),
 	   .complete_bundle_2(t_complete_bundle_2),
 	   .complete_valid_2(t_complete_valid_2),
 

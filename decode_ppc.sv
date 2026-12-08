@@ -146,6 +146,7 @@ module decode_ppc(
    logic [3:0]			t_cond;
    logic [7:0]			t_ppc;
    logic			t_crack;
+   logic			t_ea_upd;     /* store with update: dual-dispatched (uop.ea_upd) */
    logic			t_multi;
    /* uop_b, when cracked: an ALU op rd = srcA + operand 2 (update forms), or
     * P_REC of t_b_srcA (record forms) */
@@ -182,6 +183,7 @@ module decode_ppc(
 	t_cond = 4'd0;
 	t_ppc = 8'd0;
 	t_crack = 1'b0;
+	t_ea_upd = 1'b0;
 	t_multi = 1'b0;
 	t_b_op = S_ADD;
 	t_b_srcA = 'd0;
@@ -642,12 +644,16 @@ module decode_ppc(
 				       t_srcC_v = 1'b1;
 				       t_srcB = w_rd;
 				       t_srcB_v = t_store;
-				       t_dst = w_rd;
-				       t_dst_v = !t_store;
+				       t_dst = (t_store & xo[5]) ? w_ra : w_rd;
+				       t_dst_v = !t_store | xo[5];
 				       t_imm32 = 32'd0;
-				       if(xo[5])
+				       /* a store with update is one uop in both the mem and
+					* the int queue: the int copy writes rA = rA + rB
+					* (t_ea_upd).  A load with update cracks: then rA += rB */
+				       t_ea_upd = t_store & xo[5];
+				       t_int = t_store & xo[5];
+				       if(xo[5] & !t_store)
 					 begin
-					    /* then rA += rB */
 					    t_crack = 1'b1;
 					    t_b_op = S_ADD;
 					    t_b_srcA = w_ra;
@@ -697,10 +703,15 @@ module decode_ppc(
 			 t_srcA_v = 1'b1;
 			 t_srcB = w_rd;
 			 t_srcB_v = t_store;
-			 t_dst = w_rd;
-			 t_dst_v = !t_store;
+			 t_dst = (t_store & opcd[0]) ? w_ra : w_rd;
+			 t_dst_v = !t_store | opcd[0];
 			 t_imm32 = w_simm;
-			 if(opcd[0])
+			 /* a store with update is one uop in both the mem and the int
+			  * queue: the int copy writes rA = rA + d (t_ea_upd).  A load
+			  * with update cracks */
+			 t_ea_upd = t_store & opcd[0];
+			 t_int = t_store & opcd[0];
+			 if(opcd[0] & !t_store)
 			   begin
 			      /* then rA += d */
 			      t_crack = 1'b1;
@@ -830,6 +841,7 @@ module decode_ppc(
 	uop.is_int = t_int;
 	uop.is_mem = t_mem;
 	uop.is_store = t_store;
+	uop.ea_upd = t_ea_upd;
 	uop.serializing_op = t_ser;
 	uop.cache_act = CA_NONE;
 	uop.asi = 8'h0a;
