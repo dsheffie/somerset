@@ -374,6 +374,7 @@ module l1d(clk,
 
    function logic [15:0] make_mask(mem_req_t r);
       logic [15:0]		  t_m;
+      logic [31:0]		  t_m32;
       logic			  b,s,w;
       if(r.op == MEM_LD || r.op == MEM_SD)
 	return 16'hff << {r.addr[DWORD_START], 3'b0};
@@ -389,8 +390,11 @@ module l1d(clk,
 	    s ? 16'h0003 :
 	    w ? 16'h000f :
 	    16'hffff;
-      
-      return t_m << r.addr[3:0];
+
+      /* somerset: any byte offset; the bytes past the line are a crossing
+       * store's second half (split_hi: the next line) */
+      t_m32 = {16'd0, t_m} << r.addr[3:0];
+      return r.split_hi ? t_m32[31:16] : t_m32[15:0];
    endfunction
          
 function logic [L1D_CL_LEN_BITS-1:0] merge_cl32(logic [L1D_CL_LEN_BITS-1:0] cl, logic [31:0] w32, logic[LG_WORDS_PER_CL-1:0] pos);
@@ -1139,6 +1143,9 @@ endfunction
    logic [15:0] 	 r_sb_mask[N_LSU-1:0];
    mem_op_t		 r_sb_op[N_LSU-1:0];
    logic [N_LSU-1:0] 	 r_sb_cached;
+   /* a line-crossing store (its halves commit one after the other; the slot
+    * holds the first): a younger load waits for it to drain */
+   logic [N_LSU-1:0] 	 r_sb_split;
    logic [63:0] 	 r_sb_data[N_LSU-1:0];
    logic 		 t_sb_wr;
    /* pipetrace: the port-2 / port-1 outcome for this cycle's op (0 = none) */
@@ -1156,6 +1163,8 @@ endfunction
 	     r_sb_mask[r_req2.lsu_idx] <= make_mask(r_req2);
 	     r_sb_op[r_req2.lsu_idx] <= r_req2.op;
 	     r_sb_cached[r_req2.lsu_idx] <= t_remapped_req2.cached;
+	     r_sb_split[r_req2.lsu_idx] <= ((r_req2.op == MEM_SW) & (r_req2.addr[3:0] > 4'd12)) |
+					   ((r_req2.op == MEM_SH) & (r_req2.addr[3:0] == 4'd15));
 	  end
 	if(lsu_sb.data_valid)
 	  begin
@@ -1164,14 +1173,16 @@ endfunction
      end // always_ff@ (posedge clk)
 
    /* a store's bytes placed in a 16B line (byte k at bits 8k+7:8k), as the port-1
-    * merge writes them: SB raw, SH/SW/SD byte-swapped */
-   function logic [L1D_CL_LEN_BITS-1:0] sb_line(mem_op_t op, logic [3:0] off, logic [63:0] d);
-      logic [L1D_CL_LEN_BITS-1:0] l;
-      l = (op == MEM_SB) ? {120'd0, d[7:0]} :
-	  (op == MEM_SH) ? {112'd0, bswap16(d[15:0])} :
-	  (op == MEM_SW) ? {96'd0, bswap32(d[31:0])} :
-	  {64'd0, bswap64(d)};
-      return l << {off, 3'd0};
+    * merge writes them: SB raw, SH/SW/SD byte-swapped.  At any offset: the bytes
+    * past the line are a crossing store's second half (hi: the next line) */
+   function logic [L1D_CL_LEN_BITS-1:0] sb_line(mem_op_t op, logic [3:0] off, logic [63:0] d, logic hi);
+      logic [2*L1D_CL_LEN_BITS-1:0] l;
+      l = (op == MEM_SB) ? {248'd0, d[7:0]} :
+	  (op == MEM_SH) ? {240'd0, bswap16(d[15:0])} :
+	  (op == MEM_SW) ? {224'd0, bswap32(d[31:0])} :
+	  {192'd0, bswap64(d)};
+      l = l << {off, 3'd0};
+      return hi ? l[2*L1D_CL_LEN_BITS-1:L1D_CL_LEN_BITS] : l[L1D_CL_LEN_BITS-1:0];
    endfunction
 
    function logic [L1D_CL_LEN_BITS-1:0] expand_mask(logic [15:0] m);
@@ -1223,7 +1234,7 @@ endfunction
 	 * (partial stores and SC never forward: the load waits for their drain) */
 	w_sb_fwd_op = (r_sb_op[t_sb_y] == MEM_SB) | (r_sb_op[t_sb_y] == MEM_SH) |
 		      (r_sb_op[t_sb_y] == MEM_SW) | (r_sb_op[t_sb_y] == MEM_SD);
-	t_sb_line = sb_line(r_sb_op[t_sb_y], r_sb_pa[t_sb_y][3:0], r_sb_data[t_sb_y]);
+	t_sb_line = sb_line(r_sb_op[t_sb_y], r_sb_pa[t_sb_y][3:0], r_sb_data[t_sb_y], 1'b0);
 	t_sb_bytes = expand_mask(r_sb_mask[t_sb_y]);
 	/* forward when the youngest overlapping older store covers every load byte */
 	t_sb_fwd = (|t_sb_match) & lsu_sb.data_ok[t_sb_y] & r_sb_cached[t_sb_y] & t_remapped_req2.cached &
@@ -1242,6 +1253,14 @@ endfunction
 	     /* only the data is missing: wait for it, not for the drain */
 	     t_sb_code = BLK_SB_DATA;
 	     t_sb_blk_st = t_sb_youngest;
+	  end
+	if(|(t_sb_older & r_sb_split))
+	  begin
+	     /* an older line-crossing store: wait for both halves to drain (the
+	      * slot holds only the first, so nothing forwards from it) */
+	     t_sb_blk = r_req2.lsu_hold & !r_req2.is_store;
+	     t_sb_code = BLK_SB_CONFLICT;
+	     t_sb_blk_st = t_sb_older & r_sb_split;
 	  end
 	if(|t_sb_unres)
 	  begin
@@ -1279,8 +1298,10 @@ endfunction
 	if(r_req2.commit)
 	  begin
 	     t_mq_push_req = r_req2;
-	     t_mq_push_req.addr = `REQ_ADDR_WIDTH'(r_sb_pa[r_req2.lsu_idx]);
-	     t_mq_push_idx = r_sb_idx[r_req2.lsu_idx];
+	     /* a crossing store's second half: the next line, same byte offset.
+	      * TODO (MMU): PA + 16 is wrong across a page */
+	     t_mq_push_req.addr = `REQ_ADDR_WIDTH'(r_sb_pa[r_req2.lsu_idx] + (r_req2.split_hi ? `PA_WIDTH'(16) : `PA_WIDTH'(0)));
+	     t_mq_push_idx = r_sb_idx[r_req2.lsu_idx] + (r_req2.split_hi ? `LG_L1D_NUM_SETS'(1) : `LG_L1D_NUM_SETS'(0));
 	     t_mq_push_req.op = r_sb_op[r_req2.lsu_idx];
 	     t_mq_push_req.data = r_sb_data[r_req2.lsu_idx];
 	     t_mq_push_req.cached = r_sb_cached[r_req2.lsu_idx];
@@ -2493,25 +2514,12 @@ endfunction
 	       endcase // case (r_req.addr[1:0])
 	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
 	    end
-	  MEM_SH:
+	  MEM_SH, MEM_SW:
 	    begin
-	       case(r_req.addr[1])
-		 1'b0:
-		   begin
-		      t_array_data = merge_cl32(t_data, {t_w32[31:16], bswap16(r_req.data[15:0])}, r_req.addr[WORD_STOP-1:WORD_START]);
-		   end
-		 1'b1:
-		   begin
-		      t_array_data = merge_cl32(t_data, {bswap16(r_req.data[15:0]), t_w32[15:0]}, r_req.addr[WORD_STOP-1:WORD_START]);				     
-		   end
-	       endcase
-	       //t_wr_array = t_hit_cache && t_can_release_store;
-	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
-	    end
-	  MEM_SW:
-	    begin
-	       t_array_data = merge_cl32(t_data, bswap32(r_req.data[31:0]), r_req.addr[WORD_STOP-1:WORD_START]);
-	       //t_wr_array = t_hit_cache && t_can_release_store;
+	       /* somerset: at any byte offset in the line; a line-crossing store
+		* commits as two halves (split_hi: the bytes past the first line) */
+	       t_array_data = (t_data & ~expand_mask(make_mask(r_req))) |
+			      sb_line(r_req.op, r_req.addr[3:0], r_req.data[63:0], r_req.split_hi);
 	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
 	    end
 	  MEM_SD:

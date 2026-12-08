@@ -437,6 +437,9 @@ module exec(clk,
    /* somerset split loads: the entry replays as its second half (MEM_LWR) once
     * the first (MEM_LWL) answers; its bytes so far are kept here */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ph, n_mem_sched_ph;
+   /* a plain store that crosses the 16-byte line (seen at its address pass):
+    * it commits twice, the second half (ph) after the first drains */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sp, n_mem_sched_sp;
    logic [31:0] 		   r_mem_sched_part[N_MEM_SCHED_ENTRIES-1:0];
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_sel, n_mem_sched_sd_sel;  /* store data read issued */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_ok, n_mem_sched_sd_ok;    /* store data in the l1d */
@@ -452,6 +455,8 @@ module exec(clk,
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_matrix[N_MEM_SCHED_ENTRIES-1:0];
    logic [N_MEM_SCHED_ENTRIES-1:0] n_mem_sched_matrix[N_MEM_SCHED_ENTRIES-1:0];
    logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_entry_rdy, t_mem_elig, t_mem_strict, t_mem_pending, t_mem_st_live;
+   /* every commit sent (a crossing store's second too): younger stores may commit */
+   logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_cmt_all;
    logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_alloc_entry, t_mem_select_entry, t_mem_free_entry;
    logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_sched_mask_valid, t_mem_survive;
    logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_cmt_rdy, t_mem_sd_rdy, t_mem_st_retire, t_blk_release;
@@ -690,7 +695,7 @@ module exec(clk,
 	 int_copy = u;
 	 if(u.ea_upd)
 	   begin
-	      int_copy.op = S_ADD;
+	      int_copy.op = u.ppc[`PPC_RESV] ? P_STWCX : S_ADD;
 	      int_copy.srcB = u.srcC;
 	      int_copy.srcB_valid = u.srcC_valid;
 	      int_copy.srcC_valid = 1'b0;
@@ -2552,7 +2557,19 @@ module exec(clk,
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
-	  P_MTCRF, P_CRLOG_SER:
+	  P_TW:
+	    begin
+	       /* TO: signed <, signed >, =, unsigned <, unsigned > (interpret.cc
+		* trap_cond); a trap faults at the ROB head (error mode) */
+	       t_trap = (int_uop.cond[4] & ($signed(t_srcA[31:0]) < $signed(w_s_op2))) |
+			(int_uop.cond[3] & ($signed(t_srcA[31:0]) > $signed(w_s_op2))) |
+			(int_uop.cond[2] & (t_srcA[31:0] == w_s_op2)) |
+			(int_uop.cond[1] & (t_srcA[31:0] < w_s_op2)) |
+			(int_uop.cond[0] & (t_srcA[31:0] > w_s_op2));
+	       t_fault = t_trap;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_MTCRF, P_CRLOG_SER, P_STWCX:
 	    begin
 	       /* everything in place (t_cf_*, below) */
 	       t_alu_valid = 1'b1;
@@ -2702,6 +2719,11 @@ module exec(clk,
 			 t_cf_val[k] = 4'(t_srcA[31:0] >> (28 - 4*k));
 		      end
 		 end
+	       P_STWCX:
+		 begin
+		    t_cf_we[0] = 1'b1;
+		    t_cf_val[0] = {2'b00, int_uop.ea_upd, w_cso[1]};
+		 end
 	       P_CRLOG_SER:
 		 begin
 		    t_cf_we[w_cr_ser_bf] = 1'b1;
@@ -2775,7 +2797,14 @@ module exec(clk,
 `else
    wire [`M_WIDTH-1:0] w_mem_off = {{E_BITS{mem_uq.imm[15]}},mem_uq.imm};
 `endif
-   wire [`M_WIDTH-1:0] w_agu = t_mem_srcA + w_mem_off;
+   wire [`M_WIDTH-1:0] w_agu_sum = t_mem_srcA + w_mem_off;
+   /* dcbz: word imm[4:2] (core.sv's sequencer) of the 32-byte block; below the
+    * page offset, so off the DTLB path */
+   wire [`M_WIDTH-1:0] w_agu = mem_uq.ppc[`PPC_DCBZ] ? {w_agu_sum[`M_WIDTH-1:5], mem_uq.imm[4:2], 2'b00} : w_agu_sum;
+   /* somerset: a store that crosses the 16-byte line: two commits (the l1d's
+    * split_hi), after the first drains */
+   wire w_split_st = ((mem_uq.op == SW) & (w_agu[3:0] > 4'd12)) |
+		     ((mem_uq.op == SH) & (w_agu[3:0] == 4'd15));
 
 
    /* mfc1's FP source is the registered FP read r_fp_rd_srcB (aligned with mem_uq).
@@ -2837,7 +2866,7 @@ module exec(clk,
 		 * it (commits stay in program order through the exec mem_q and the MQ,
 		 * so they pipeline back to back) */
 		t_mem_cmt_rdy[i] = t_mem_st_live[i] && r_mem_sched_ret[i] && r_mem_sched_sd_ok[i] && !r_mem_sched_cmt[i] &&
-				   ((|(r_mem_sched_matrix[i] & t_mem_st_live & ~r_mem_sched_cmt)) == 1'b0) &&
+				   ((|(r_mem_sched_matrix[i] & t_mem_st_live & ~t_mem_cmt_all)) == 1'b0) &&
 				   !(mem_q_next_full||mem_q_full);
 		/* store data source ready (read through the store-data PRF port) */
 		t_mem_sd_rdy[i] = (t_mem_st_live[i] || (r_mem_sched_valid[i] && r_mem_sched_mg[i])) &&
@@ -2904,6 +2933,7 @@ module exec(clk,
      begin
 	t_mem_strict = r_mem_sched_valid & ~r_mem_sched_ld & ~r_mem_sched_st;
 	t_mem_st_live = r_mem_sched_valid & r_mem_sched_st;
+	t_mem_cmt_all = r_mem_sched_cmt & (~r_mem_sched_sp | r_mem_sched_ph);
 	/* an old1 op (an SRMMU register access) holds back everything younger until it is answered */
 	t_mem_pending = t_mem_strict | (r_mem_sched_valid & r_mem_sched_old1) | (t_mem_st_live & ~r_mem_sched_issued);
      end // always_comb
@@ -2939,7 +2969,7 @@ module exec(clk,
 	  begin
 	     t_mem_free_entry[mem_rsp_lsu_idx] = 1'b1;
 	  end
-	if(mem_st_done_valid)
+	if(mem_st_done_valid && !(r_mem_sched_sp[mem_st_done_idx] && !r_mem_sched_ph[mem_st_done_idx]))
 	  begin
 	     t_mem_free_entry[mem_st_done_idx] = 1'b1;
 	  end
@@ -2978,6 +3008,7 @@ module exec(clk,
 	n_mem_sched_mg = r_mem_sched_mg;
 	n_mem_sched_issued = r_mem_sched_issued;
 	n_mem_sched_ph = r_mem_sched_ph;
+	n_mem_sched_sp = r_mem_sched_sp;
 	n_mem_sched_sd_sel = r_mem_sched_sd_sel;
 	n_mem_sched_sd_ok = r_mem_sched_sd_ok;
 	n_mem_sched_ret = r_mem_sched_ret | t_mem_st_retire;
@@ -3019,6 +3050,17 @@ module exec(clk,
 	  begin
 	     n_mem_sched_sd_ok[r_sd_idx] = 1'b1;
 	  end
+	/* a crossing store's address pass */
+	if(r_mem_ready && !r_mem_uq_commit && w_split_st)
+	  begin
+	     n_mem_sched_sp[r_mem_uq_lsu_idx] = 1'b1;
+	  end
+	/* its first half written: commit again, as the second */
+	if(mem_st_done_valid && r_mem_sched_sp[mem_st_done_idx] && !r_mem_sched_ph[mem_st_done_idx])
+	  begin
+	     n_mem_sched_ph[mem_st_done_idx] = 1'b1;
+	     n_mem_sched_cmt[mem_st_done_idx] = 1'b0;
+	  end
 	/* a split load's first half answered: replay as the second half */
 	if(mem_rsp_valid && mem_rsp_partial)
 	  begin
@@ -3050,6 +3092,7 @@ module exec(clk,
 		  n_mem_sched_mg[i] = 1'b0;
 		  n_mem_sched_issued[i] = 1'b0;
 		  n_mem_sched_ph[i] = 1'b0;
+		  n_mem_sched_sp[i] = 1'b0;
 		  n_mem_sched_sd_sel[i] = 1'b0;
 		  n_mem_sched_sd_ok[i] = 1'b0;
 		  n_mem_sched_ret[i] = 1'b0;
@@ -3071,6 +3114,7 @@ module exec(clk,
 	     n_mem_sched_st = t_mem_survive;
 	     n_mem_sched_issued = n_mem_sched_issued & t_mem_survive;
 	     n_mem_sched_ph = n_mem_sched_ph & t_mem_survive;
+	     n_mem_sched_sp = n_mem_sched_sp & t_mem_survive;
 	     n_mem_sched_sd_sel = n_mem_sched_sd_sel & t_mem_survive;
 	     n_mem_sched_sd_ok = n_mem_sched_sd_ok & t_mem_survive;
 	     n_mem_sched_ret = n_mem_sched_ret & t_mem_survive;
@@ -3107,6 +3151,7 @@ module exec(clk,
 	     r_mem_sched_mg <= 'd0;
 	     r_mem_sched_issued <= 'd0;
 	     r_mem_sched_ph <= 'd0;
+	     r_mem_sched_sp <= 'd0;
 	     r_mem_sched_sd_sel <= 'd0;
 	     r_mem_sched_sd_ok <= 'd0;
 	     r_mem_sched_ret <= 'd0;
@@ -3130,6 +3175,7 @@ module exec(clk,
 	     r_mem_sched_mg <= n_mem_sched_mg;
 	     r_mem_sched_issued <= n_mem_sched_issued;
 	     r_mem_sched_ph <= n_mem_sched_ph;
+	     r_mem_sched_sp <= n_mem_sched_sp;
 	     r_mem_sched_sd_sel <= n_mem_sched_sd_sel;
 	     r_mem_sched_sd_ok <= n_mem_sched_sd_ok;
 	     r_mem_sched_ret <= n_mem_sched_ret;
@@ -3314,6 +3360,7 @@ module exec(clk,
 	t_mem_tail.lsu_older_st = r_mem_uq_older_st;
 	t_mem_tail.lsu_older_ep = r_mem_uq_older_ep;
 	t_mem_tail.split_w = 2'd0;
+	t_mem_tail.split_hi = 1'b0;
 `ifdef VERILATOR
 	t_mem_tail.pc = mem_uq.pc;
 	t_mem_tail.uuid = {32'd0, r_cycle[31:0]};   /* r_cycle is now 64b; uuid keeps the low 32 */
@@ -3331,14 +3378,16 @@ module exec(clk,
 	       t_mem_tail.op = MEM_SH;
 	       t_mem_tail.is_store = 1'b1;
 	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = w_agu[0] | w_bad_seg_perms;
+	       /* somerset: any alignment (w_split_st) */
+	       t_mem_tail.bad_addr = w_bad_seg_perms;
 	    end // case: SW
 	  SW:
 	    begin
 	       t_mem_tail.op = MEM_SW;
 	       t_mem_tail.is_store = 1'b1;
 	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = (w_agu[1:0] != 2'd0) | w_bad_seg_perms;
+	       /* somerset: any alignment (w_split_st) */
+	       t_mem_tail.bad_addr = w_bad_seg_perms;
 	    end // case: SW
 	  LW:
 	    begin
@@ -3432,6 +3481,8 @@ module exec(clk,
 	      * (PA, data); mark it non-faulting and cached so admission never waits
 	      * on the ROB head */
 	     t_mem_tail.commit = 1'b1;
+	     /* a crossing store's second commit: its bytes past the first line */
+	     t_mem_tail.split_hi = r_mem_sched_sp[r_mem_uq_lsu_idx] & r_mem_sched_ph[r_mem_uq_lsu_idx];
 	     t_mem_tail.is_store = 1'b1;
 	     t_mem_tail.dst_valid = 1'b0;
 	     t_mem_tail.bad_addr = 1'b0;

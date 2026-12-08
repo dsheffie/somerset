@@ -469,6 +469,7 @@ module core(clk,
       r.is_ret = e.is_ret;
       r.is_call = e.is_call;
       r.is_store = e.is_store;
+      r.resv = e.resv;
       r.valid_dst = e.valid_dst;
       r.valid_fp_dst = e.valid_fp_dst;
       r.valid_flags_dst = e.valid_flags_dst;
@@ -542,6 +543,7 @@ module core(clk,
       r.is_ret = m.is_ret;
       r.is_call = m.is_call;
       r.is_store = m.is_store;
+      r.resv = m.resv;
       r.valid_dst = m.valid_dst;
       r.valid_fp_dst = m.valid_fp_dst;
       r.valid_flags_dst = m.valid_flags_dst;
@@ -598,6 +600,12 @@ module core(clk,
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_ea_complete;
    logic 				  t_ea_complete_valid;
    logic [`LG_ROB_ENTRIES-1:0] 		  t_ea_complete_ptr;
+   /* lwarx / stwcx. (uop.ppc[PPC_RESV]): the reservation, set when a lwarx
+    * retires and cleared when a stwcx. retires.  stwcx. is serializing, so it
+    * allocates with r_resv final; without it, its store half is dropped there.
+    * One processor: nothing else clears it yet (the address is not kept: the
+    * ISS does not compare it either) */
+   logic 				  r_resv, n_resv;
    /* TSO load->load against DMA.  A load younger than an uncached one (a driver's
     * status poll, which issues only at the head) runs first; if a DMA snoop then
     * completes on its line, the older load can see the device's "done" while the
@@ -1591,8 +1599,10 @@ module core(clk,
    /* lmw/stmw sequencer: r_seq_k is the next register's offset from rD */
    wire w_dec0_multi, w_dec1_multi;
    logic [4:0] r_seq_k, n_seq_k;
-   /* the decoded rD's GPR number (arch index - 1) plus k reaches r31 */
-   wire w_seq_last = ((t_dec_uop.is_store ? t_dec_uop.srcB[4:0] : t_dec_uop.dst[4:0]) - 5'd1 + r_seq_k) == 5'd31;
+   /* the decoded rD's GPR number (arch index - 1) plus k reaches r31; dcbz: the
+    * eighth word */
+   wire w_seq_last = t_dec_uop.ppc[`PPC_DCBZ] ? (r_seq_k == 5'd7) :
+		     (((t_dec_uop.is_store ? t_dec_uop.srcB[4:0] : t_dec_uop.dst[4:0]) - 5'd1 + r_seq_k) == 5'd31);
 
    /* integer RAT read ports: 4 rename reads, 2 displaced-mapping reads.  A uop
     * that reads more than srcA/srcB from the GPRs (srcC: a reg+reg address
@@ -2546,7 +2556,15 @@ module core(clk,
 		    n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
 		    n_restart_src_is_indirect = 1'b0;
 		    n_restart_valid = 1'b1;
-		    n_state = HALT_WAIT_FOR_RESTART;
+		    /* through DRAIN and RAT, as a mispredict restart: a halt after a
+		     * fault (ARCH_FAULT) leaves the younger ROB entries, their
+		     * renames, their queued uops and machine_clr behind, and the
+		     * testbench's --user syscall emulation resumes from it (at
+		     * reset all of it is clean) */
+		    n_ds_done = 1'b1;
+		    n_machine_clr = 1'b1;
+		    n_restart_cycles = 'd1;
+		    n_state = DRAIN;
 		    n_got_break = 1'b0;
 		    n_got_ud = 1'b0;
 		    t_clr_dq = 1'b1;			    
@@ -3068,6 +3086,8 @@ module core(clk,
 	t_rob_tail.take_br = 1'b0;
 	t_rob_tail.is_br = t_alloc_uop.is_br;
 	t_rob_tail.is_store = is_store(t_alloc_uop.op);
+	t_rob_tail.resv = {t_alloc_uop.ppc[`PPC_RESV] & t_alloc_uop.serializing_op,
+			   t_alloc_uop.ppc[`PPC_RESV] & !t_alloc_uop.serializing_op};
 
 	
 	t_rob_tail.data = 'd0;
@@ -3114,6 +3134,8 @@ module core(clk,
 	t_rob_next_tail.take_br = 1'b0;
 	t_rob_next_tail.is_br = t_alloc_uop2.is_br;	
 	t_rob_next_tail.is_store = is_store(t_alloc_uop2.op);
+	t_rob_next_tail.resv = {t_alloc_uop2.ppc[`PPC_RESV] & t_alloc_uop2.serializing_op,
+				t_alloc_uop2.ppc[`PPC_RESV] & !t_alloc_uop2.serializing_op};
 	
 	t_rob_next_tail.data = 'd0;
 	t_rob_next_tail.bpu_idx = t_alloc_uop2.bpu_idx;
@@ -3240,6 +3262,32 @@ module core(clk,
      end // always_comb
    
 
+
+   always_comb
+     begin
+	n_resv = r_resv;
+	if(t_retire & t_rob_head.resv[0])
+	  begin
+	     n_resv = 1'b1;
+	  end
+	if(t_retire & t_rob_head.resv[1])
+	  begin
+	     n_resv = 1'b0;
+	  end
+	if(t_retire_two & t_rob_next_head.resv[0])
+	  begin
+	     n_resv = 1'b1;
+	  end
+	if(t_retire_two & t_rob_next_head.resv[1])
+	  begin
+	     n_resv = 1'b0;
+	  end
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	r_resv <= reset ? 1'b0 : n_resv;
+     end // always_ff
 
    always_ff@(posedge clk)
      begin
@@ -4378,16 +4426,25 @@ module core(clk,
 		
 	t_uop = r_dq[r_dq_head_ptr[`LG_DQ_ENTRIES-1:0]];
 	t_uop2 = r_dq[r_dq_next_head_ptr[`LG_DQ_ENTRIES-1:0]];
+	/* stwcx. without the reservation: no store, only its int half (CR0 EQ = 0) */
+	if(t_uop.ppc[`PPC_RESV] & t_uop.ea_upd & !r_resv)
+	  begin
+	     t_uop.op = P_STWCX;
+	     t_uop.is_mem = 1'b0;
+	     t_uop.is_store = 1'b0;
+	     t_uop.ea_upd = 1'b0;
+	  end
 	
 	t_dq_push_uop = t_dec_uop;
 	t_dq_push_uop2 = w_dec0_crack ? t_dec_uop_b : t_dec_uop2;
 	n_seq_k = r_seq_k;
 	/* lmw/stmw: the access for rD + k at d + 4k; all but r31's leave the
-	 * instruction unretired (crack0) */
+	 * instruction unretired (crack0).  dcbz: zero (srcB) at word k */
 	if(w_dec0_multi)
 	  begin
 	     t_dq_push_uop.dst = t_dec_uop.dst + {{(`LG_PRF_ENTRIES-5){1'b0}}, r_seq_k};
-	     t_dq_push_uop.srcB = t_dec_uop.srcB + {{(`LG_PRF_ENTRIES-5){1'b0}}, r_seq_k};
+	     t_dq_push_uop.srcB = t_dec_uop.ppc[`PPC_DCBZ] ? t_dec_uop.srcB :
+				  (t_dec_uop.srcB + {{(`LG_PRF_ENTRIES-5){1'b0}}, r_seq_k});
 	     t_dq_push_uop.imm = t_dec_uop.imm + {9'd0, r_seq_k, 2'b00};
 	     t_dq_push_uop.crack0 = !w_seq_last;
 	  end

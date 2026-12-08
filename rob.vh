@@ -17,6 +17,7 @@ typedef struct packed {
    logic       is_ret;
    logic       is_call;
    logic       is_store;
+   logic [1:0] resv;   /* retires a lwarx [0] / stwcx. [1]: core.sv r_resv */
    logic       valid_dst;
    logic       valid_fp_dst;   /* dst is an FP physical reg (free into the FP free list at retire) */
    logic       valid_flags_dst;   /* SPARC: writes icc (icc_pdst, the icc rename) */
@@ -90,6 +91,7 @@ typedef struct packed {
    logic is_ret;
    logic is_call;
    logic is_store;
+   logic [1:0] resv;
    logic valid_dst;
    logic valid_fp_dst;
    logic valid_flags_dst;
@@ -261,6 +263,10 @@ typedef struct packed {
     * 2 halfword (sign-extend): a crossing halfword is the top half of the
     * merged word */
    logic [1:0] 		       split_w;
+   /* somerset: a line-crossing store's second half (commit): the next line at
+    * the same byte offset, the bytes past the first line (l1d make_mask,
+    * sb_line) */
+   logic 		       split_hi;
 `ifdef VERILATOR
    logic [63:0] 	       uuid;
 `endif

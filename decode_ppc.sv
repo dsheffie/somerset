@@ -17,8 +17,8 @@
  * The case arms only set the t_* shape below; uop and uop_b are assembled from
  * it at the end.
  *
- * First cut: anything not handled here (FP, string ops, lwarx/stwcx., byte-reversed accesses, dcbz, mfcr,
- * multi-field mtcrf and CR ops, tw/twi, sc, decrementing bclr, bcl with a
+ * First cut: anything not handled here (FP, string ops, byte-reversed accesses, mfcr,
+ * multi-field mtcrf and CR ops, sc, decrementing bclr, bcl with a
  * decrement) is op II: with PSR.ET = 0 the core halts in error mode at it. */
 
 module decode_ppc(
@@ -143,8 +143,8 @@ module decode_ppc(
    logic [1:0]			t_xsrc_v, t_xdst_v;   /* XER files read / written, [XCA] [XSO] */
    logic			t_rec;        /* record form: CR0 from the result */
    logic			t_int, t_mem, t_store, t_br, t_ser, t_call, t_ret;
-   logic [3:0]			t_cond;
-   logic [7:0]			t_ppc;
+   logic [4:0]			t_cond;
+   logic [8:0]			t_ppc;
    logic			t_crack;
    logic			t_ea_upd;     /* store with update: dual-dispatched (uop.ea_upd) */
    logic			t_multi;
@@ -153,6 +153,7 @@ module decode_ppc(
    opcode_t			t_b_op;
    logic [LGP-1:0]		t_b_srcA, t_b_srcB, t_b_dst;
    logic			t_b_srcB_v;
+   logic			t_b_mem;   /* uop b is a load (t_b_op) from 0(t_b_srcA) */
    logic [31:0]			t_b_imm32;
    logic			t_b_rec;
 
@@ -180,8 +181,8 @@ module decode_ppc(
 	t_ser = 1'b0;
 	t_call = 1'b0;
 	t_ret = 1'b0;
-	t_cond = 4'd0;
-	t_ppc = 8'd0;
+	t_cond = 5'd0;
+	t_ppc = 9'd0;
 	t_crack = 1'b0;
 	t_ea_upd = 1'b0;
 	t_multi = 1'b0;
@@ -190,6 +191,7 @@ module decode_ppc(
 	t_b_srcB = 'd0;
 	t_b_dst = 'd0;
 	t_b_srcB_v = 1'b0;
+	t_b_mem = 1'b0;
 	t_b_imm32 = 32'd0;
 	t_b_rec = 1'b0;
 	t_xsrc_v = 2'd0;
@@ -283,7 +285,7 @@ module decode_ppc(
 			 t_int = 1'b1;
 			 t_br = 1'b1;
 			 t_imm32 = {{16{insn[15]}}, insn[15:2], 2'b00};
-			 t_cond = rd[4:1];
+			 t_cond = {1'b0, rd[4:1]};
 			 t_ppc[`PPC_BI] = ra[1:0];
 			 t_ppc[`PPC_AA] = insn[1];
 			 t_ppc[`PPC_LK] = rc;
@@ -335,7 +337,7 @@ module decode_ppc(
 			 t_int = 1'b1;
 			 t_br = 1'b1;
 			 t_imm32 = 32'd0;
-			 t_cond = rd[4:1];
+			 t_cond = {1'b0, rd[4:1]};
 			 t_ppc[`PPC_BI] = ra[1:0];
 			 t_ppc[`PPC_LK] = rc;
 			 t_srcA = (xo == 10'd16) ? AR_LR : AR_CTR;
@@ -403,6 +405,15 @@ module decode_ppc(
 			 t_dst = w_ra;
 			 t_dst_v = 1'b1;
 		      end
+		 end
+	       6'd3: /* twi: trap if the TO conditions hold for rA vs SIMM */
+		 begin
+		    t_op = P_TW;
+		    t_int = 1'b1;
+		    t_srcA = w_ra;
+		    t_srcA_v = 1'b1;
+		    t_imm32 = w_simm;
+		    t_cond = rd;
 		 end
 	       6'd28, 6'd29: /* andi. andis. */
 		 begin
@@ -652,7 +663,27 @@ module decode_ppc(
 					* (t_ea_upd).  A load with update cracks: then rA += rB */
 				       t_ea_upd = t_store & xo[5];
 				       t_int = t_store & xo[5];
-				       if(xo[5] & !t_store)
+				       if(xo[5] & !t_store & (w_rb == w_rd))
+					 begin
+					    /* rB = rD: the add would read the loaded rD, so
+					     * add first (rA += rB), then load rD from 0(rA).
+					     * TODO (MMU): a fault on the load is then taken
+					     * with rA already updated */
+					    t_crack = 1'b1;
+					    t_b_op = t_op;
+					    t_b_mem = 1'b1;
+					    t_b_srcA = w_ra;
+					    t_b_dst = w_rd;
+					    t_op = S_ADD;
+					    t_mem = 1'b0;
+					    t_int = 1'b1;
+					    t_srcA = w_ra;
+					    t_srcB = w_rb;
+					    t_srcB_v = 1'b1;
+					    t_srcC_v = 1'b0;
+					    t_dst = w_ra;
+					 end
+				       else if(xo[5] & !t_store)
 					 begin
 					    t_crack = 1'b1;
 					    t_b_op = S_ADD;
@@ -667,6 +698,68 @@ module decode_ppc(
 				       t_op = II;
 				       t_store = 1'b0;
 				    end
+			       end
+			     /* tw: trap if the TO conditions hold for rA vs rB */
+			     10'd4:
+			       begin
+				  t_op = P_TW;
+				  t_int = 1'b1;
+				  t_srcA = w_ra;
+				  t_srcA_v = 1'b1;
+				  t_srcB = w_rb;
+				  t_srcB_v = 1'b1;
+				  t_cond = rd;
+			       end
+			     /* lwarx: a load; retiring, it sets the reservation (core.sv r_resv) */
+			     10'd20:
+			       begin
+				  t_op = LW;
+				  t_mem = 1'b1;
+				  t_srcA = w_ra0;
+				  t_srcA_v = 1'b1;
+				  t_srcC = w_rb;
+				  t_srcC_v = 1'b1;
+				  t_dst = w_rd;
+				  t_dst_v = 1'b1;
+				  t_imm32 = 32'd0;
+				  t_ppc[`PPC_RESV] = 1'b1;
+			       end
+			     /* stwcx.: serializing, so it allocates with r_resv final.  Held:
+			      * a store with update whose int half (P_STWCX) writes CR0 in
+			      * place; not held, core.sv drops the store half at allocation */
+			     10'd150:
+			       begin
+				  t_op = SW;
+				  t_mem = 1'b1;
+				  t_store = 1'b1;
+				  t_srcA = w_ra0;
+				  t_srcA_v = 1'b1;
+				  t_srcC = w_rb;
+				  t_srcC_v = 1'b1;
+				  t_srcB = w_rd;
+				  t_srcB_v = 1'b1;
+				  t_imm32 = 32'd0;
+				  t_ea_upd = 1'b1;
+				  t_int = 1'b1;
+				  t_ser = 1'b1;
+				  t_ppc[`PPC_RESV] = 1'b1;
+			       end
+			     /* dcbz: the lmw/stmw sequencer's eight word stores of zero (AR_ZERO)
+			      * over the DCBZ_BLOCK-byte block */
+			     10'd1014:
+			       begin
+				  t_op = SW;
+				  t_mem = 1'b1;
+				  t_store = 1'b1;
+				  t_srcA = w_ra0;
+				  t_srcA_v = 1'b1;
+				  t_srcC = w_rb;
+				  t_srcC_v = 1'b1;
+				  t_srcB = 'd0;
+				  t_srcB_v = 1'b1;
+				  t_imm32 = 32'd0;
+				  t_multi = 1'b1;
+				  t_ppc[`PPC_DCBZ] = 1'b1;
 			       end
 			     /* cache hints and ordering: nops (TSO memory, coherent L1I) */
 			     10'd54, 10'd86, 10'd246, 10'd278, 10'd982, 10'd598, 10'd854:
@@ -877,7 +970,8 @@ module decode_ppc(
 	uop_b.pc = pc;
 	uop_b.pred_target = insn_pred_target;
 	uop_b.bpu_idx = bpu_idx;
-	uop_b.is_int = 1'b1;
+	uop_b.is_int = !t_b_mem;
+	uop_b.is_mem = t_b_mem;
 	uop_b.cache_act = CA_NONE;
 	uop_b.asi = 8'h0a;
 

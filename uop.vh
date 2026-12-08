@@ -232,11 +232,17 @@ typedef enum logic [8:0]
     * flag registers in place (through the flag retire RAT) */
    P_MFCR,      /* rd = the 32-bit CR */
    P_MTCRF,     /* the fields in imm[7:0] (FXM) from R[srcA] */
-   P_CRLOG_SER  /* a CR logical op over several fields: {jmp_imm, imm} =
+   P_CRLOG_SER, /* a CR logical op over several fields: {jmp_imm, imm} =
 		 * {op[17:15], ba[14:10], bb[9:5], bt[4:0]} */
+   P_STWCX,     /* stwcx.'s int half: CR0 = {0, 0, ea_upd (the store half
+		 * exists: the reservation was held), SO} */
+   P_TW         /* tw/twi: trap (an arch fault: error mode) if the TO conditions
+		 * in cond hold for R[srcA] vs operand 2 */
    } opcode_t;
 
 /* uop.ppc bits */
+/* lwarx / stwcx. (stwcx. is the serializing one): core.sv r_resv */
+`define PPC_RESV 0
 `define PPC_BI 2:1
 `define PPC_AA 3
 `define PPC_LK 4
@@ -245,6 +251,9 @@ typedef enum logic [8:0]
 `define PPC_OE 5
 `define PPC_RC 6
 `define PPC_REC 7
+/* dcbz: one of core.sv's eight sequenced word stores of zero; the AGU puts
+ * the word imm[4:2] at the 32-byte block of (rA|0) + rB (exec.sv w_agu) */
+`define PPC_DCBZ 8
 /* XER's renamed files (uop.xsrc / uop.xdst index) */
 `define XCA 0
 `define XSO 1
@@ -364,7 +373,7 @@ typedef struct packed {
    logic [`LG_ICC_PRF_ENTRIES-1:0] icc_dst;
    logic 			    flags_src_valid;   /* SPARC: srcC is the icc (flags RAT) */
    logic 			    flags_dst_valid;   /* SPARC: dst also takes icc */
-   logic [3:0] 		    cond;              /* SPARC Bicc/FBfcc/Ticc condition; PPC bc: BO[4:1] */
+   logic [4:0] 		    cond;              /* PPC bc: BO[4:1] (cond[3:0]); tw/twi: TO */
    logic [3:0] 		    fsrc;              /* PPC: the flag register flags_src_valid reads */
    logic [3:0] 		    fdst;              /* PPC: the flag register flags_dst_valid writes */
    /* PPC: XER's renamed files, [XCA] CA and [XSO] {SO, OV}: which a uop reads
@@ -374,7 +383,7 @@ typedef struct packed {
    logic [1:0] 		    xdst_valid;
    logic [1:0][`LG_XER_PRF_ENTRIES-1:0] xsrc;
    logic [1:0][`LG_XER_PRF_ENTRIES-1:0] xdst;
-   logic [7:0] 		    ppc;               /* PPC: PPC_* bits */
+   logic [8:0] 		    ppc;               /* PPC: PPC_* bits */
    logic 		    crack0;            /* uop0 of a cracked instruction: not an architectural retirement */
    logic 			    is_call;           /* SPARC call / jmpl rd=%o7 (return stack push) */
    logic 			    is_ret;            /* SPARC ret / retl: jmpl %i7+8 / %o7+8, rd %g0 */
