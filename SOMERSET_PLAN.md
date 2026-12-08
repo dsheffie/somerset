@@ -164,6 +164,59 @@ Out-of-context synth + P&R of core_l1d_l1i, xczu3eg, 100 MHz:
   ship with the same path at +0.028 (it came with r9999 4c161c7, the store
   queue / non-blocking L1D); a fix belongs in the shared L1D, not here.
 
+## Linux user programs on the RTL (2026-12-08)
+`ooo_core -u -f prog [-a args...]` (and `ppc_iss -u ... -a`): static glibc
+binaries under the checker.  An `sc` halts the RTL (ARCH_FAULT ->
+FLUSH_FOR_HALT writes back and invalidates the L1D and L2); the ISS runs the
+syscall once, the bytes it wrote (state_t::sc_wr) are copied into the RTL's
+memory, and the RTL resumes at a fixed stub (0xffff8000: lwz/mtcrf/lwz from a
+data slot, then sc) that loads r3 and CR0, then at sc + 4.  The process entry
+registers get in the same way (lmw r1 from a slot).  The checker skips the
+stubs' retirements.
+* A resume from HALT now goes through DRAIN and RAT like a mispredict restart
+  (core.sv): after a fault the younger ROB entries, their renames, their
+  queued uops and machine_clr were left behind (harmless at reset only).
+* Cost: each syscall halts for ~70K cycles (mostly the L2 flush); the testbench
+  reports them ("cycles in flush/halt").  To subtract, or to replace with a
+  cheaper coherent write path, before any syscall-heavy timing.
+* lwarx/stwcx.: core.sv r_resv, set when a lwarx retires, cleared when a
+  stwcx. retires.  stwcx. serializes, so it allocates with r_resv final: held,
+  a store with update whose int half (P_STWCX) writes CR0 in place; not held,
+  its store half is dropped at allocation.  The address is not compared (the
+  architecture leaves a mismatch undefined; the ISS matches, qemu compares).
+  One processor: nothing else clears it yet (snoops, once DMA/OS matter).
+* dcbz: the lmw/stmw sequencer's eight word stores of zero; the AGU forces
+  EA[4:0] = {k, 00} (uop.ppc[PPC_DCBZ]).
+* lwzux/lbzux/lhzux/lhaux with rB = rD cracked load-first read the loaded rD
+  for the update: now add-first (uop b may be a load).  TODO (MMU): a fault on
+  the load is then taken with rA already updated.
+* ppc_tests/rsv.S (dcbz, lwarx/stwcx., rB = rD update loads).
+* Next blocker: glibc's __libc_start_call_main calls _setjmp (stfd f14-f31)
+  before main, so every glibc program needs FP loads/stores on the RTL.
+  For the integer work: a soft-float toolchain instead (below).
+
+## Soft-float CINT95 + misaligned stores (2026-12-08)
+* Toolchain: ~/bakeoff/buildroot configs/bakeoff_ppc_sf_defconfig (stock
+  BR2_POWERPC_SOFT_FLOAT, 604e) -> /mnt/ssd/bakeoff-ppc-sf (toolchain only; /
+  is full).  CINT95 -> ~/bakeoff/bin/ppc.sf: no FP instructions at all; all 8
+  match the SPEC test outputs under qemu-ppc and ppc_iss.
+* Misaligned-store census (ISS, test inputs): gcc 514 inside a line + 452
+  crossing, ijpeg 256 inside, perl ~40 inside + 6 crossing, the rest none.
+* Misaligned stores, any alignment, no trap (stores are not single-copy atomic
+  when misaligned, so the halves need not be visible together):
+  - inside the 16-byte line: one access.  make_mask/sb_line take any byte
+    offset; the port-1 merge is a byte-mask merge.
+  - across it: the first half is the same store truncated at the line (mask,
+    sb_line); the second (mem_req_t.split_hi) is the bytes past it, to PA + 16
+    at the same offset and the next L1D set.  The LSU slot (r_mem_sched_sp)
+    commits twice: after the first half's st_done it re-arms (ph) instead of
+    freeing.  A younger store may not commit until the second half has gone
+    (t_mem_cmt_all); a younger load parks (BLK_SB_CONFLICT) on any older live
+    crossing store (l1d r_sb_split) until both halves drain.
+  - TODO (MMU): PA + 16 is wrong across a page; the second half needs its own
+    translation before the store retires.
+* ppc_tests/misst.S.
+
 ## FP plan (user, 2026-12-07; not started)
 * FMA: reuse the r9999 MIPS IV madd plumbing somerset still carries (ENABLE_MIPS4:
   uop fp_srcC / fp_regfile rd4 / scheduler srcC wakeup / exec's 2*FPU_LAT+1 slot
