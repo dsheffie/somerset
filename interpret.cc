@@ -13,6 +13,7 @@
 #include "disassemble.hh"
 #include "helper.hh"
 #include "globals.hh"
+#include "uart16550.hh"
 
 /* somerset PowerPC user-level ISS (see interpret.hh).  Instruction fields use
  * the PowerPC books' big-endian bit numbering only in comments; the code
@@ -43,6 +44,17 @@ std::ostream &operator<<(std::ostream &out, const state_t &s) {
   }
   out << "cr " << s.get_cr() << "  lr " << s.r[AR_LR] << "  ctr " << s.r[AR_CTR]
       << "  xer " << s.get_xer() << "\n";
+  if(s.oea) {
+    out << "msr " << s.msr << "  srr0 " << s.srr0 << "  srr1 " << s.srr1 << "  dec " << s.dec
+	<< "  dec_pending " << s.dec_pending << "  tb " << s.tb << "\n";
+    out << std::dec << "exceptions:";
+    for(uint32_t v = 0; v < 32; v++) {
+      if(s.exc_count[v]) {
+	out << " 0x" << std::hex << (v << 8) << std::dec << "=" << s.exc_count[v];
+      }
+    }
+    out << "\n";
+  }
   out << std::dec;
   return out;
 }
@@ -60,13 +72,321 @@ static inline uint32_t be(uint32_t x) {
 static inline uint64_t be(uint64_t x) {
   return __builtin_bswap64(x);
 }
+/* an exception raised partway through an instruction (translation,
+ * alignment): execPPC catches it and vectors.  DAR/DSISR are already set; the
+ * cause bits go to SRR1.  vec 0: the ISS halted (error mode) instead. */
+struct ppc_exc_t {
+  uint32_t vec;
+  uint32_t cause;
+};
+
+static void halt_error(state_t *s, const char *why, uint32_t insn);
+
+static void halt_unsupported(state_t *s, const char *why, uint32_t addr) {
+  std::cerr << "ISS: " << why << " (address " << std::hex << addr << ") at pc " << s->pc << std::dec << "\n";
+  s->brk = true;
+  s->error_mode = true;
+  throw ppc_exc_t{0, 0};
+}
+
+/* --system: physical accesses above 0xf0000000 go to the board's devices */
+static uint32_t io_ld(state_t *s, uint32_t pa, uint32_t size) {
+  if(size == 1 and (pa & ~7u) == UART_PA) {
+    return s->uart->read_reg(pa & 7);
+  }
+  halt_unsupported(s, "bus error (load)", pa);
+  return 0;
+}
+static void io_st(state_t *s, uint32_t pa, uint32_t size, uint32_t v) {
+  if(size == 1 and (pa & ~7u) == UART_PA) {
+    s->uart->write_reg(pa & 7, static_cast<uint8_t>(v));
+    return;
+  }
+  if(size == 4 and pa == SIMCTL_PA) {
+    s->exit_code = static_cast<int32_t>(v);
+    s->brk = true;
+    return;
+  }
+  halt_unsupported(s, "bus error (store)", pa);
+}
+static inline bool is_io(state_t *s, uint32_t pa) {
+  return s->oea and pa >= 0xf0000000u;
+}
+template <typename T>
+static T phys_ld(state_t *s, uint32_t pa) {
+  if(is_io(s, pa)) {
+    return static_cast<T>(io_ld(s, pa, sizeof(T)));
+  }
+  return be(s->mem.get<T>(pa));
+}
+template <typename T>
+static void phys_st(state_t *s, uint32_t pa, T v) {
+  if(is_io(s, pa)) {
+    io_st(s, pa, sizeof(T), static_cast<uint32_t>(v));
+    return;
+  }
+  s->mem.set<T>(pa, be(v));
+}
+
+/* ---- translation (OEA, the 604's: BATs, segments, hashed page table) ---- */
+enum class acc_t { fetch, load, store };
+
+/* ISI cause bits (SRR1) and DSI cause bits (DSISR) */
+#define XC_NOXLATE 0x40000000u   /* no BAT, no PTE */
+#define XC_NOEXEC  0x10000000u   /* ISI: N=1 segment or guarded page */
+#define XC_PROT    0x08000000u   /* protection */
+#define XC_STORE   0x02000000u   /* DSI: the access was a store */
+
+[[noreturn]] static void xlate_fault(state_t *s, uint32_t ea, acc_t acc, uint32_t cause) {
+  if(acc == acc_t::fetch) {
+    throw ppc_exc_t{0x400, cause};
+  }
+  s->dar = ea;
+  s->dsisr = cause | ((acc == acc_t::store) ? XC_STORE : 0);
+  throw ppc_exc_t{0x300, 0};
+}
+
+/* BAT n maps ea when its valid bit for the current privilege is set and ea
+ * matches BEPI outside the block-length mask; PA = BRPN with the masked EA
+ * bits passed through.  *pp = the block's PP. */
+static bool bat_xlate(state_t *s, const uint32_t (*bat)[2], uint32_t ea, uint32_t *pa, uint32_t *pp) {
+  for(uint32_t n = 0; n < 4; n++) {
+    const uint32_t u = bat[n][0], l = bat[n][1];
+    if(not (u & ((s->msr & MSR_PR) ? 1u : 2u))) {
+      continue;
+    }
+    const uint32_t mask = ~(((u >> 2) & 0x7ffu) << 17) & 0xfffe0000u;
+    if((ea & mask) != (u & mask)) {
+      continue;
+    }
+    *pa = (l & mask) | (ea & ~mask);
+    *pp = l & 3;
+    return true;
+  }
+  return false;
+}
+
+/* EA -> PA for one access of a page (the caller splits page crossers).  The
+ * walk sets R on every permitted access and C on every permitted store, by
+ * rewriting PTE word 1 (no R/C update when the access faults). */
+static uint32_t xlate(state_t *s, uint32_t ea, acc_t acc) {
+  const bool fetch = (acc == acc_t::fetch);
+  const bool store = (acc == acc_t::store);
+  if(not (s->msr & (fetch ? MSR_IR : MSR_DR))) {
+    return ea;
+  }
+  uint32_t pa = 0, pp = 0;
+  if(bat_xlate(s, fetch ? s->ibat : s->dbat, ea, &pa, &pp)) {
+    if(pp == 0 or (store and pp != 2)) {
+      xlate_fault(s, ea, acc, XC_PROT);
+    }
+    return pa;
+  }
+  const uint32_t srv = s->sr[ea >> 28];
+  if(srv & 0x80000000u) {
+    if(fetch) {
+      xlate_fault(s, ea, acc, XC_NOEXEC);
+    }
+    halt_unsupported(s, "direct-store segment (T=1)", ea);
+  }
+  if(fetch and (srv & 0x10000000u)) {
+    xlate_fault(s, ea, acc, XC_NOEXEC);
+  }
+  const uint32_t vsid = srv & 0xffffffu;
+  const uint32_t pi = (ea >> 12) & 0xffffu;
+  const uint32_t key = (s->msr & MSR_PR) ? ((srv >> 29) & 1) : ((srv >> 30) & 1);
+  const uint32_t hash = (vsid & 0x7ffffu) ^ pi;
+  for(uint32_t h = 0; h < 2; h++) {
+    const uint32_t hh = h ? (~hash & 0x7ffffu) : hash;
+    const uint32_t pteg = (s->sdr1 & 0xfe000000u) |
+      ((((s->sdr1 >> 16) & 0x1ffu) | ((hh >> 10) & s->sdr1 & 0x1ffu)) << 16) | ((hh & 0x3ffu) << 6);
+    const uint32_t want = 0x80000000u | (vsid << 7) | (h << 6) | (pi >> 10);
+    for(uint32_t i = 0; i < 8; i++) {
+      const uint32_t pte = pteg + 8 * i;
+      if(phys_ld<uint32_t>(s, pte) != want) {
+	continue;
+      }
+      const uint32_t w1 = phys_ld<uint32_t>(s, pte + 4);
+      pp = w1 & 3;
+      const bool ok = key ? (pp != 0 and (not store or pp == 2)) : (not store or pp != 3);
+      if(not ok) {
+	xlate_fault(s, ea, acc, XC_PROT);
+      }
+      if(fetch and (w1 & 0x8)) {   /* G: no fetch from guarded storage */
+	xlate_fault(s, ea, acc, XC_NOEXEC);
+      }
+      const uint32_t nw1 = w1 | 0x100u | (store ? 0x80u : 0);
+      if(nw1 != w1) {
+	phys_st<uint32_t>(s, pte + 4, nw1);
+      }
+      return (w1 & 0xfffff000u) | (ea & 0xfffu);
+    }
+  }
+  xlate_fault(s, ea, acc, XC_NOXLATE);
+}
+
+/* a data access of sizeof(T) bytes.  A page crosser translates both pages
+ * before touching either (a store faults whole); a fault on the second page
+ * reports that page's first byte in DAR, so the OS maps the page that
+ * missed. */
 template <typename T>
 static T ld_mem(state_t *s, uint32_t ea) {
-  return be(s->mem.get<T>(ea));
+  const uint32_t pa = xlate(s, ea, acc_t::load);
+  if((ea & 0xfffu) + sizeof(T) <= 0x1000u) {
+    return phys_ld<T>(s, pa);
+  }
+  const uint32_t pa2 = xlate(s, (ea + sizeof(T) - 1) & ~0xfffu, acc_t::load);
+  T v = 0;
+  for(uint32_t i = 0; i < sizeof(T); i++) {
+    const uint32_t b = ea + i;
+    const uint32_t bpa = ((b ^ ea) & ~0xfffu) ? (pa2 | (b & 0xfffu)) : (pa + i);
+    v = static_cast<T>((v << 8) | phys_ld<uint8_t>(s, bpa));
+  }
+  return v;
 }
 template <typename T>
 static void st_mem(state_t *s, uint32_t ea, T v) {
-  s->mem.set<T>(ea, be(v));
+  const uint32_t pa = xlate(s, ea, acc_t::store);
+  if((ea & 0xfffu) + sizeof(T) <= 0x1000u) {
+    phys_st<T>(s, pa, v);
+    return;
+  }
+  const uint32_t pa2 = xlate(s, (ea + sizeof(T) - 1) & ~0xfffu, acc_t::store);
+  for(uint32_t i = 0; i < sizeof(T); i++) {
+    const uint32_t b = ea + i;
+    const uint32_t bpa = ((b ^ ea) & ~0xfffu) ? (pa2 | (b & 0xfffu)) : (pa + i);
+    phys_st<uint8_t>(s, bpa, static_cast<uint8_t>(v >> (8 * (sizeof(T) - 1 - i))));
+  }
+}
+
+uint32_t get_insn_word(state_t *s) {
+  try {
+    return phys_ld<uint32_t>(s, xlate(s, s->pc, acc_t::fetch));
+  }
+  catch(ppc_exc_t &) {
+    return 0;
+  }
+}
+
+/* --system: vector to an exception.  SRR1 = the saved MSR bits plus the
+ * cause; the new MSR keeps ME, IP and ILE and clears the rest (LE = ILE). */
+static void take_exc(state_t *s, uint32_t vec, uint32_t srr0, uint32_t cause) {
+  s->exc_count[(vec >> 8) & 31]++;
+  s->srr0 = srr0;
+  s->srr1 = (s->msr & MSR_SRR1_MASK) | cause;
+  s->msr &= (MSR_ME | MSR_IP | MSR_ILE);
+  if(s->msr & MSR_ILE) {
+    s->msr |= MSR_LE;
+  }
+  s->pc = ((s->msr & MSR_IP) ? 0xfff00000u : 0) | vec;
+}
+
+/* program exception SRR1 causes */
+#define PX_ILLEGAL 0x00080000u
+#define PX_PRIV    0x00040000u
+#define PX_TRAP    0x00020000u
+
+/* the alignment exception's DSISR (PEM 6.4.6): the instruction's opcode
+ * bits, rD/rS, and rA for the update forms */
+static uint32_t align_dsisr(uint32_t insn) {
+  const uint32_t opcd = insn >> 26;
+  uint32_t v = 0;
+  if(opcd == 31) {
+    v |= ((insn >> 1) & 3) << 15;          /* insn[29:30] -> DSISR[15:16] */
+    v |= ((insn >> 6) & 1) << 14;          /* insn[25] -> DSISR[17] */
+    v |= ((insn >> 7) & 0xf) << 10;        /* insn[21:24] -> DSISR[18:21] */
+  }
+  else {
+    v |= ((insn >> 26) & 1) << 14;         /* insn[5] -> DSISR[17] */
+    v |= ((insn >> 27) & 0xf) << 10;       /* insn[1:4] -> DSISR[18:21] */
+  }
+  v |= ((insn >> 21) & 31) << 5;           /* rD/rS -> DSISR[22:26] */
+  v |= (insn >> 16) & 31;                  /* rA -> DSISR[27:31] */
+  return v;
+}
+[[noreturn]] static void align_fault(state_t *s, uint32_t ea, uint32_t insn) {
+  s->dar = ea;
+  s->dsisr = align_dsisr(insn);
+  throw ppc_exc_t{0x600, 0};
+}
+
+/* --system: a supervisor-only instruction in problem state */
+static void need_sup(state_t *s) {
+  if(s->msr & MSR_PR) {
+    throw ppc_exc_t{0x700, PX_PRIV};
+  }
+}
+
+/* --system: mfspr/mtspr of an OEA SPR (XER, LR and CTR stay in exec_x31).  SPR
+ * numbers with bit 4 set are supervisor-only.  An SPR the 604e lacks is an
+ * illegal instruction (reported once, to see what an OS pokes). */
+static bool oea_spr(state_t *s, uint32_t spr, bool mt, uint32_t rd) {
+  if(spr & 0x10) {
+    need_sup(s);
+  }
+  const uint32_t v = s->gpr(rd);
+  uint32_t *reg = nullptr;
+  static uint32_t pmu[8] = {0};   /* MMCR0/1, PMC1-4, SIA, SDA: storage only */
+  switch(spr)
+    {
+    case 18:  reg = &s->dsisr; break;
+    case 19:  reg = &s->dar; break;
+    case 22:  reg = &s->dec; break;
+    case 25:  reg = &s->sdr1; break;
+    case 26:  reg = &s->srr0; break;
+    case 27:  reg = &s->srr1; break;
+    case 272: case 273: case 274: case 275:
+      reg = &s->sprg[spr - 272];
+      break;
+    case 282: reg = &s->ear; break;
+    case 268: case 269:   /* TBL/TBU: read only (mftb's numbers) */
+      if(mt) {
+	throw ppc_exc_t{0x700, PX_ILLEGAL};
+      }
+      s->gpr(rd) = static_cast<uint32_t>((spr == 268) ? s->tb : (s->tb >> 32));
+      return true;
+    case 284: case 285:   /* TBL/TBU: write only */
+      if(not mt) {
+	throw ppc_exc_t{0x700, PX_ILLEGAL};
+      }
+      s->tb = (spr == 284) ? ((s->tb & ~0xffffffffull) | v) :
+	((s->tb & 0xffffffffull) | (static_cast<uint64_t>(v) << 32));
+      return true;
+    case 287:             /* PVR: read only */
+      if(not mt) {
+	s->gpr(rd) = PVR_604E;
+      }
+      return true;
+    case 1008: reg = &s->hid0; break;
+    case 1009: reg = &s->hid1; break;
+    case 1010: reg = &s->iabr; break;
+    case 1013: reg = &s->dabr; break;
+    case 1023: reg = &s->pir; break;
+    case 952: case 953: case 954: case 955: case 956: case 957: case 958: case 959:
+      reg = &pmu[spr - 952];
+      break;
+    default:
+      if(spr >= 528 and spr <= 543) {
+	const uint32_t n = (spr - 528) & 7;
+	reg = (spr < 536) ? &s->ibat[n >> 1][n & 1] : &s->dbat[n >> 1][n & 1];
+	break;
+      }
+      {
+	static bool reported[1024] = {false};
+	if(not reported[spr]) {
+	  reported[spr] = true;
+	  fprintf(stderr, "ISS: %s of unimplemented spr %u at pc 0x%x\n", mt ? "mtspr" : "mfspr", spr, s->pc);
+	}
+      }
+      throw ppc_exc_t{0x700, PX_ILLEGAL};
+    }
+  if(mt) {
+    *reg = v;
+  }
+  else {
+    s->gpr(rd) = *reg;
+  }
+  return true;
 }
 
 static inline uint32_t sext16(uint32_t x) {
@@ -501,6 +821,9 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
       return true;
     case 4:     /* tw */
       if(trap_cond(rd, va, vb)) {
+	if(s->oea) {
+	  throw ppc_exc_t{0x700, PX_TRAP};
+	}
 	halt_error(s, "trap (tw)", insn);
       }
       return true;
@@ -563,6 +886,9 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
     case 339:   /* mfspr */
     case 467: { /* mtspr */
       const uint32_t spr = ra | (rb << 5);
+      if(s->oea and spr != 1 and spr != 8 and spr != 9) {
+	return oea_spr(s, spr, xo == 467, rd);
+      }
       if(spr != 1 and spr != 8 and spr != 9) {
 	halt_error(s, "unimplemented spr", insn);
 	return true;
@@ -618,6 +944,9 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
     }
     case 20: {  /* lwarx */
       const uint32_t ea = a0 + vb;
+      if(s->oea and (ea & 3)) {
+	align_fault(s, ea, insn);
+      }
       s->gpr(rd) = ld_mem<uint32_t>(s, ea);
       s->resv_valid = true;
       s->resv_addr = ea;
@@ -625,6 +954,9 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
     }
     case 150: { /* stwcx. */
       const uint32_t ea = a0 + vb;
+      if(s->oea and (ea & 3)) {
+	align_fault(s, ea, insn);
+      }
       /* the reservation's address is not compared (the architecture leaves a
        * mismatch undefined): as the RTL (core.sv r_resv), not qemu */
       const bool ok = s->resv_valid;
@@ -717,10 +1049,59 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
       return true;
     }
 
-      /* cache and ordering ops: no caches in the ISS */
-    case 54: case 86: case 246: case 278: case 470: case 982:   /* dcbst dcbf dcbtst dcbt dcbi icbi */
-    case 598: case 854:                                         /* sync eieio */
+      /* cache and ordering ops: no caches in the ISS.  With the OEA they
+       * still translate: dcbst, dcbf and icbi fault as loads, dcbi as a
+       * store; dcbt and dcbtst never fault */
+    case 54: case 86: case 982:   /* dcbst dcbf icbi */
+      if(s->oea) {
+	(void)xlate(s, a0 + vb, acc_t::load);
+      }
       return true;
+    case 470:                     /* dcbi */
+      if(s->oea) {
+	need_sup(s);
+	(void)xlate(s, a0 + vb, acc_t::store);
+      }
+      return true;
+    case 246: case 278:           /* dcbtst dcbt */
+    case 598: case 854:           /* sync eieio */
+      return true;
+
+      /* OEA: MSR, segment registers, TLB management, timebase */
+    case 83: case 146: case 210: case 242: case 595: case 659:
+    case 306: case 566: case 371: {
+      if(not s->oea) {
+	return false;
+      }
+      if(xo != 371) {
+	need_sup(s);
+      }
+      switch(xo)
+	{
+	case 83:  s->gpr(rd) = s->msr; break;                     /* mfmsr */
+	case 146:                                                 /* mtmsr */
+	  s->msr = vs & MSR_MTMSR_MASK;
+	  if(s->msr & MSR_LE) {
+	    halt_unsupported(s, "little-endian mode", s->msr);
+	  }
+	  break;
+	case 210: s->sr[(insn >> 16) & 15] = vs; break;           /* mtsr */
+	case 242: s->sr[vb >> 28] = vs; break;                    /* mtsrin */
+	case 595: s->gpr(rd) = s->sr[(insn >> 16) & 15]; break;   /* mfsr */
+	case 659: s->gpr(rd) = s->sr[vb >> 28]; break;            /* mfsrin */
+	case 306: case 566: break;                 /* tlbie tlbsync: no TLB in the ISS */
+	case 371: {                                               /* mftb */
+	  const uint32_t tbr = ra | (rb << 5);
+	  if(tbr != 268 and tbr != 269) {
+	    return false;
+	  }
+	  s->gpr(rd) = static_cast<uint32_t>((tbr == 268) ? s->tb : (s->tb >> 32));
+	  break;
+	}
+	default: break;
+	}
+      return true;
+    }
     case 1014: {   /* dcbz */
       const uint32_t ea = (a0 + vb) & ~(DCBZ_BLOCK - 1u);
       for(uint32_t i = 0; i < DCBZ_BLOCK; i += 4) {
@@ -785,13 +1166,47 @@ static bool exec_x19(state_t *s, uint32_t insn, uint32_t *npc) {
     case 193: set_crb(s, bt, a ^ b); return true;          /* crxor */
     case 150:   /* isync */
       return true;
+    case 50:    /* rfi: the saved MSR bits back from SRR1, pc from SRR0 */
+      if(not s->oea) {
+	return false;
+      }
+      need_sup(s);
+      s->msr = (s->msr & ~MSR_SRR1_MASK) | (s->srr1 & MSR_SRR1_MASK);
+      if(s->msr & MSR_LE) {
+	halt_unsupported(s, "little-endian mode", s->msr);
+      }
+      *npc = s->srr0 & ~3u;
+      return true;
     default:
       return false;
     }
 }
 
-void execPPC(state_t *s) {
-  const uint32_t insn = ld_mem<uint32_t>(s, s->pc);
+/* --system: every FP instruction (loads and stores included) raises FP
+ * unavailable while MSR[FP] is clear */
+static bool is_fp_insn(uint32_t insn) {
+  const uint32_t opcd = insn >> 26;
+  if(opcd >= 48 and opcd <= 55) {
+    return true;
+  }
+  if(opcd == 59 or opcd == 63) {
+    return true;
+  }
+  if(opcd == 31) {
+    switch((insn >> 1) & 0x3ff)
+      {
+      case 535: case 567: case 599: case 631:
+      case 663: case 695: case 727: case 759: case 983:
+	return true;
+      default:
+	return false;
+      }
+  }
+  return false;
+}
+
+static void exec_one(state_t *s) {
+  const uint32_t insn = phys_ld<uint32_t>(s, xlate(s, s->pc, acc_t::fetch));
   uint32_t npc = s->pc + 4;
   const uint32_t opcd = insn >> 26;
   const uint32_t rd = (insn >> 21) & 31, ra = (insn >> 16) & 31;
@@ -803,11 +1218,17 @@ void execPPC(state_t *s) {
   if(globals::trace_retirement) {
     std::cout << std::hex << s->pc << " " << insn << " " << getAsmString(insn, s->pc) << std::dec << "\n";
   }
+  if(s->oea and not (s->msr & MSR_FP) and is_fp_insn(insn)) {
+    throw ppc_exc_t{0x800, 0};
+  }
 
   switch(opcd)
     {
     case 3:     /* twi */
       if(trap_cond(rd, va, simm)) {
+	if(s->oea) {
+	  throw ppc_exc_t{0x700, PX_TRAP};
+	}
 	halt_error(s, "trap (twi)", insn);
       }
       break;
@@ -859,6 +1280,9 @@ void execPPC(state_t *s) {
     case 17:    /* sc */
       if(s->user_emu) {
 	emu_syscall(s);
+      }
+      else if(s->oea) {
+	throw ppc_exc_t{0xc00, 0};
       }
       else {
 	halt_error(s, "sc", insn);
@@ -1006,6 +1430,9 @@ void execPPC(state_t *s) {
     }
 
   if(not ok) {
+    if(s->oea) {
+      throw ppc_exc_t{0x700, PX_ILLEGAL};
+    }
     halt_error(s, "unimplemented instruction", insn);
   }
   if(s->error_mode) {
@@ -1013,4 +1440,35 @@ void execPPC(state_t *s) {
   }
   s->pc = npc;
   s->icnt++;
+}
+
+/* one instruction, or one exception.  The timebase and the decrementer tick
+ * once per call; the decrementer exception is requested when DEC[0] goes 0 ->
+ * 1, held until MSR[EE], and cleared when taken.  An exception does not count
+ * as an instruction: SRR0 = the faulting instruction, or the next one for sc
+ * (and for an interrupt, the one not yet executed). */
+void execPPC(state_t *s) {
+  s->tb++;
+  const uint32_t odec = s->dec--;
+  if(not (odec >> 31) and (s->dec >> 31)) {
+    s->dec_pending = true;
+  }
+  if(s->oea and s->dec_pending and (s->msr & MSR_EE)) {
+    s->dec_pending = false;
+    take_exc(s, 0x900, s->pc, 0);
+    return;
+  }
+  try {
+    exec_one(s);
+  }
+  catch(ppc_exc_t &e) {
+    if(s->error_mode) {
+      return;
+    }
+    if(not s->oea) {
+      halt_error(s, "exception without --system", get_insn_word(s));
+      return;
+    }
+    take_exc(s, e.vec, (e.vec == 0xc00) ? (s->pc + 4) : s->pc, e.cause);
+  }
 }

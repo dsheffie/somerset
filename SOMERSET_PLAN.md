@@ -176,9 +176,16 @@ stubs' retirements.
 * A resume from HALT now goes through DRAIN and RAT like a mispredict restart
   (core.sv): after a fault the younger ROB entries, their renames, their
   queued uops and machine_clr were left behind (harmless at reset only).
-* Cost: each syscall halts for ~70K cycles (mostly the L2 flush); the testbench
-  reports them ("cycles in flush/halt").  To subtract, or to replace with a
-  cheaper coherent write path, before any syscall-heavy timing.
+* Cost: a flushing halt is ~70K cycles (mostly the L2 walk); the testbench
+  reports the halt cycles ("cycles in flush/halt").  Since 2026-12-08 only a
+  syscall that may write guest memory (interpret.cc syscall_writes_memory:
+  read, _llseek, statx, brk, mmap2, ...; and exit, for the final compare)
+  flushes: the testbench raises core input halt_no_flush otherwise (sim only).
+  The return stub carries r3/CR0 as immediates in code written fresh for each
+  syscall (512-byte slots from 0xe0000000), so a skipped flush leaves nothing
+  stale.  vortex's startup is all file I/O (read, _llseek): still ~70K cycles
+  per syscall there, negligible over a whole run (~2200 in 6.3G insns).  Next
+  step if it matters: small writes (_llseek's 8 bytes) as stores in the stub.
 * lwarx/stwcx.: core.sv r_resv, set when a lwarx retires, cleared when a
   stwcx. retires.  stwcx. serializes, so it allocates with r_resv final: held,
   a store with update whose int half (P_STWCX) writes CR0 in place; not held,
@@ -216,6 +223,110 @@ stubs' retirements.
   - TODO (MMU): PA + 16 is wrong across a page; the second half needs its own
     translation before the store retires.
 * ppc_tests/misst.S.
+* csmith (2026-12-08; scratchpad csm.sh: csmith 2.3.0, soft-float -O2 static,
+  qemu-ppc reference, ppc_iss, ooo_core --user under the checker when under 5M
+  insns): seeds 1-406 -> 341 pass, 47 too long for qemu's 10 s, 18 hung.  All
+  18: a line-crossing load (packed struct fields) whose first half missed under
+  another miss.  BLK_MISS is cache-owned (the miss queue answers it, no wake),
+  and the partial answer re-armed the LSU slot for its second half but left
+  the BLK_MISS code, so it never issued again.  Fixed (exec.sv: a partial
+  answer clears the block); ppc_tests/misld2.S (cold lines) hangs without it.
+
+## Supervisor mode + MMU plan (user, 2026-12-08; not started)
+Order changed: supervisor/MMU before FP -- Linux boots with a soft-float
+userland (user).  MMU = the 604's: BATs + 16 segment registers + a hardware
+hashed page table walk (user picked it over the 603's software TLB reload and
+BookE).  Platform: the minimum inside somerset now, but every core-side choice
+must also suit a later real SoC that is a 604-based Mac (user), as Kodiak is to
+the SS-20.  So the core gets only OEA state; devices stay out of it.
+
+Architected state (OEA, 604e):
+* MSR (EE PR FP ME FE0 SE BE FE1 IP IR DR RI LE ILE POW), SRR0/1, SPRG0-3, DAR,
+  DSISR, SDR1, SR0-15, IBAT0-3/DBAT0-3, DEC, TBL/TBU, PVR (604e), HID0, PIR.
+  HID0's cache-control bits are accepted and ignored (the caches are always
+  on and coherent; ENABLE_COHERENT_L1I covers icbi).
+* exceptions: 0x100 reset, 0x200 machine check, 0x300 DSI, 0x400 ISI, 0x500
+  external, 0x600 alignment, 0x700 program (illegal, privileged, trap), 0x800
+  FP unavailable (every FP op, as MSR[FP] never matters without an FPU), 0x900
+  decrementer, 0xC00 sc, 0xD00 trace.  The vector base follows MSR[IP].  SRR0
+  gets the faulting or next pc, SRR1 the MSR bits plus the cause bits, and the
+  new MSR clears IR DR EE PR FP FE SE BE RI and sets LE from ILE.
+* instructions: mtmsr/mfmsr, rfi, mtspr/mfspr (privileged SPRs), mtsr/mfsr/
+  mtsrin/mfsrin, tlbie, tlbsync, mftb, dcbi/dcbf/dcbst/icbi, eieio, sync,
+  isync.  Privileged ones in user mode raise a program exception.
+
+Translation:
+* real mode when MSR[IR]/[DR] is clear (EA = PA).
+* BAT match first (BEPI/BL/Vs/Vp, BRPN/WIMG/PP); else the segment register
+  picked by EA[0:3] gives VSID/Ks/Kp/N.  T=1 (direct store) is not supported.
+* HTAB walk: primary hash = VSID[5:23] ^ page index, PTEG address = HTABORG |
+  (hash & HTABMASK) << 6; 8 PTEs; then the secondary hash (~hash, H=1).  A miss
+  in both -> DSI/ISI with the "no PTE" bit, and Linux's hash_page fills it.
+* the walker reuses the SRMMU walker FSM and its R/M rule as R/C: R set at
+  walk time, C only by a mark walk once the store is at the ROB head.
+* the TLBs stay EA-tagged and hold the page's rights for user and supervisor,
+  so MSR[PR] needs no flush.  BAT, SR and SDR1 writes are serializing and
+  flush the TLBs, the L2 TLB and the walk cache.  BAT hits fill the TLB with
+  4KB pieces of the block, so the lookup path does not change.  tlbie flushes
+  by page index (any VSID), like the 604.
+* the page-crossing misaligned access TODOs (the split store's PA + 16, and
+  the load-with-update fault ordering) come due here.
+
+Platform (minimal, ISS testbench only): RAM at PA 0, a 16550 UART, the in-core
+DEC/TB, a flat device tree; Linux built as a simpleImage with the DTB inside,
+so no firmware.  A small arch/powerpc/platforms board file (like the
+embedded6xx boards), patched in the bakeoff buildroot.  No interrupt
+controller at first (8250 polling); the Mac SoC brings its own later.
+
+Steps:
+1. ISS: the state, exceptions, translation and walk above, plus directed
+   tests per exception and translation case; then a full-system ppc_iss mode
+   (kernel + UART + DEC) that boots the kernel to a shell.
+2. Kernel: the bakeoff_ppc_sf toolchain plus a 604e book3s_32 kernel for the
+   board.  qemu-system-ppc (not installed) is only a sanity check on the
+   ISS's MMU semantics, e.g. by running the directed tests on g3beige.
+3. RTL: MSR and the SPRs as committed state on the serializing slow path;
+   exceptions vector from the ROB head; rfi serializing; translation in the
+   walker; DEC/external interrupts taken at the head.  The checker compares
+   the supervisor state.
+4. Linux on the RTL under the checker, with the OS co-sim harness for random
+   start points.
+
+### Step 1 status (2026-12-08): ISS done, Linux boots to a busybox shell
+`ppc_iss -s` (state_t::oea): the OEA state above, exceptions as C++ throws
+caught in execPPC (vector, SRR0/1, new MSR), rfi, the privileged SPRs (an
+unknown SPR is an illegal instruction, reported once), mtsr/mfsr/mtsrin/
+mfsrin, tlbie/tlbsync (no TLB in the ISS: every access walks), mftb.
+Translation: real mode, BAT, segment, HTAB walk with R/C, the protection
+keys, N and guarded-fetch ISIs.  A page-crossing access translates both
+pages before touching either; a fault on the second page reports that
+page's first byte in DAR (so the OS maps the page that missed).  The
+timebase and DEC tick once per instruction.  An exception does not count as
+an instruction.
+* Not modeled (halts in error mode, or noted): MSR[SE]/[BE] trace, external
+  interrupts (no PIC), machine check (a bus error halts), LE mode, T=1
+  segments, IABR/DABR (stored only); alignment exceptions only for
+  misaligned lwarx/stwcx. (the hardware handles every other misaligned
+  access).
+* Devices (uart16550.hh, io_ld/io_st): 16550 at PA 0xf0000000 (TX to
+  stdout, RX polls stdin; IIR names RDA/THRI per IER, since the 8250
+  driver's poll timer only moves bytes when IIR names a source), and the
+  sim-control register at PA 0xf0001000 (a store ends the run, the value is
+  the exit code).
+* Directed tests: ppc_tests/sys/ (run.sh): exc.S (sc, illegal, trap, FP
+  unavailable, MSR[FP], problem state and privilege, SPRs, alignment, the
+  timebase, DEC with EE on and EE off) and mmu.S (primary/secondary/API PTE
+  lookup, R/C, no-PTE and protection DSIs, page-crossing stores, BAT block
+  length and Vs/Vp, user keys, guarded/N/no-PTE ISIs, fetch through a PTE
+  and an IBAT).  The hashes in mmu.S are worked by hand, not by the ISS's
+  formula.
+* Linux: ~/bakeoff/somerset/build.sh (kernel 7.1-rc7 worktree
+  ~/bakeoff/linux-ppc + ~/bakeoff/linux-ppc-somerset.patch: board file
+  embedded6xx/somerset.c, somerset.dts, simpleImage; static soft-float
+  busybox initramfs).  PPC_BOOK3S_604 only (the 603 SW-TLB path off).
+  __setup_cpu_604 runs no FP instruction, so PPC_FPU=y (it cannot be turned
+  off on 6xx) is harmless with a soft-float userland.  Boot to the busybox
+  prompt is ~280M instructions; ~150M instructions/s on the ISS.
 
 ## FP plan (user, 2026-12-07; not started)
 * FMA: reuse the r9999 MIPS IV madd plumbing somerset still carries (ENABLE_MIPS4:

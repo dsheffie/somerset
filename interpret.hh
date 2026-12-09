@@ -14,9 +14,12 @@
 
 class state_t;
 
-/* somerset: 32-bit PowerPC (604-level UISA) golden ISS.  User level only for
- * now: no MSR/SPR supervisor state, no MMU (EA = PA), no interrupts -- an
- * illegal instruction, trap or unimplemented op halts in error mode.
+/* somerset: 32-bit PowerPC (604e-level) golden ISS.  Without --system it is
+ * user level only (EA = PA, no supervisor state): an illegal instruction, trap
+ * or unimplemented op halts in error mode, as the RTL without an OEA.  With
+ * --system (state_t::oea) it adds the 604e OEA -- MSR and the supervisor
+ * SPRs, exceptions and rfi, BATs + segments + the hashed page table walk,
+ * DEC/TB -- and the minimal board's devices (SOMERSET_PLAN.md).
  *
  * Every architected integer-side register lives in ONE flat array indexed the
  * way the RTL's rename indexes its architectural registers, so the checker's
@@ -48,6 +51,38 @@ enum arch_reg : uint32_t {
 
 /* cache block size for dcbz: the 604's 32 bytes (Linux ppc32 assumes it) */
 #define DCBZ_BLOCK 32
+
+/* MSR (OEA, 32-bit; LSB numbering) */
+#define MSR_POW (1u << 18)
+#define MSR_ILE (1u << 16)
+#define MSR_EE  (1u << 15)
+#define MSR_PR  (1u << 14)
+#define MSR_FP  (1u << 13)
+#define MSR_ME  (1u << 12)
+#define MSR_FE0 (1u << 11)
+#define MSR_SE  (1u << 10)
+#define MSR_BE  (1u << 9)
+#define MSR_FE1 (1u << 8)
+#define MSR_IP  (1u << 6)
+#define MSR_IR  (1u << 5)
+#define MSR_DR  (1u << 4)
+#define MSR_RI  (1u << 1)
+#define MSR_LE  (1u << 0)
+/* the MSR bits an exception saves in SRR1 and rfi restores (PEM 6.4) */
+#define MSR_SRR1_MASK 0x0000ff73u
+/* the MSR bits mtmsr writes */
+#define MSR_MTMSR_MASK (MSR_SRR1_MASK | MSR_ILE | MSR_POW)
+
+/* 604e PVR (version 9, revision 2.2) */
+#define PVR_604E 0x00090202u
+
+/* --system platform: the minimal board (SOMERSET_PLAN.md).  RAM from PA 0;
+ * a 16550 UART (byte registers, no shift); a sim-control register whose
+ * write ends the run with the written value as the exit code. */
+#define UART_PA   0xf0000000u
+#define SIMCTL_PA 0xf0001000u
+
+class uart16550_t;
 
 class state_t {
 public:
@@ -82,6 +117,27 @@ public:
    * The RTL testbench, whose ISS runs each syscall once, copies them into the
    * RTL's memory */
   std::vector<std::pair<uint32_t, uint32_t>> sc_wr;
+
+  /* --system: the OEA (supervisor state, exceptions, translation, the
+   * platform's devices).  Off, every exception halts in error mode and the
+   * supervisor instructions are unimplemented, as the RTL without an OEA */
+  bool oea = false;
+  uint32_t msr = 0;
+  uint32_t srr0 = 0, srr1 = 0;
+  uint32_t sprg[4] = {0};
+  uint32_t dar = 0, dsisr = 0;
+  uint32_t sdr1 = 0;
+  uint32_t sr[16] = {0};
+  uint32_t ibat[4][2] = {{0}};   /* [n][0] = upper, [n][1] = lower */
+  uint32_t dbat[4][2] = {{0}};
+  uint32_t hid0 = 0, hid1 = 0, pir = 0, ear = 0, iabr = 0, dabr = 0;
+  /* timebase and decrementer: one tick per instruction */
+  uint64_t tb = 0;
+  uint32_t dec = 0;
+  bool dec_pending = false;
+  uart16550_t *uart = nullptr;
+  /* exceptions taken, by vector offset >> 8 (0x100-0x1f00) */
+  uint64_t exc_count[32] = {0};
 
   sparse_mem &mem;
   state_t(sparse_mem &m) : mem(m) {}
@@ -131,6 +187,8 @@ std::ostream &operator<<(std::ostream &out, const state_t &s);
 
 void initState(state_t *s);
 void execPPC(state_t *s);
+/* the instruction at s->pc (translated when MSR[IR]); 0 when its fetch faults */
+uint32_t get_insn_word(state_t *s);
 /* --user: one Linux ppc32 syscall (sc at s->pc; the caller advances pc) */
 void emu_syscall(state_t *s);
 /* --user: may syscall num write guest memory (emu_syscall's sc_wr), or end
