@@ -3066,6 +3066,9 @@ module exec(clk,
 	  begin
 	     n_mem_sched_issued[mem_rsp_lsu_idx] = 1'b0;
 	     n_mem_sched_ph[mem_rsp_lsu_idx] = 1'b1;
+	     /* the first half may have been answered from the miss queue after a
+	      * cache-owned block (BLK_MISS): that answer is its wake */
+	     n_mem_sched_blk[mem_rsp_lsu_idx] = BLK_NONE;
 	  end
 	if(mem_blk_valid)
 	  begin
