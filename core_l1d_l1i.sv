@@ -21,6 +21,7 @@ module core_l1d_l1i(clk,
 		    in_flush_mode,
 		    resume,
 		    resume_pc,
+		    halt_no_flush,
 		    ready_for_resume,
 		    
 		    mem_req_valid, 
@@ -142,6 +143,8 @@ module core_l1d_l1i(clk,
    input logic step;
    input logic resume;
    input logic [(`M_WIDTH-1):0] resume_pc;
+   /* an arch fault halts without a cache flush (top.cc --user, sim only) */
+   input logic 			halt_no_flush;
    output logic 		in_flush_mode;
    output logic 		ready_for_resume;
    
@@ -1258,6 +1261,7 @@ module core_l1d_l1i(clk,
 	     .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	     .head_of_rob_ptr(head_of_rob_ptr),
 	     .resume_pc(resume_pc),
+	     .halt_no_flush(halt_no_flush),
 	     .ready_for_resume(ready_for_resume),  
 	     .flush_req_l1d(flush_req_l1d),
 	     .flush_req_l1i(flush_req_l1i),

@@ -68,6 +68,7 @@ module core(clk,
 	    drain_ds_complete,
 	    dead_rob_mask,
 	    resume_pc,
+	    halt_no_flush,
 	    ready_for_resume,
 	    flush_req_l1d,
 	    flush_req_l1i,
@@ -188,6 +189,9 @@ module core(clk,
    output logic head_of_rob_ptr_valid;
    output logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
    input logic resume;
+   /* an arch fault halts without writing back the caches (the testbench's
+    * --user syscalls that write no guest memory; tied 0 otherwise) */
+   input logic halt_no_flush;
    input logic single_step;
    /* HW_TOPDOWN counter select / value (registered; see the counter bank) */
    input logic [3:0] pmu_sel;
@@ -2592,8 +2596,13 @@ module core(clk,
 	       n_epc = t_rob_head.pc;
 	       t_bump_rob_head = 1'b1;
 	       n_pending_break = 1'b1;
-	       n_flush_req_l1d = 1'b1;
+	       n_flush_req_l1d = !halt_no_flush;
 	       n_l1i_flush_complete = 1'b1;
+	       if(halt_no_flush)
+		 begin
+		    n_l1d_flush_complete = 1'b1;
+		    n_l2_flush_complete = 1'b1;
+		 end
 	       n_state = FLUSH_FOR_HALT;
 	    end
 	  DEAD:

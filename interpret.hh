@@ -133,5 +133,8 @@ void initState(state_t *s);
 void execPPC(state_t *s);
 /* --user: one Linux ppc32 syscall (sc at s->pc; the caller advances pc) */
 void emu_syscall(state_t *s);
+/* --user: may syscall num write guest memory (emu_syscall's sc_wr), or end
+ * the program?  The RTL testbench flushes the caches at the halt only then */
+bool syscall_writes_memory(uint32_t num);
 
 #endif

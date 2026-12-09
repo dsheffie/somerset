@@ -13,15 +13,16 @@
  * memory.  The SPARC testbench (devices, checkpoints, snoop storms) is in
  * superdupersparc's top.cc.
  *
- * --user: Linux ppc32 user programs (static glibc).  An `sc' still halts the
- * RTL (FLUSH_FOR_HALT writes back and invalidates the L1D and L2); the ISS runs
- * the syscall once (the checker's ss, or s without the checker), the bytes it
- * wrote are copied into the RTL's memory, and the RTL resumes at sc_stub, which
- * loads the result (r3, CR0 with SO = error) from sc_slot and halts again at
- * its own sc; the RTL then resumes at the program's sc + 4.  The process entry
- * state (r1, r3-r7: loadelf.cc setup_user_stack) gets in the same way: the RTL
- * starts at the entry stub, which loads r1-r31 and halts.  The checker skips
- * the stubs' retirements. */
+ * --user: Linux ppc32 user programs (static glibc).  An `sc' halts the RTL;
+ * the ISS runs the syscall once (the checker's ss, or s without the checker)
+ * and the bytes it wrote are copied into the RTL's memory -- so the halt writes
+ * back and invalidates the L1D and L2 first (FLUSH_FOR_HALT) when the syscall
+ * may write guest memory, and skips that otherwise (halt_no_flush).  The RTL
+ * then runs a return stub written for this syscall (below), which sets r3 and
+ * CR0 (SO = error) and halts again, and resumes at the program's sc + 4.  The
+ * process entry state (r1, r3-r7: loadelf.cc setup_user_stack) gets in through
+ * the entry stub, which loads r1-r31 and halts.  The checker skips the stubs'
+ * retirements. */
 
 bool globals::enClockFuncts = false;
 uint64_t globals::cycle = 0;
@@ -32,16 +33,19 @@ bool globals::report_syscalls = false;
 static state_t *s = nullptr;
 static state_t *ss = nullptr;
 
-/* --user: the syscall return and process entry stubs and their data slots,
- * outside any user mapping (rA = 0 with a negative displacement reaches them):
- *   SC_STUB:    lwz r3, -0x7f00(0); mtcrf 0x80, r3; lwz r3, -0x7efc(0); sc
- *   ENTRY_STUB: lmw r1, -0x7e00(0); sc */
-static const uint32_t SC_STUB = 0xffff8000u;
-static const uint32_t SC_STUB_END = SC_STUB + 12;      /* its sc */
+/* --user: the stubs, outside any user mapping; the checker skips every pc at
+ * or above STUB_REGION (the ISS never runs them):
+ *   ENTRY_STUB, once at the start: lmw r1, -0x7e00(0) (ENTRY_SLOT); sc
+ *   a syscall's return stub, written for each one at the next RET_STUB_STRIDE
+ *   slot of [STUB_REGION, RET_STUB_TOP): lis r3, CR0 << 12; mtcrf 0x80, r3;
+ *   lis r3, hi; ori r3, r3, lo; sc.  The result rides in the immediates and
+ *   the address is new, so no cache holds a stale copy when the halts skip the
+ *   flush; the stride keeps a next-line prefetch off the next stub (by the
+ *   wrap, a million stubs later, every old line is long gone). */
+static const uint32_t STUB_REGION = 0xe0000000u;
+static const uint32_t RET_STUB_TOP = 0xff000000u;
+static const uint32_t RET_STUB_STRIDE = 512;
 static const uint32_t ENTRY_STUB = 0xffff8010u;
-static const uint32_t ENTRY_STUB_END = ENTRY_STUB + 4;
-static const uint32_t STUBS_END = ENTRY_STUB + 8;
-static const uint32_t SC_SLOT = 0xffff8100u;           /* CR0 << 28, then r3 */
 static const uint32_t ENTRY_SLOT = 0xffff8200u;        /* r1-r31 */
 static const uint32_t SC_INSN = 0x44000002u;
 
@@ -286,11 +290,9 @@ int main(int argc, char **argv) {
   load_elf(binary.c_str(), s);
   load_elf(binary.c_str(), ss);
   if(user) {
-    const uint32_t stub[6] = {0x80608100u, 0x7c680120u, 0x80608104u, SC_INSN, 0xb8208200u, SC_INSN};
     for(sparse_mem *m : {sm0, sm1}) {
-      for(uint32_t i = 0; i < 6; i++) {
-	put_word(m, SC_STUB + 4 * i, stub[i]);
-      }
+      put_word(m, ENTRY_STUB, 0xb8208200u);   /* lmw r1, -0x7e00(0) */
+      put_word(m, ENTRY_STUB + 4, SC_INSN);
       for(uint32_t i = 1; i < 32; i++) {
 	put_word(m, ENTRY_SLOT + 4 * (i - 1), s->gpr(i));
       }
@@ -306,6 +308,9 @@ int main(int argc, char **argv) {
   /* --user: a halt to resume from (sc_resume), at sc_resume_pc */
   bool sc_resume = false;
   uint32_t sc_resume_pc = 0, sc_return_pc = s->pc;
+  /* the RTL is in a stub (it writes no memory: its halt needs no flush) */
+  bool in_stub = user;
+  uint32_t ret_stub = STUB_REGION;   /* the next return stub's address */
   uint64_t n_syscalls = 0, sc_cycles = 0;
   /* the RTL's memory against the ISS's (after a halt: the caches are flushed) */
   auto memory_matches = [&]() {
@@ -388,7 +393,7 @@ int main(int argc, char **argv) {
     bool stub_retired = false;
     for(int i = 0; i < n_retire; i++) {
       const uint32_t rpc = static_cast<uint32_t>(retire_pcs[i]);
-      if(user and (rpc >= SC_STUB) and (rpc < STUBS_END)) {
+      if(user and (rpc >= STUB_REGION)) {
 	/* the stubs: not the program's, the ISS never runs them */
 	stub_retired = true;
 	last_retire = 0;
@@ -465,6 +470,10 @@ int main(int argc, char **argv) {
       break;
     }
     tb->resume = 0;
+    /* a halt flushes the caches only when the syscall may write guest memory
+     * (the ISS, in lockstep with retirement, is at the faulting instruction) */
+    tb->halt_no_flush = user and enable_checker and
+      (in_stub or ((get_insn(ss->pc, ss) == SC_INSN) and not syscall_writes_memory(ss->gpr(0))));
     if(user and ((tb->core_state == 0) or (tb->core_state == 1) or (tb->core_state == 7))) {
       ++sc_cycles;   /* FLUSH_FOR_HALT, HALT, HALT_WAIT_FOR_RESTART */
     }
@@ -473,9 +482,10 @@ int main(int argc, char **argv) {
 	tb->resume = 1;
 	tb->resume_pc = sc_resume_pc;
 	sc_resume = false;
+	in_stub = (sc_resume_pc >= STUB_REGION);
       }
     }
-    else if(tb->got_break and user and ((tb->epc == SC_STUB_END) or (tb->epc == ENTRY_STUB_END))) {
+    else if(tb->got_break and user and (tb->epc >= STUB_REGION)) {
       /* a stub has loaded the registers: back to the program */
       sc_resume = true;
       sc_resume_pc = sc_return_pc;
@@ -518,13 +528,20 @@ int main(int argc, char **argv) {
 	}
 	break;
       }
+      const uint32_t stub[5] = {0x3c600000u | ((e->r[AR_CR0] & 0xf) << 12),   /* lis r3, CR0 << 12 */
+				0x7c680120u,                                 /* mtcrf 0x80, r3 */
+				0x3c600000u | (e->gpr(3) >> 16),             /* lis r3, hi */
+				0x60630000u | (e->gpr(3) & 0xffff),          /* ori r3, r3, lo */
+				SC_INSN};
       for(sparse_mem *m : {sm0, sm1}) {
-	put_word(m, SC_SLOT, (e->r[AR_CR0] & 0xf) << 28);
-	put_word(m, SC_SLOT + 4, e->gpr(3));
+	for(uint32_t i = 0; i < 5; i++) {
+	  put_word(m, ret_stub + 4 * i, stub[i]);
+	}
       }
       sc_return_pc = epc + 4;
       sc_resume = true;
-      sc_resume_pc = SC_STUB;
+      sc_resume_pc = ret_stub;
+      ret_stub = ((ret_stub + RET_STUB_STRIDE) >= RET_STUB_TOP) ? STUB_REGION : (ret_stub + RET_STUB_STRIDE);
     }
     else if(tb->got_break) {
       /* the RTL halted in error mode at epc without retiring it: the ISS must

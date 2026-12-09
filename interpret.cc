@@ -200,6 +200,25 @@ static int host_open_flags(uint32_t f) {
  * programs (CFP95).  Number in r0, args in r3-r8, result in r3; an error
  * returns the positive errno with CR0.SO set.  File descriptors are the
  * host's (0-2 shared).  A 64-bit argument takes an aligned register pair. */
+bool syscall_writes_memory(uint32_t num) {
+  switch(num)
+    {
+    case 1:     /* exit, exit_group: the final memory compare */
+    case 234:
+    case 3:     /* read */
+    case 140:   /* _llseek */
+    case 383:   /* statx */
+    case 45:    /* brk */
+    case 192:   /* mmap2 */
+    case 173:   /* rt_sigaction */
+    case 190:   /* ugetrlimit */
+    case 359:   /* getrandom */
+      return true;
+    default:
+      return false;
+    }
+}
+
 void emu_syscall(state_t *s) {
   s->sc_wr.clear();
   const uint32_t num = s->gpr(0);
