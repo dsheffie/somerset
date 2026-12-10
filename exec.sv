@@ -1,5 +1,6 @@
 `include "uop.vh"
 `include "rob.vh"
+`include "fp_ppc.vh"
 
 `ifdef VERILATOR
 import "DPI-C" function void report_exec(input int int_valid, 
@@ -18,9 +19,10 @@ import "DPI-C" function void report_exec(input int int_valid,
 
 module exec(clk, 
 	    reset,
-	    core_fcsr_we,
-	    core_fcsr_cause6,
-	    core_fcsr_flags5,
+	    core_fpf0_we,
+	    core_fpf0,
+	    core_fpf1_we,
+	    core_fpf1,
 `ifdef VERILATOR
 	    clear_cnt,
 `endif
@@ -28,6 +30,9 @@ module exec(clk,
 	    ds_done,
 	    flag_rrat,
 	    xso_rrat,
+	    oea,
+	    oea_rdata,
+	    sr_file,
 	    restart_complete,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
@@ -35,6 +40,7 @@ module exec(clk,
 	    uq_wait,
 	    mq_wait,
 	    fp_uq_wait,
+	    br_uq_wait,
 	    dbg_memop_idx,
 	    dbg_memop_pc,
 	    uq_full,
@@ -58,7 +64,7 @@ module exec(clk,
 	    mem_rsp_dst_ptr_in,
 	    mem_rsp_dst_valid_in,
 	    mem_rsp_fp_dst_in,
-	    mem_rsp_fp_merge,
+	    mem_rsp_fp_sgl,
 	    mem_rsp_fp_hi,
 	    mem_rsp_fp_pres,
 	    mem_rsp_rob_ptr,
@@ -87,11 +93,12 @@ module exec(clk,
    input logic clk;
    input logic reset;
        
-   /* FSR update from retire: a retiring FPop sets cexc (its exceptions), ORs
-    * them into aexc and clears ftt */
-   input logic		      core_fcsr_we;
-   input logic [5:0]	      core_fcsr_cause6;  /* {E,V,Z,O,U,I} this op raised */
-   input logic [4:0]	      core_fcsr_flags5;  /* {V,Z,O,U,I} to OR into aexc */
+   /* FPSCR update from retire: the FPSCR effect (rob.vh FPF_*) of the FP ops
+    * retiring this cycle, the head's [0] then the next's [1] */
+   input logic		      core_fpf0_we;
+   input logic [`FPF_W-1:0]   core_fpf0;
+   input logic		      core_fpf1_we;
+   input logic [`FPF_W-1:0]   core_fpf1;
 
    
 
@@ -110,6 +117,12 @@ module exec(clk,
    input logic [8*`LG_ICC_PRF_ENTRIES-1:0] flag_rrat;
    /* the committed XER {SO, OV} entry (serializing mullwo/divwo/divwuo) */
    input logic [`LG_XER_PRF_ENTRIES-1:0] xso_rrat;
+   /* P_MFOEA: the committed OEA register the serializing op names (core.sv),
+    * and the segment registers for mfsrin */
+   input logic [31:0] oea_rdata;
+   /* --system: a misaligned lwarx/stwcx. takes the alignment exception */
+   input logic oea;
+   input logic [15:0][31:0] sr_file;
    input logic restart_complete;
    input logic head_of_rob_ptr_valid;
    input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
@@ -119,6 +132,7 @@ module exec(clk,
    output logic [N_ROB_ENTRIES-1:0]  uq_wait;
    output logic [N_ROB_ENTRIES-1:0]  mq_wait;
    output logic [N_ROB_ENTRIES-1:0]  fp_uq_wait;
+   output logic [N_ROB_ENTRIES-1:0]  br_uq_wait;
    /* DEBUG: ROB-indexed PC of the last memory op scheduled into each ROB slot.
     * Written at the one-mem-op-per-cycle schedule point (t_pop_mem_uq); survives
     * squash (only overwritten when the slot is reused).  Snarfed by rob index to
@@ -159,7 +173,7 @@ module exec(clk,
    input logic [`LG_PRF_ENTRIES-1:0] mem_rsp_dst_ptr_in;
    input logic 			     mem_rsp_dst_valid_in;
    input logic 			     mem_rsp_fp_dst_in;
-   input logic 			     mem_rsp_fp_merge;   /* FR=0 lwc1 merge */
+   input logic 			     mem_rsp_fp_sgl;   /* lfs: widen the single */
    input logic 			     mem_rsp_fp_hi;
    input logic [31:0]		     mem_rsp_fp_pres;
    input logic [`MEM_WIDTH-1:0]	     mem_rsp_load_data;
@@ -244,25 +258,17 @@ module exec(clk,
    logic [N_FP_PRF_ENTRIES-1:0]   r_fp_prf_inflight, n_fp_prf_inflight;
 
    logic 			  t_wr_int_prf;
-   /* the FP control register (SPARC FSR layout until the PowerPC FPSCR): RD 31:30,
-    * TEM 27:23, NS 22, ftt 16:14, aexc 9:5, cexc 4:0.  The FPU's flags are
-    * {V,Z,O,U,I}; the FSR's {NV,OF,UF,DZ,NX} (sparc_exc). */
+   /* the PowerPC FPSCR (not renamed: SOMERSET_PLAN.md FP plan), IBM bit n at
+    * bit 31 - n (fp_ppc.vh).  Retiring FP ops apply their effect in order
+    * (core_fpf*); the FPSCR ops and FP record forms serialize and write it in
+    * place (t_fpscr_we).  FP ops read RN as a stable value: an RN write
+    * serializes */
    logic [31:0]			  r_fcsr, n_fcsr;
-   function automatic logic [4:0] sparc_exc(input logic [4:0] f);
-      begin
-	 sparc_exc = {f[4], f[2], f[1], f[3], f[0]};
-      end
-   endfunction
-   wire [1:0] w_fsr_rd = r_fcsr[31:30];
-   /* FSR.NS: denormals flush to zero instead of punting (fp_nan.vh fp_ftz); like RD,
-    * stable per FP op */
-`ifdef FP_FLUSH_TO_ZERO
-   wire       w_fsr_ns = 1'b1;   /* machine.vh: NS always on */
-`else
-   wire       w_fsr_ns = r_fcsr[22];
-`endif
-   /* TEM in the FPU's flag order */
-   wire [4:0] w_fsr_tem = {r_fcsr[27], r_fcsr[24], r_fcsr[26], r_fcsr[25], r_fcsr[23]};
+   logic			  t_fpscr_we;
+   logic [31:0]			  t_fpscr_new;
+   wire [1:0] w_fsr_rd = r_fcsr[1:0];   /* RN: the units' rm encoding */
+   /* never flush: denormals are IEEE (NI is ignored) */
+   wire       w_fsr_ns = 1'b0;
    
    logic	t_overflow;
    logic	t_trap;
@@ -352,6 +358,12 @@ module exec(clk,
    logic [`M_WIDTH-1:0] t_iwb_data;
    logic [3:0] 	t_iwb_icc;
    logic [`LG_ICC_PRF_ENTRIES-1:0] t_iwb_icc_dst;
+   /* somerset fcmp: the FP side's CR field write (the single-cycle path's
+    * completion), the second flag writeback beside the ALU's */
+   logic 	r_cvt_fcmp;
+   logic [3:0] 	r_cvt_cc;
+   logic [`LG_ICC_PRF_ENTRIES-1:0] r_cvt_icc_dst;
+   logic 	w_fcc_wb;
    logic [31:0] w_s_op2;	/* SPARC operand 2 (the datapath below) */
    logic [127:0] w_div_y;	/* uni_divider: {remainder, quotient} */
    logic [(`M_WIDTH*2)-1:0] t_mul_result;
@@ -377,6 +389,7 @@ module exec(clk,
    logic 			    w_fdiv_ready, w_fdiv_complete, w_fdiv_denorm;
    logic [63:0] 		    w_fdiv_y;
    logic [4:0] 			    w_fdiv_fflags;
+   logic 			    w_fdiv_fr;
    logic [`LG_ROB_ENTRIES-1:0] 	    w_fdiv_rob_ptr;
    logic [`LG_PRF_ENTRIES-1:0] 	    w_fdiv_dst_ptr;
    logic 			    t_div_complete;
@@ -440,6 +453,10 @@ module exec(clk,
    /* a plain store that crosses the 16-byte line (seen at its address pass):
     * it commits twice, the second half (ph) after the first drains */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sp, n_mem_sched_sp;
+   /* ... and its address passes: the first (at EA) answers partial, then the
+    * entry replays as the second (xa: at the next line, split_hi), which
+    * translates the second line on its own -- it may be on another page */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_xa, n_mem_sched_xa;
    logic [31:0] 		   r_mem_sched_part[N_MEM_SCHED_ENTRIES-1:0];
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_sel, n_mem_sched_sd_sel;  /* store data read issued */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_ok, n_mem_sched_sd_ok;    /* store data in the l1d */
@@ -472,7 +489,8 @@ module exec(clk,
    logic 	r_restart_color;
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_uq_older_st, r_mem_uq_older_ep;
    /* store data capture */
-   logic 	t_sd_go, r_sd_go, r_sd_fp, r_sd_fp_hi, r_sd_zero;
+   logic 	t_sd_go, r_sd_go, r_sd_fp, r_sd_fp_cvt, r_sd_zero;
+   logic [1:0] 	r_sd_brx;   /* stwbrx/sthbrx: 1 word, 2 halfword */
    logic [`LG_PRF_ENTRIES-1:0] t_sd_src;
    logic [`LG_MEM_SCHED_ENTRIES-1:0] r_sd_idx;
    logic [`LG_ROB_ENTRIES-1:0] r_sd_rob;
@@ -489,8 +507,10 @@ module exec(clk,
 
    always_comb
      begin
-	uq_full = t_uq_full || t_mem_uq_full || t_fp_uq_full;
-	uq_next_full = t_uq_next_full || t_mem_uq_next_full || t_fp_uq_next_full;
+	/* the branch queue takes at most one branch a cycle (core.sv), so its full
+	 * flag covers a two-uop push too */
+	uq_full = t_uq_full || t_mem_uq_full || t_fp_uq_full || t_br_uq_full;
+	uq_next_full = t_uq_next_full || t_mem_uq_next_full || t_fp_uq_next_full || t_br_uq_full;
      end
    
    always_ff@(posedge clk)
@@ -698,6 +718,7 @@ module exec(clk,
 	      int_copy.op = u.ppc[`PPC_RESV] ? P_STWCX : S_ADD;
 	      int_copy.srcB = u.srcC;
 	      int_copy.srcB_valid = u.srcC_valid;
+	      int_copy.fp_srcB_valid = 1'b0;   /* stfdu / stfsu: the store data is FP */
 	      int_copy.srcC_valid = 1'b0;
 	      int_copy.is_mem = 1'b0;
 	      int_copy.is_store = 1'b0;
@@ -1189,9 +1210,11 @@ module exec(clk,
 						     (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq2.srcB))
 						     );
 	t_alu_alloc_icc_match = uq.flags_src_valid &&
-				(t_iwb & t_iwb_flags & (t_iwb_icc_dst == uq.icc_src));
+				((t_iwb & t_iwb_flags & (t_iwb_icc_dst == uq.icc_src)) |
+				 (w_fcc_wb & (r_cvt_icc_dst == uq.icc_src)));
 	t_alu_alloc2_icc_match = uq2.flags_src_valid &&
-				 (t_iwb & t_iwb_flags & (t_iwb_icc_dst == uq2.icc_src));
+				 ((t_iwb & t_iwb_flags & (t_iwb_icc_dst == uq2.icc_src)) |
+				  (w_fcc_wb & (r_cvt_icc_dst == uq2.icc_src)));
 	for(integer x = 0; x < 2; x = x + 1)
 	  begin
 	     t_alu_alloc_x_match[x] = uq.xsrc_valid[x] && t_iwb_x[x] && (int_uop.xdst[x] == uq.xsrc[x]);
@@ -1271,7 +1294,8 @@ module exec(clk,
 									 );
 
 		t_alu_icc_match[i] = r_alu_sched_uops[i].flags_src_valid &&
-				     (t_iwb & t_iwb_flags & (t_iwb_icc_dst == r_alu_sched_uops[i].icc_src));
+				     ((t_iwb & t_iwb_flags & (t_iwb_icc_dst == r_alu_sched_uops[i].icc_src)) |
+				      (w_fcc_wb & (r_cvt_icc_dst == r_alu_sched_uops[i].icc_src)));
 		t_alu_xca_match[i] = r_alu_sched_uops[i].xsrc_valid[`XCA] && t_iwb_x[`XCA] &&
 				     (int_uop.xdst[`XCA] == r_alu_sched_uops[i].xsrc[`XCA]);
 		t_alu_xso_match[i] = r_alu_sched_uops[i].xsrc_valid[`XSO] && t_iwb_x[`XSO] &&
@@ -1574,7 +1598,9 @@ module exec(clk,
        .complete(t_div_complete),
        .ready(t_div_ready),
        .div_ok(w_div_ok),
-       .fp_opcode(r_fp_iss_uop.op),
+       /* somerset: fdiv / fsqrt / fres run as the double ops (fp_sgl rounds to single) */
+       .fp_opcode(((r_fp_iss_uop.op == PF_DIV) || (r_fp_iss_uop.op == PF_RES)) ? DP_DIV :
+		  (r_fp_iss_uop.op == PF_SQRT) ? DP_SQRT : r_fp_iss_uop.op),
        .fp_start(t_fdiv_start),
 `ifdef ENABLE_MIPS4
        /* recip = 1.0 / fs: the constant dividend, fs as the divisor */
@@ -1582,11 +1608,13 @@ module exec(clk,
 		 ((r_fp_iss_uop.op == DP_RECIP) ? 64'h3ff0000000000000 : 64'h000000003f800000) : w_fp_srcA),
        .fp_src_b(((r_fp_iss_uop.op == SP_RECIP) || (r_fp_iss_uop.op == DP_RECIP)) ? w_fp_srcA : w_fp_srcB),
 `else
-       .fp_src_a(w_fp_srcA),
-       .fp_src_b(w_fp_srcB),
+       /* fres = 1.0 / frB (srcA) */
+       .fp_src_a((r_fp_iss_uop.op == PF_RES) ? 64'h3ff0000000000000 : w_fp_srcA),
+       .fp_src_b((r_fp_iss_uop.op == PF_RES) ? w_fp_srcA : w_fp_srcB),
 `endif
        .fp_rm(w_fsr_rd),
        .fp_ns(w_fsr_ns),
+       .fp_sgl(r_fp_iss_uop.ppc[`PPC_FSGL]),
        .fp_rob_ptr_in(r_fp_iss_uop.rob_ptr),
        .fp_dst_ptr_in(r_fp_iss_uop.dst),
        .fp_wb_slot_used(t_fdiv_wb_used),
@@ -1594,6 +1622,7 @@ module exec(clk,
        .fp_complete(w_fdiv_complete),
        .fp_y(w_fdiv_y),
        .fp_fflags(w_fdiv_fflags),
+       .fp_fr(w_fdiv_fr),
        .fp_denorm(w_fdiv_denorm),
        .fp_rob_ptr_out(w_fdiv_rob_ptr),
        .fp_dst_ptr_out(w_fdiv_dst_ptr)
@@ -1704,6 +1733,7 @@ module exec(clk,
    assign mq_wait = r_mq_wait;
    assign dbg_memop_pc = r_memop_pc[dbg_memop_idx];
    assign fp_uq_wait = r_fp_uq_wait;
+   assign br_uq_wait = r_br_uq_wait;
    
    
    always_ff@(posedge clk)
@@ -1756,14 +1786,11 @@ module exec(clk,
 	   * (mutually exclusive by r_fp_wb_bitvec) */
 	  .wrptr0(w_fp_wb0_ptr[`LG_FP_PRF_ENTRIES-1:0]),
 	  .wrptr1(mem_rsp_dst_ptr[`LG_FP_PRF_ENTRIES-1:0]),
-	  .wen0(w_fdiv_complete | w_fpu_result_valid | r_cvt_valid),
+	  .wen0(w_fdiv_complete | w_fpu_result_valid | (r_cvt_valid & r_cvt_fpd)),
 	  .wen1(mem_rsp_dst_valid & mem_rsp_fp_dst),
 	  .wr0(w_fp_wb0_data),
 	  /* FR=0 lwc1 merge: splice the loaded 32 into the fp_hi half, keep fp_pres. */
-	  .wr1(mem_rsp_fp_merge
-	       ? (mem_rsp_fp_hi ? {mem_rsp_load_data[31:0], mem_rsp_fp_pres}
-				: {mem_rsp_fp_pres, mem_rsp_load_data[31:0]})
-	       : mem_rsp_load_data),
+	  .wr1(mem_rsp_fp_sgl ? ppc_sgl_to_dbl(mem_rsp_load_data[31:0]) : mem_rsp_load_data),
 	  .rd0(w_fp_rawA),
 	  .rd1(w_fp_rawB),
 	  .rd2(r_fp_rd_srcB),
@@ -1808,7 +1835,7 @@ module exec(clk,
 	if(w_fpu_result_valid)
 	  n_fp_prf_inflight[w_fpu_dst_ptr[`LG_FP_PRF_ENTRIES-1:0]] = 1'b0;
 	/* single-cycle convert result clears its FP-dst inflight bit */
-	if(r_cvt_valid)
+	if(r_cvt_valid & r_cvt_fpd)
 	  n_fp_prf_inflight[r_cvt_dst[`LG_FP_PRF_ENTRIES-1:0]] = 1'b0;
 	if(t_iwb)
 	  begin
@@ -1838,7 +1865,12 @@ module exec(clk,
    wire [63:0] w_fpu_result;
    wire [4:0]  w_fpu_fflags;
    wire        w_fpu_denorm;
+   wire        w_fpu_fr;
    wire        w_fpu_result_valid, w_fpu_cmp_valid;   /* an arithmetic result / a compare */
+   /* the completing FP op's result and side table entry, after the PowerPC rules
+    * (fp_ppc.vh; see the r_fp_pre table) */
+   logic [63:0] t_fp_y;
+   logic [`FPF_W-1:0] t_fpf;
    wire [`LG_PRF_ENTRIES-1:0]     w_fpu_dst_ptr;
    wire [`LG_ROB_ENTRIES-1:0]     w_fpu_rob_ptr;
 
@@ -1861,7 +1893,11 @@ module exec(clk,
    wire [63:0] w_f2i_out, w_i2f_out, w_f2f_out;
    wire [4:0]  w_f2i_fflags, w_i2f_fflags, w_f2f_fflags;
    wire        w_f2f_denorm;
+   wire        w_f2i_fr, w_f2f_fr;
+   logic        r_cvt_fr;
+   logic [`FPF_W-1:0] r_cvt_fcmp_fpf;
    logic        r_cvt_valid;
+   logic        r_cvt_fpd;      /* it writes an FPR (not mtfsf / mtfsfi / mtfsb / mcrfs) */
    logic [`LG_PRF_ENTRIES-1:0] r_cvt_dst;
    logic [`LG_ROB_ENTRIES-1:0] r_cvt_rob;
    logic [63:0] r_cvt_result;
@@ -1885,44 +1921,62 @@ module exec(clk,
     * converts (bank0 writeback, complete at pop+2 via r_fp_wb_bitvec). */
    wire w_head_is_signop = (fp_uq.op == SP_ABS) || (fp_uq.op == DP_ABS) ||
 			   (fp_uq.op == SP_NEG) || (fp_uq.op == DP_NEG) ||
-			   (fp_uq.op == SP_MOV) || (fp_uq.op == DP_MOV);
+			   (fp_uq.op == SP_MOV) || (fp_uq.op == DP_MOV) || (fp_uq.op == PF_NABS);
    wire w_iss_is_signop  = (r_fp_iss_uop.op == SP_ABS) || (r_fp_iss_uop.op == DP_ABS) ||
 			   (r_fp_iss_uop.op == SP_NEG) || (r_fp_iss_uop.op == DP_NEG) ||
-			   (r_fp_iss_uop.op == SP_MOV) || (r_fp_iss_uop.op == DP_MOV);
+			   (r_fp_iss_uop.op == SP_MOV) || (r_fp_iss_uop.op == DP_MOV) ||
+			   (r_fp_iss_uop.op == PF_NABS);
+   /* the FPSCR ops (serializing): single-cycle too */
+   wire w_head_is_fpscr = (fp_uq.op == PF_MFFS) || (fp_uq.op == PF_MTFSF) || (fp_uq.op == PF_MTFSFI) ||
+			  (fp_uq.op == PF_MTFSB) || (fp_uq.op == PF_MCRFS);
+   wire w_iss_is_fpscr = (r_fp_iss_uop.op == PF_MFFS) || (r_fp_iss_uop.op == PF_MTFSF) ||
+			 (r_fp_iss_uop.op == PF_MTFSFI) || (r_fp_iss_uop.op == PF_MTFSB) ||
+			 (r_fp_iss_uop.op == PF_MCRFS);
+   /* somerset: frsp, fctiw[z] and fsel are single-cycle too; fdiv, fsqrt and fres
+    * run on the divider */
+   wire w_head_is_pfsc = (fp_uq.op == PF_FRSP) || (fp_uq.op == PF_FCTIW) || (fp_uq.op == PF_FSEL) ||
+			 (fp_uq.op == PF_FCMP);
+   wire w_iss_is_pfsc = (r_fp_iss_uop.op == PF_FRSP) || (r_fp_iss_uop.op == PF_FCTIW) ||
+			(r_fp_iss_uop.op == PF_FSEL) || (r_fp_iss_uop.op == PF_FCMP);
+   wire w_head_is_pds = (fp_uq.op == PF_DIV) || (fp_uq.op == PF_SQRT) || (fp_uq.op == PF_RES);
+   wire w_iss_is_pds = (r_fp_iss_uop.op == PF_DIV) || (r_fp_iss_uop.op == PF_SQRT) ||
+		       (r_fp_iss_uop.op == PF_RES);
    /* convert and signop are single-cycle (bitvec dist 2, fpu bypassed) */
-   wire w_head_is_sc = w_head_is_cvt | w_head_is_signop;
+   wire w_head_is_sc = w_head_is_cvt | w_head_is_signop | w_head_is_fpscr | w_head_is_pfsc;
 `ifdef ENABLE_MIPS4
    /* recip/rsqrt run on the divider too (uni_divider: 1.0 / fs, and its two-pass rsqrt) */
    wire w_head_is_ds = (fp_uq.op == SP_DIV) || (fp_uq.op == DP_DIV) ||
 		       (fp_uq.op == SP_SQRT) || (fp_uq.op == DP_SQRT) ||
 		       (fp_uq.op == SP_RECIP) || (fp_uq.op == DP_RECIP) ||
-		       (fp_uq.op == SP_RSQRT) || (fp_uq.op == DP_RSQRT);
+		       (fp_uq.op == SP_RSQRT) || (fp_uq.op == DP_RSQRT) || w_head_is_pds;
    wire w_iss_is_ds  = (r_fp_iss_uop.op == SP_DIV) || (r_fp_iss_uop.op == DP_DIV) ||
 		       (r_fp_iss_uop.op == SP_SQRT) || (r_fp_iss_uop.op == DP_SQRT) ||
 		       (r_fp_iss_uop.op == SP_RECIP) || (r_fp_iss_uop.op == DP_RECIP) ||
-		       (r_fp_iss_uop.op == SP_RSQRT) || (r_fp_iss_uop.op == DP_RSQRT);
+		       (r_fp_iss_uop.op == SP_RSQRT) || (r_fp_iss_uop.op == DP_RSQRT) || w_iss_is_pds;
    wire w_head_is_madd = (fp_uq.op == SP_MADD) || (fp_uq.op == DP_MADD) ||
 			 (fp_uq.op == SP_MSUB) || (fp_uq.op == DP_MSUB) ||
 			 (fp_uq.op == SP_NMADD) || (fp_uq.op == DP_NMADD) ||
 			 (fp_uq.op == SP_NMSUB) || (fp_uq.op == DP_NMSUB);
 `else
    wire w_head_is_ds = (fp_uq.op == SP_DIV) || (fp_uq.op == DP_DIV) ||
-		       (fp_uq.op == SP_SQRT) || (fp_uq.op == DP_SQRT);
+		       (fp_uq.op == SP_SQRT) || (fp_uq.op == DP_SQRT) || w_head_is_pds;
    wire w_iss_is_ds  = (r_fp_iss_uop.op == SP_DIV) || (r_fp_iss_uop.op == DP_DIV) ||
-		       (r_fp_iss_uop.op == SP_SQRT) || (r_fp_iss_uop.op == DP_SQRT);
+		       (r_fp_iss_uop.op == SP_SQRT) || (r_fp_iss_uop.op == DP_SQRT) || w_iss_is_pds;
    wire w_head_is_madd = 1'b0;
 `endif
    /* writeback distance from pop: convert 2, fpu FPU_LAT+1, madd 2*FPU_LAT+1 */
    localparam LG_FP_WB = $clog2(FP_WB_BITS);
    wire [LG_FP_WB-1:0] w_head_wb_dist = w_head_is_sc ? LG_FP_WB'(2) :
 				       w_head_is_madd ? LG_FP_WB'(2*`FPU_LAT+1) : LG_FP_WB'(`FPU_LAT+1);
-   wire w_iss_is_sc  = w_iss_is_cvt  | w_iss_is_signop;
+   wire w_iss_is_sc  = w_iss_is_cvt  | w_iss_is_signop | w_iss_is_fpscr | w_iss_is_pfsc;
    /* abs.* clears the sign, neg.* flips it, mov.* copies; single zero-extends low 32 */
-   wire w_signop_dbl = (r_fp_iss_uop.op == DP_ABS) || (r_fp_iss_uop.op == DP_NEG) || (r_fp_iss_uop.op == DP_MOV);
+   wire w_signop_dbl = (r_fp_iss_uop.op == DP_ABS) || (r_fp_iss_uop.op == DP_NEG) || (r_fp_iss_uop.op == DP_MOV) ||
+		       (r_fp_iss_uop.op == PF_NABS);
    wire w_signop_abs = (r_fp_iss_uop.op == SP_ABS) || (r_fp_iss_uop.op == DP_ABS);
    wire w_signop_neg = (r_fp_iss_uop.op == SP_NEG) || (r_fp_iss_uop.op == DP_NEG);
    wire [63:0] w_signop_out = w_signop_dbl ?
-       (w_signop_abs ? {1'b0,           w_fp_srcA[62:0]} :
+       ((r_fp_iss_uop.op == PF_NABS) ? {1'b1, w_fp_srcA[62:0]} :
+	w_signop_abs ? {1'b0,           w_fp_srcA[62:0]} :
         w_signop_neg ? {~w_fp_srcA[63], w_fp_srcA[62:0]} : w_fp_srcA) :
        {32'd0, (w_signop_abs ? {1'b0,           w_fp_srcA[30:0]} :
                 w_signop_neg ? {~w_fp_srcA[31], w_fp_srcA[30:0]} : w_fp_srcA[31:0])};
@@ -1964,7 +2018,7 @@ module exec(clk,
 	  end
      end // always_ff@ (posedge clk)
    wire [`LG_PRF_ENTRIES-1:0] w_fp_wb0_ptr = w_fdiv_complete ? w_fdiv_dst_ptr : w_fpu_result_valid ? w_fpu_dst_ptr : r_cvt_dst;
-   wire [63:0] w_fp_wb0_res = w_fdiv_complete ? w_fdiv_y : w_fpu_result_valid ? w_fpu_result : r_cvt_result;
+   wire [63:0] w_fp_wb0_res = t_fp_y;
    wire [63:0] w_fp_wb0_data = !r_fp_mrg_v[w_fp_wb0_ptr] ? w_fp_wb0_res :
 			       r_fp_mrg_hi[w_fp_wb0_ptr] ? {w_fp_wb0_res[31:0], r_fp_mrg_keep[w_fp_wb0_ptr]} :
 			       {r_fp_mrg_keep[w_fp_wb0_ptr], w_fp_wb0_res[31:0]};
@@ -2177,6 +2231,7 @@ module exec(clk,
    assign w_fpu_result = 'd0;
    assign w_fpu_fflags = 'd0;
    assign w_fpu_denorm = 1'b0;
+   assign w_fpu_fr = 1'b0;
    assign w_fpu_rob_ptr = 'd0;
    assign w_fpu_dst_ptr = 'd0;
 `else
@@ -2200,6 +2255,7 @@ module exec(clk,
 	.src_fcr(8'd0),
 	.rm(w_fsr_rd),   /* FCSR.RM */
 	.ns(w_fsr_ns),
+	.sgl(r_fp_iss_uop.ppc[`PPC_FSGL]),
 	.rob_ptr_in(r_fp_iss_uop.rob_ptr),
 	.dst_ptr_in(r_fp_iss_uop.dst),
 	.fcr_ptr_in(1'b0),
@@ -2209,6 +2265,7 @@ module exec(clk,
 	.cmp_val(w_fpu_cmp_valid),
 	.y(w_fpu_result),
 	.fflags(w_fpu_fflags),
+	.fr(w_fpu_fr),
 	.denorm(w_fpu_denorm),
 	.rob_ptr_out(w_fpu_rob_ptr),
 	.dst_ptr_out(w_fpu_dst_ptr),
@@ -2225,13 +2282,14 @@ module exec(clk,
 		      (r_fp_iss_uop.op == CVT_L_D);
    wire w_f2i_dst_l = (r_fp_iss_uop.op == CVT_L_S) || (r_fp_iss_uop.op == CVT_L_D);
    wire [1:0] w_f2i_rm = ((r_fp_iss_uop.op == TRUNC_W_S) || (r_fp_iss_uop.op == TRUNC_W_D)) ? 2'b01
+			 : (r_fp_iss_uop.op == PF_FCTIW) ? (r_fp_iss_uop.imm[0] ? 2'b01 : w_fsr_rd)
 			 : r_fp_iss_uop.imm[2] ? w_fsr_rd
 			 : r_fp_iss_uop.imm[1:0];
    fpu_f2i f2i0(.in(w_fp_srcA),
-		.fmt(w_f2i_src_d),
+		.fmt(w_f2i_src_d | (r_fp_iss_uop.op == PF_FCTIW)),
 		.dst_long(w_f2i_dst_l),
 		.rm(w_f2i_rm),
-		.out(w_f2i_out), .fflags(w_f2i_fflags));
+		.out(w_f2i_out), .fflags(w_f2i_fflags), .fr(w_f2i_fr));
    fpu_i2f i2f0(.in(w_fp_srcA),
 		.src_long((r_fp_iss_uop.op == CVT_S_L) || (r_fp_iss_uop.op == CVT_D_L)),
 		.fmt((r_fp_iss_uop.op == CVT_D_W) || (r_fp_iss_uop.op == CVT_D_L)),
@@ -2243,28 +2301,115 @@ module exec(clk,
 		.to_double(r_fp_iss_uop.op == CVT_D_S),
 		.rm(w_fsr_rd),
 		.ns(w_fsr_ns),
-		.out(w_f2f_out), .denorm(w_f2f_denorm), .fflags(w_f2f_fflags));
+		.out(w_f2f_out), .denorm(w_f2f_denorm), .fflags(w_f2f_fflags), .fr(w_f2f_fr));
+   /* fsel: frA >= 0 (-0 too; a NaN is not) picks frC */
+   wire w_fsel_ge0 = !ppc_is_nan(w_fp_srcA) && (!w_fp_srcA[63] || ppc_is_zero(w_fp_srcA));
    always_ff@(posedge clk)
      begin
 	/* NOT flushed on t_flash_clear: the single-cycle convert in flight must complete
 	 * so its r_rob_inflight clears (see r_fp_wb_bitvec note). */
 	if(reset)
-	  r_cvt_valid <= 1'b0;
+	  begin
+	     r_cvt_valid <= 1'b0;
+	     r_cvt_fcmp <= 1'b0;
+	  end
 	else
-	  r_cvt_valid <= r_fp_iss_valid & w_iss_is_sc;
+	  begin
+	     r_cvt_valid <= r_fp_iss_valid & w_iss_is_sc;
+	     r_cvt_fcmp <= r_fp_iss_valid & (r_fp_iss_uop.op == PF_FCMP);
+	  end
      end
    always_ff@(posedge clk)
      begin
-	r_cvt_result <= w_iss_is_signop ? w_signop_out :
+	r_cvt_result <= (r_fp_iss_uop.op == PF_MFFS) ? {32'hfff80000, r_fcsr} :
+			(r_fp_iss_uop.op == PF_FRSP) ? ppc_sgl_to_dbl(w_f2f_out[31:0]) :
+			(r_fp_iss_uop.op == PF_FCTIW) ? {32'hfff80000, w_f2i_out[31:0]} :
+			(r_fp_iss_uop.op == PF_FSEL) ? (w_fsel_ge0 ? w_fp_srcC : w_fp_srcB) :
+			w_iss_is_signop ? w_signop_out :
 			w_iss_is_f2f    ? w_f2f_out :
 			w_iss_is_f2i    ? w_f2i_out : w_i2f_out;
-	r_cvt_fflags <= w_iss_is_signop ? 5'd0 :
-			w_iss_is_f2f    ? w_f2f_fflags :
-			w_iss_is_f2i    ? w_f2i_fflags : w_i2f_fflags;
-	r_cvt_denorm <= w_iss_is_f2f ? w_f2f_denorm : 1'b0;
+	r_cvt_fflags <= (w_iss_is_signop | w_iss_is_fpscr | (r_fp_iss_uop.op == PF_FSEL)) ? 5'd0 :
+			(w_iss_is_f2f | (r_fp_iss_uop.op == PF_FRSP)) ? w_f2f_fflags :
+			(w_iss_is_f2i | (r_fp_iss_uop.op == PF_FCTIW)) ? w_f2i_fflags : w_i2f_fflags;
+	r_cvt_fr <= (r_fp_iss_uop.op == PF_FRSP) ? w_f2f_fr : w_f2i_fr;
+	r_cvt_cc <= w_fcmp[`FPF_W+3:`FPF_W];
+	r_cvt_fcmp_fpf <= w_fcmp[`FPF_W-1:0];
+	r_cvt_icc_dst <= r_fp_iss_uop.icc_dst;
+	r_cvt_denorm <= (w_iss_is_f2f | (r_fp_iss_uop.op == PF_FRSP)) ? w_f2f_denorm : 1'b0;
 	r_cvt_dst    <= r_fp_iss_uop.dst;
 	r_cvt_rob    <= r_fp_iss_uop.rob_ptr;
+	r_cvt_fpd    <= r_fp_iss_uop.fp_dst_valid;
      end
+
+   /* ---- the FPSCR ops (fp_iss.cc / interpret.cc exec_fp), and any serializing
+    * FP op's record form: alone in the machine, in the issue stage they write
+    * the committed FPSCR (t_fpscr_*) and CR field (t_cf_*) in place ---- */
+   wire [31:0] w_mtfsf_m;
+   generate
+      for(genvar k = 0; k < 8; k = k + 1)
+	begin : mtfsf_mask
+	   assign w_mtfsf_m[31-4*k:28-4*k] = {4{r_fp_iss_uop.imm[7-k]}};
+	end
+   endgenerate
+   wire [4:0]  w_fpscr_sh_fi = 5'd28 - {r_fp_iss_uop.imm[6:4], 2'b00};   /* mtfsfi's field */
+   wire [4:0]  w_fpscr_sh_cr = 5'd28 - {r_fp_iss_uop.imm[5:3], 2'b00};   /* mcrfs's source field */
+   wire [31:0] w_mtfsb_m = 32'h80000000 >> r_fp_iss_uop.imm[4:0];
+   /* mtfsb: FEX, VX and the reserved bit 20 are not set or cleared directly */
+   wire        w_mtfsb_ok = (r_fp_iss_uop.imm[4:0] != 5'd1) && (r_fp_iss_uop.imm[4:0] != 5'd2) &&
+			    (r_fp_iss_uop.imm[4:0] != 5'd20);
+   wire [3:0]  w_mcrfs_v = 4'(r_fcsr >> w_fpscr_sh_cr);
+   /* fcmp: {the CR field, its side table entry}; VE is the committed one (only
+    * a serializing op changes it) */
+   wire [`FPF_W+3:0] w_fcmp = ppc_fcmp(w_fp_srcA, w_fp_srcB, r_fp_iss_uop.imm[0], r_fcsr[7]);
+   always_comb
+     begin
+	t_fpscr_we = 1'b0;
+	t_fpscr_new = r_fcsr;
+	if(r_fp_iss_valid)
+	  begin
+	     case(r_fp_iss_uop.op)
+	       PF_MTFSF:
+		 begin
+		    t_fpscr_we = 1'b1;
+		    t_fpscr_new = fpscr_summary(((r_fcsr & ~w_mtfsf_m) | (w_fp_srcA[31:0] & w_mtfsf_m)) & ~FPSCR_RSVD);
+		 end
+	       PF_MTFSFI:
+		 begin
+		    t_fpscr_we = 1'b1;
+		    t_fpscr_new = fpscr_summary(((r_fcsr & ~(32'hf << w_fpscr_sh_fi)) |
+						 ({28'd0, r_fp_iss_uop.imm[3:0]} << w_fpscr_sh_fi)) & ~FPSCR_RSVD);
+		 end
+	       PF_MTFSB:
+		 begin
+		    t_fpscr_we = 1'b1;
+		    if(w_mtfsb_ok)
+		      begin
+			 if(r_fp_iss_uop.imm[5])
+			   begin
+			      t_fpscr_new = r_fcsr | w_mtfsb_m;
+			      if(|(w_mtfsb_m & FPSCR_EXC_ALL & ~r_fcsr))
+				begin
+				   t_fpscr_new[31] = 1'b1;
+				end
+			   end
+			 else
+			   begin
+			      t_fpscr_new = r_fcsr & ~w_mtfsb_m;
+			   end
+		      end
+		    t_fpscr_new = fpscr_summary(t_fpscr_new);
+		 end
+	       PF_MCRFS:
+		 begin
+		    t_fpscr_we = 1'b1;
+		    t_fpscr_new = fpscr_summary(r_fcsr & ~((32'hf << w_fpscr_sh_cr) & (FPSCR_EXC_ALL | 32'h80000000)));
+		 end
+	       default:
+		 begin
+		 end
+	     endcase // case (r_fp_iss_uop.op)
+	  end
+     end // always_comb
 
    /* FP exception: the single FP completion this cycle (fpu OR convert -- bitvec
     * mutually-exclusive) carries {denorm, fflags}.  An op FAULTS (R4000 FPE,
@@ -2273,40 +2418,236 @@ module exec(clk,
     * ROB is_fpe bit -> ARCH_FAULT.  (convert raises no denorm.) */
    wire [4:0] w_fp_cmpl_fflags = w_fdiv_complete ? w_fdiv_fflags : (w_fpu_result_valid | w_fpu_cmp_valid) ? w_fpu_fflags : r_cvt_fflags;
    wire       w_fp_cmpl_denorm = w_fdiv_complete ? w_fdiv_denorm : (w_fpu_result_valid | w_fpu_cmp_valid) ? w_fpu_denorm : r_cvt_denorm;
-   wire       w_fp_fault = w_fp_cmpl_denorm | (|(w_fp_cmpl_fflags & w_fsr_tem));
 
-   // ---- FP completion -> ROB port 2 ----
+   /* ---- somerset: the PowerPC rules around the units (fp_ppc.vh) ----
+    * In the issue stage each FP op's pre-unit decision (a NaN operand or an
+    * invalid operation makes the result) goes into a ROB-indexed table, with what
+    * kind of FPSCR effect the op has; the completion, from whichever unit, reads
+    * it back by its ROB pointer, overrides the unit's result if the decision was
+    * made, and assembles the side table entry (rob.vh FPF_*). */
+   localparam logic [1:0] PFK_NONE  = 2'd0;   /* no FPSCR effect (moves, fsel, FPSCR ops) */
+   localparam logic [1:0] PFK_ARITH = 2'd1;
+   localparam logic [1:0] PFK_FCTIW = 2'd2;
+   localparam logic [1:0] PFK_FCMP  = 2'd3;
+   logic [76:0] r_fp_pre[N_ROB_ENTRIES-1:0];
+   logic [1:0] 	r_fp_kind[N_ROB_ENTRIES-1:0];
+   logic 	r_fp_psgl[N_ROB_ENTRIES-1:0];
+   logic 	r_fp_prc[N_ROB_ENTRIES-1:0];   /* a record form whose CR1 waits for the result */
+   wire [2:0] 	w_iss_cls = (r_fp_iss_uop.op == PF_ADD) ? PPC_CLS_ADD :
+			    (r_fp_iss_uop.op == PF_SUB) ? PPC_CLS_SUB :
+			    (r_fp_iss_uop.op == PF_MUL) ? PPC_CLS_MUL :
+			    (r_fp_iss_uop.op == PF_DIV) ? PPC_CLS_DIV :
+			    (r_fp_iss_uop.op == PF_SQRT) ? PPC_CLS_SQRT : PPC_CLS_UN;
+   wire 	w_iss_arith = (r_fp_iss_uop.op == PF_ADD) || (r_fp_iss_uop.op == PF_SUB) ||
+			      (r_fp_iss_uop.op == PF_MUL) || w_iss_is_pds || (r_fp_iss_uop.op == PF_FRSP);
+   wire [1:0] 	w_iss_kind = w_iss_arith ? PFK_ARITH : (r_fp_iss_uop.op == PF_FCTIW) ? PFK_FCTIW :
+			     (r_fp_iss_uop.op == PF_FCMP) ? PFK_FCMP : PFK_NONE;
+   always_ff@(posedge clk)
+     begin
+	if(r_fp_iss_valid)
+	  begin
+	     r_fp_pre[r_fp_iss_uop.rob_ptr] <= ppc_fp_pre(w_iss_cls, r_fp_iss_uop.ppc[`PPC_FSGL], w_fp_srcA, w_fp_srcB);
+	     r_fp_kind[r_fp_iss_uop.rob_ptr] <= w_iss_kind;
+	     r_fp_psgl[r_fp_iss_uop.rob_ptr] <= r_fp_iss_uop.ppc[`PPC_FSGL];
+	     r_fp_prc[r_fp_iss_uop.rob_ptr] <= r_fp_iss_uop.ppc[`PPC_RC] && (w_iss_kind != PFK_NONE);
+	  end
+     end // always_ff@ (posedge clk)
+   wire [`LG_ROB_ENTRIES-1:0] w_fp_cmpl_rob = w_fdiv_complete ? w_fdiv_rob_ptr :
+					      (w_fpu_result_valid || w_fpu_cmp_valid) ? w_fpu_rob_ptr : r_cvt_rob;
+   wire [76:0] w_fpc_pre = r_fp_pre[w_fp_cmpl_rob];
+   wire [1:0]  w_fpc_kind = r_fp_kind[w_fp_cmpl_rob];
+   wire        w_fpc_sgl = r_fp_psgl[w_fp_cmpl_rob];
+   wire        w_fpc_rc = r_fp_prc[w_fp_cmpl_rob];
+   wire [63:0] w_fp_cmpl_raw = w_fdiv_complete ? w_fdiv_y : (w_fpu_result_valid || w_fpu_cmp_valid) ? w_fpu_result : r_cvt_result;
+   wire        w_fp_cmpl_fr = w_fdiv_complete ? w_fdiv_fr : (w_fpu_result_valid || w_fpu_cmp_valid) ? w_fpu_fr : r_cvt_fr;
+   always_comb
+     begin
+	t_fp_y = w_fp_cmpl_raw;
+	t_fpf = '0;
+	t_fpf[`FPF_UNIMPL] = w_fp_cmpl_denorm;
+	case(w_fpc_kind)
+	  PFK_ARITH:
+	    begin
+	       if(w_fpc_pre[76])
+		 begin
+		    t_fp_y = w_fpc_pre[63:0];
+		 end
+	       t_fpf = ppc_fp_post(w_fpc_pre, t_fp_y, w_fpc_sgl, w_fp_cmpl_fflags, w_fp_cmpl_fr,
+				   w_fp_cmpl_denorm, r_fcsr);
+	    end
+	  PFK_FCTIW:
+	    begin
+	       /* a NaN: 0x80000000, VXCVI (and VXSNAN); out of range saturates, VXCVI;
+		* FPRF is left alone */
+	       t_fpf = '0;
+	       t_fpf[`FPF_WFRFI] = 1'b1;
+	       if(w_fpc_pre[76])
+		 begin
+		    t_fp_y = 64'hfff8000080000000;
+		    t_fpf[`FPF_EXC] = {4'd0, w_fpc_pre[71], 6'd0, 1'b1};
+		 end
+	       else
+		 begin
+		    t_fpf[`FPF_EXC] = {3'd0, w_fp_cmpl_fflags[0], 7'd0, w_fp_cmpl_fflags[4]};
+		    t_fpf[`FPF_FR] = w_fp_cmpl_fr;
+		    t_fpf[`FPF_FI] = w_fp_cmpl_fflags[0];
+		 end
+	       t_fpf[`FPF_UNIMPL] = r_fcsr[7] & (|t_fpf[7:0]);
+	    end
+	  PFK_FCMP:
+	    begin
+	       t_fpf = r_cvt_fcmp_fpf;
+	    end
+	  default:
+	    begin
+	    end
+	endcase // case (w_fpc_kind)
+     end // always_comb
+   /* a record form's CR1: the FPSCR this op leaves (it serializes: nothing older
+    * is left to retire) */
+   wire [31:0] w_fpc_fpscr = fpscr_apply(r_fcsr, t_fpf);
+   wire       w_fp_fault = t_fpf[`FPF_UNIMPL];
+   assign w_fcc_wb = r_cvt_valid & r_cvt_fcmp;
+
+   /* ---- branch queue (somerset) ----
+    * b and bc with no link and no CTR decrement (uop.is_bru) read only a CR field,
+    * so they skip the single integer ALU: an in-order queue whose head pops when its
+    * CR field is written (r_icc_inflight) and ROB port 2 is free of an FP completion.
+    * A mispredict is reported like the ALU's (faulted + restart_pc), recovered at
+    * the ROB head. */
+   localparam N_BR_UQ_ENTRIES = (1<<`LG_BR_UQ_ENTRIES);
+   uop_t r_br_uq[N_BR_UQ_ENTRIES];
+   uop_t br_uq;
+   logic [`LG_BR_UQ_ENTRIES:0] r_br_uq_head_ptr, n_br_uq_head_ptr;
+   logic [`LG_BR_UQ_ENTRIES:0] r_br_uq_tail_ptr, n_br_uq_tail_ptr;
+   logic t_br_uq_empty, t_br_uq_full, t_push_br, t_pop_br_uq;
+   logic [N_ROB_ENTRIES-1:0] r_br_uq_wait;
+   wire w_fp_cmpl_valid = w_fpu_result_valid || w_fpu_cmp_valid || r_cvt_valid || w_fdiv_complete;
+
+   always_comb
+     begin
+	n_br_uq_head_ptr = r_br_uq_head_ptr;
+	n_br_uq_tail_ptr = r_br_uq_tail_ptr;
+	t_br_uq_empty = (r_br_uq_head_ptr == r_br_uq_tail_ptr);
+	t_br_uq_full = (r_br_uq_head_ptr != r_br_uq_tail_ptr) &&
+		       (r_br_uq_head_ptr[`LG_BR_UQ_ENTRIES-1:0] == r_br_uq_tail_ptr[`LG_BR_UQ_ENTRIES-1:0]);
+	br_uq = r_br_uq[r_br_uq_head_ptr[`LG_BR_UQ_ENTRIES-1:0]];
+	t_push_br = (uq_push && uq_uop.is_bru) || (uq_push_two && uq_uop_two.is_bru);
+	t_pop_br_uq = !t_br_uq_empty && !t_flash_clear && !w_fp_cmpl_valid &&
+		      (!br_uq.flags_src_valid || !r_icc_inflight[br_uq.icc_src]);
+	if(t_push_br)
+	  begin
+	     n_br_uq_tail_ptr = r_br_uq_tail_ptr + 'd1;
+	  end
+	if(t_pop_br_uq)
+	  begin
+	     n_br_uq_head_ptr = r_br_uq_head_ptr + 'd1;
+	  end
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	if(reset || t_flash_clear)
+	  begin
+	     r_br_uq_head_ptr <= 'd0;
+	     r_br_uq_tail_ptr <= 'd0;
+	  end
+	else
+	  begin
+	     r_br_uq_head_ptr <= n_br_uq_head_ptr;
+	     r_br_uq_tail_ptr <= n_br_uq_tail_ptr;
+	  end
+     end // always_ff@ (posedge clk)
+
+   always_ff@(posedge clk)
+     begin
+	if(t_push_br)
+	  begin
+	     r_br_uq[r_br_uq_tail_ptr[`LG_BR_UQ_ENTRIES-1:0]] <= (uq_push && uq_uop.is_bru) ? uq_uop : uq_uop_two;
+	  end
+     end // always_ff@ (posedge clk)
+
+   /* ops sitting in the queue, for the core's fault-drain flash clear (t_clr_mask) */
+   always_ff@(posedge clk)
+     begin
+	if(reset || restart_complete)
+	  begin
+	     r_br_uq_wait <= 'd0;
+	  end
+	else
+	  begin
+	     if(t_push_br)
+	       begin
+		  r_br_uq_wait[(uq_push && uq_uop.is_bru) ? uq_uop.rob_ptr : uq_uop_two.rob_ptr] <= 1'b1;
+	       end
+	     if(t_pop_br_uq)
+	       begin
+		  r_br_uq_wait[br_uq.rob_ptr] <= 1'b0;
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+
+   /* resolve: BO[4:1] in cond as in the ALU (cond[3] ignores the CR bit, [2] is its
+    * taken value); b is always taken */
+   wire [3:0]  w_br_icc = r_icc_prf[br_uq.icc_src];
+   wire        w_br_cr_ok = br_uq.cond[3] | (w_br_icc[2'd3 - br_uq.ppc[`PPC_BI]] == br_uq.cond[2]);
+   wire        w_br_take = (br_uq.op == P_B) | w_br_cr_ok;
+   wire [31:0] w_br_imm = {br_uq.jmp_imm[15:0], br_uq.imm};
+   wire [31:0] w_br_pc4 = br_uq.pc[31:0] + 32'd4;
+   wire [31:0] w_br_target = (br_uq.ppc[`PPC_AA] ? 32'd0 : br_uq.pc[31:0]) + w_br_imm;
+
+   // ---- FP completion, else the branch queue -> ROB port 2 ----
    always_ff@(posedge clk)
      begin
 	if(reset)
-	  complete_valid_2 <= 1'b0;
+	  begin
+	     complete_valid_2 <= 1'b0;
+	  end
 	else
-	  /* NOT gated by !ds_done: an in-flight FP op must be allowed to COMPLETE during
-	   * DRAIN (ds_done held high the whole drain) so it clears its
-	   * r_rob_inflight bit -- otherwise the drain's r_rob_inflight==0 exit never fires
-	   * and the machine deadlocks.  Matches mipscore (FP complete has no ds_done gate). */
-	  complete_valid_2 <= (w_fpu_result_valid || w_fpu_cmp_valid || r_cvt_valid || w_fdiv_complete);
-     end
+	  begin
+	     /* NOT gated by !ds_done: an in-flight FP op must be allowed to COMPLETE during
+	      * DRAIN (ds_done held high the whole drain) so it clears its
+	      * r_rob_inflight bit -- otherwise the drain's r_rob_inflight==0 exit never fires
+	      * and the machine deadlocks.  Matches mipscore (FP complete has no ds_done gate).
+	      * The branch queue does not pop during a drain (t_flash_clear). */
+	     complete_valid_2 <= w_fp_cmpl_valid || t_pop_br_uq;
+	  end
+     end // always_ff@ (posedge clk)
    always_ff@(posedge clk)
      begin
-	/* port-2 source mux: fpu arith/compare, else the single-cycle convert.
-	 * r_fp_wb_bitvec guarantees these never assert in the same cycle. */
-	complete_bundle_2.rob_ptr <= w_fdiv_complete ? w_fdiv_rob_ptr : (w_fpu_result_valid || w_fpu_cmp_valid) ? w_fpu_rob_ptr : r_cvt_rob;
-	complete_bundle_2.complete <= 1'b1;
-	complete_bundle_2.faulted <= w_fp_fault;   /* FP exception (denorm/enabled IEEE) -> is_fpe -> ExcCode 15 */
-	complete_bundle_2.restart_pc <= 'd0;
+	if(t_pop_br_uq)
+	  begin
+	     complete_bundle_2.rob_ptr <= br_uq.rob_ptr;
+	     complete_bundle_2.complete <= 1'b1;
+	     complete_bundle_2.faulted <= (br_uq.br_pred != w_br_take);
+	     complete_bundle_2.restart_pc <= `M_WIDTH'(w_br_take ? w_br_target : w_br_pc4);
+	     complete_bundle_2.take_br <= w_br_take;
+	     complete_bundle_2.br_unit <= 1'b1;
+	     complete_bundle_2.fp_flags <= '0;
+	     complete_bundle_2.data <= 'd0;
+	  end
+	else
+	  begin
+	     /* port-2 source mux: fpu arith/compare, else the single-cycle convert.
+	      * r_fp_wb_bitvec guarantees these never assert in the same cycle. */
+	     complete_bundle_2.rob_ptr <= w_fdiv_complete ? w_fdiv_rob_ptr : (w_fpu_result_valid || w_fpu_cmp_valid) ? w_fpu_rob_ptr : r_cvt_rob;
+	     complete_bundle_2.complete <= 1'b1;
+	     complete_bundle_2.faulted <= w_fp_fault;   /* FP exception (denorm/enabled IEEE) -> is_fpe -> ExcCode 15 */
+	     complete_bundle_2.restart_pc <= 'd0;
+	     complete_bundle_2.take_br <= 1'b0;
+	     complete_bundle_2.br_unit <= 1'b0;
+	     complete_bundle_2.fp_flags <= t_fpf;
+	     complete_bundle_2.data <= t_fp_y;
+	  end
 	complete_bundle_2.is_ii <= 1'b0;
-	complete_bundle_2.take_br <= 1'b0;
 	complete_bundle_2.overflow <= 1'b0;
 	complete_bundle_2.trap <= 1'b0;
-	complete_bundle_2.fp_flags <= {w_fp_cmpl_denorm, w_fp_cmpl_fflags};
-	complete_bundle_2.data <= w_fdiv_complete ? w_fdiv_y : (w_fpu_result_valid || w_fpu_cmp_valid) ? w_fpu_result : r_cvt_result;
-	complete_bundle_2.fwd_sel <= 2'b00;   /* FP/convert port: no int srcA mux */
+	complete_bundle_2.fwd_sel <= 2'b00;   /* no int srcA mux on port 2 */
 	complete_bundle_2.fwd_selB <= 2'b00;
 	complete_bundle_2.srcB_val <= 32'd0;
 	complete_bundle_2.hi_nzA <= 1'b0;
 	complete_bundle_2.hi_nzB <= 1'b0;
-     end
+     end // always_ff@ (posedge clk)
 
 
    
@@ -2557,6 +2898,23 @@ module exec(clk,
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end
+	  P_MFOEA:
+	    begin
+	       t_result = (int_uop.imm[11:0] == `OEA_ID_SRIN) ? `M_WIDTH'(sr_file[t_srcB[31:28]]) :
+			  `M_WIDTH'(oea_rdata);
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_MTOEA:
+	    begin
+	       /* the value rides the ROB data to core.sv */
+	       t_result = t_srcA;
+	       t_alu_valid = 1'b1;
+	    end
+	  P_RFI:
+	    begin
+	       t_alu_valid = 1'b1;
+	    end
 	  P_TW:
 	    begin
 	       /* TO: signed <, signed >, =, unsigned <, unsigned > (interpret.cc
@@ -2756,6 +3114,25 @@ module exec(clk,
 		  t_cf_we[0] = 1'b1;
 		  t_cf_val[0] = cr0_of(t_iwb_data[31:0], w_cso[1] | w_oe_unit_ov);
 	       end
+	  end
+	/* somerset FP: mcrfs, and a single-cycle FP op's record form (CR1 = the
+	 * new FPSCR[0:3]); both serialize */
+	if(r_fp_iss_valid && (r_fp_iss_uop.op == PF_MCRFS))
+	  begin
+	     t_cf_we[r_fp_iss_uop.imm[2:0]] = 1'b1;
+	     t_cf_val[r_fp_iss_uop.imm[2:0]] = w_mcrfs_v;
+	  end
+	if(r_fp_iss_valid && w_iss_is_sc && r_fp_iss_uop.serializing_op && r_fp_iss_uop.ppc[`PPC_RC] &&
+	   (w_iss_kind == PFK_NONE))
+	  begin
+	     t_cf_we[1] = 1'b1;
+	     t_cf_val[1] = t_fpscr_new[31:28];
+	  end
+	/* an FP op with an FPSCR effect: its record form at completion */
+	if(w_fp_cmpl_valid && w_fpc_rc)
+	  begin
+	     t_cf_we[1] = 1'b1;
+	     t_cf_val[1] = w_fpc_fpscr[31:28];
 	  end
      end // always_comb
 
@@ -3009,6 +3386,7 @@ module exec(clk,
 	n_mem_sched_issued = r_mem_sched_issued;
 	n_mem_sched_ph = r_mem_sched_ph;
 	n_mem_sched_sp = r_mem_sched_sp;
+	n_mem_sched_xa = r_mem_sched_xa;
 	n_mem_sched_sd_sel = r_mem_sched_sd_sel;
 	n_mem_sched_sd_ok = r_mem_sched_sd_ok;
 	n_mem_sched_ret = r_mem_sched_ret | t_mem_st_retire;
@@ -3061,11 +3439,19 @@ module exec(clk,
 	     n_mem_sched_ph[mem_st_done_idx] = 1'b1;
 	     n_mem_sched_cmt[mem_st_done_idx] = 1'b0;
 	  end
-	/* a split load's first half answered: replay as the second half */
+	/* a split load's first half answered: replay as the second half (a
+	 * crossing store's first address pass: as its second, xa) */
 	if(mem_rsp_valid && mem_rsp_partial)
 	  begin
 	     n_mem_sched_issued[mem_rsp_lsu_idx] = 1'b0;
-	     n_mem_sched_ph[mem_rsp_lsu_idx] = 1'b1;
+	     if(r_mem_sched_st[mem_rsp_lsu_idx])
+	       begin
+		  n_mem_sched_xa[mem_rsp_lsu_idx] = 1'b1;
+	       end
+	     else
+	       begin
+		  n_mem_sched_ph[mem_rsp_lsu_idx] = 1'b1;
+	       end
 	     /* the first half may have been answered from the miss queue after a
 	      * cache-owned block (BLK_MISS): that answer is its wake */
 	     n_mem_sched_blk[mem_rsp_lsu_idx] = BLK_NONE;
@@ -3096,6 +3482,7 @@ module exec(clk,
 		  n_mem_sched_issued[i] = 1'b0;
 		  n_mem_sched_ph[i] = 1'b0;
 		  n_mem_sched_sp[i] = 1'b0;
+		  n_mem_sched_xa[i] = 1'b0;
 		  n_mem_sched_sd_sel[i] = 1'b0;
 		  n_mem_sched_sd_ok[i] = 1'b0;
 		  n_mem_sched_ret[i] = 1'b0;
@@ -3118,6 +3505,7 @@ module exec(clk,
 	     n_mem_sched_issued = n_mem_sched_issued & t_mem_survive;
 	     n_mem_sched_ph = n_mem_sched_ph & t_mem_survive;
 	     n_mem_sched_sp = n_mem_sched_sp & t_mem_survive;
+	     n_mem_sched_xa = n_mem_sched_xa & t_mem_survive;
 	     n_mem_sched_sd_sel = n_mem_sched_sd_sel & t_mem_survive;
 	     n_mem_sched_sd_ok = n_mem_sched_sd_ok & t_mem_survive;
 	     n_mem_sched_ret = n_mem_sched_ret & t_mem_survive;
@@ -3155,6 +3543,7 @@ module exec(clk,
 	     r_mem_sched_issued <= 'd0;
 	     r_mem_sched_ph <= 'd0;
 	     r_mem_sched_sp <= 'd0;
+	     r_mem_sched_xa <= 'd0;
 	     r_mem_sched_sd_sel <= 'd0;
 	     r_mem_sched_sd_ok <= 'd0;
 	     r_mem_sched_ret <= 'd0;
@@ -3179,6 +3568,7 @@ module exec(clk,
 	     r_mem_sched_issued <= n_mem_sched_issued;
 	     r_mem_sched_ph <= n_mem_sched_ph;
 	     r_mem_sched_sp <= n_mem_sched_sp;
+	     r_mem_sched_xa <= n_mem_sched_xa;
 	     r_mem_sched_sd_sel <= n_mem_sched_sd_sel;
 	     r_mem_sched_sd_ok <= n_mem_sched_sd_ok;
 	     r_mem_sched_ret <= n_mem_sched_ret;
@@ -3216,10 +3606,14 @@ module exec(clk,
 	  end
 	r_sd_idx <= t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0];
 	r_sd_fp <= r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].fp_srcB_valid;
-	r_sd_fp_hi <= r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].jmp_imm[0];
+	/* stfs narrows the double (stfiwx, PPC_FRAW, stores the low word as is) */
+	r_sd_fp_cvt <= (r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].op == SWC1) &
+		       !r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].ppc[`PPC_FRAW];
 	r_sd_zero <= !(r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].fp_srcB_valid |
 		       r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].srcB_valid);
 	r_sd_rob <= r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].rob_ptr;
+	r_sd_brx <= !r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].ppc[`PPC_BRX] ? 2'd0 :
+		    (r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].op == SH) ? 2'd2 : 2'd1;
      end // always_ff@ (posedge clk)
 
    always_comb
@@ -3234,9 +3628,11 @@ module exec(clk,
 	lsu_sb.retired_pending = |(t_mem_st_live & r_mem_sched_ret);
 	lsu_sb.data_valid = r_sd_go;
 	lsu_sb.data_idx = r_sd_idx;
-	/* FR=0 swc1 odd reg (fp_hi): store the HIGH 32b half (placed low for MEM_SW) */
+	/* stfs: the double narrowed to a single (fp_ppc.vh), placed low for MEM_SW */
 	lsu_sb.data = r_sd_zero ? 64'd0 :
-		      r_sd_fp ? (r_sd_fp_hi ? {32'd0, r_fp_rd_dq[63:32]} : r_fp_rd_dq) :
+		      r_sd_fp ? (r_sd_fp_cvt ? {32'd0, ppc_dbl_to_sgl(r_fp_rd_dq)} : r_fp_rd_dq) :
+		      (r_sd_brx == 2'd1) ? {32'd0, w_mem_srcB[7:0], w_mem_srcB[15:8], w_mem_srcB[23:16], w_mem_srcB[31:24]} :
+		      (r_sd_brx == 2'd2) ? {48'd0, w_mem_srcB[7:0], w_mem_srcB[15:8]} :
 		      64'(w_mem_srcB);
      end // always_comb
 
@@ -3342,7 +3738,7 @@ module exec(clk,
 	t_mem_tail.rob_ptr = mem_uq.rob_ptr;
 	t_mem_tail.dst_valid = 1'b0;
 	t_mem_tail.fp_dst = 1'b0;
-	t_mem_tail.fp_merge = 1'b0;
+	t_mem_tail.fp_sgl = 1'b0;
 	t_mem_tail.fp_hi = 1'b0;
 	t_mem_tail.fp_pres = 32'd0;
 	t_mem_tail.dst_ptr = mem_uq.dst;
@@ -3364,6 +3760,7 @@ module exec(clk,
 	t_mem_tail.lsu_older_ep = r_mem_uq_older_ep;
 	t_mem_tail.split_w = 2'd0;
 	t_mem_tail.split_hi = 1'b0;
+	t_mem_tail.brx = !mem_uq.ppc[`PPC_BRX] ? 2'd0 : (mem_uq.op == LHU) ? 2'd2 : 2'd1;
 `ifdef VERILATOR
 	t_mem_tail.pc = mem_uq.pc;
 	t_mem_tail.uuid = {32'd0, r_cycle[31:0]};   /* r_cycle is now 64b; uuid keeps the low 32 */
@@ -3389,16 +3786,18 @@ module exec(clk,
 	       t_mem_tail.op = MEM_SW;
 	       t_mem_tail.is_store = 1'b1;
 	       t_mem_tail.dst_valid = 1'b0;
-	       /* somerset: any alignment (w_split_st) */
-	       t_mem_tail.bad_addr = w_bad_seg_perms;
+	       /* somerset: any alignment (w_split_st); --system: a misaligned
+		* stwcx. takes the alignment exception */
+	       t_mem_tail.bad_addr = w_bad_seg_perms | (oea & mem_uq.ppc[`PPC_RESV] & (w_agu[1:0] != 2'd0));
 	    end // case: SW
 	  LW:
 	    begin
 	       t_mem_tail.op = MEM_LW;
 	       t_mem_tail.dst_valid = mem_uq.dst_valid;
 	       /* somerset: misaligned inside the 16-byte line: one access; across
-		* it, the LSU's two halves (w_split_*, below) */
-	       t_mem_tail.bad_addr = w_bad_seg_perms;
+		* it, the LSU's two halves (w_split_*, below).  --system: a
+		* misaligned lwarx takes the alignment exception */
+	       t_mem_tail.bad_addr = w_bad_seg_perms | (oea & mem_uq.ppc[`PPC_RESV] & (w_agu[1:0] != 2'd0));
 	    end // case: LW
 	  LB:
 	    begin
@@ -3426,16 +3825,12 @@ module exec(clk,
 	    end // case: LH
 	  LWC1:
 	    begin
-	       /* FP load (word): normal L1D load, result writes the FP PRF.  FR=0
-		* (fp_srcB_valid): merge the loaded 32 into the jmp_imm[0] half, preserving
-		* the OTHER half (fp_pres = old even-reg half read at issue), spliced at
-		* writeback. */
+	       /* lfs: a word load; the single widens to a double as it writes the
+		* FP PRF (fp_sgl) */
 	       t_mem_tail.op = MEM_LW;
 	       t_mem_tail.dst_valid = 1'b1;
 	       t_mem_tail.fp_dst = 1'b1;
-	       t_mem_tail.fp_merge = mem_uq.fp_srcB_valid;
-	       t_mem_tail.fp_hi = mem_uq.jmp_imm[0];
-	       t_mem_tail.fp_pres = mem_uq.jmp_imm[0] ? r_fp_rd_srcB[31:0] : r_fp_rd_srcB[63:32];
+	       t_mem_tail.fp_sgl = 1'b1;
 	       t_mem_tail.bad_addr = (w_agu[1:0] != 2'd0) | w_bad_seg_perms;
 	    end
 	  LDC1:
@@ -3477,6 +3872,14 @@ module exec(clk,
 			       `REQ_ADDR_WIDTH'(w_agu_la);
 	     t_mem_tail.data = {32'd0, r_mem_sched_part[r_mem_uq_lsu_idx]};
 	     t_mem_tail.split_w = (mem_uq.op == LHU) ? 2'd1 : (mem_uq.op == LH) ? 2'd2 : 2'd0;
+	  end
+	/* a crossing store's second address pass: the next line, alone */
+	if(w_split_st && r_mem_sched_xa[r_mem_uq_lsu_idx] && !r_mem_uq_commit)
+	  begin
+	     t_mem_tail.addr = `REQ_ADDR_WIDTH'({w_agu[31:4], 4'd0}) + `REQ_ADDR_WIDTH'(16);
+	     t_mem_tail.split_hi = 1'b1;
+	     /* the EA, for its ack (the ROB data, as a one-pass store acks it) */
+	     t_mem_tail.data = `MEM_WIDTH'(w_agu);
 	  end
 	if(r_mem_uq_commit)
 	  begin
@@ -3597,6 +4000,14 @@ module exec(clk,
 		  flag_prf_wr(32'(t_iwb_icc_dst), 32'(t_iwb_icc));
 `endif
 	       end
+	     /* fcmp's CR field */
+	     if(w_fcc_wb)
+	       begin
+		  r_icc_prf[r_cvt_icc_dst] <= r_cvt_cc;
+`ifdef VERILATOR
+		  flag_prf_wr(32'(r_cvt_icc_dst), 32'(r_cvt_cc));
+`endif
+	       end
 	     /* somerset: a serializing op's in-place writes of committed flags */
 	     for(integer k = 0; k < 8; k = k + 1)
 	       begin
@@ -3696,6 +4107,10 @@ module exec(clk,
 	  begin
 	     n_icc_inflight[t_iwb_icc_dst] = 1'b0;
 	  end
+	if(w_fcc_wb)
+	  begin
+	     n_icc_inflight[r_cvt_icc_dst] = 1'b0;
+	  end
      end
    always_ff@(posedge clk)
      begin
@@ -3736,16 +4151,25 @@ module exec(clk,
 
    
 
-   /* FP control/status register: a retiring FP op updates Cause/Flags
-    * (core_fcsr_we) */
+   /* the FPSCR: the retiring FP ops' effects in order, or a serializing FP op's
+    * in-place write (alone in the machine, so never both) */
    always_comb
      begin
 	n_fcsr = r_fcsr;
-	if(core_fcsr_we)
+	if(t_fpscr_we)
 	  begin
-	     n_fcsr[4:0] = sparc_exc(core_fcsr_cause6[4:0]);              /* cexc */
-	     n_fcsr[9:5] = r_fcsr[9:5] | sparc_exc(core_fcsr_flags5);     /* aexc */
-	     n_fcsr[16:14] = 3'd0;                                         /* ftt */
+	     n_fcsr = t_fpscr_new;
+	  end
+	else
+	  begin
+	     if(core_fpf0_we)
+	       begin
+		  n_fcsr = fpscr_apply(n_fcsr, core_fpf0);
+	       end
+	     if(core_fpf1_we)
+	       begin
+		  n_fcsr = fpscr_apply(n_fcsr, core_fpf1);
+	       end
 	  end
      end // always_comb
 
@@ -3753,6 +4177,17 @@ module exec(clk,
      begin
 	r_fcsr <= reset ? 32'd0 : n_fcsr;
      end // always_ff
+`ifdef VERILATOR
+   /* the co-sim checker's copy of the FPSCR (top.cc) */
+   import "DPI-C" function void fpscr_wr(input int v);
+   always_ff@(posedge clk)
+     begin
+	if(!reset && (n_fcsr != r_fcsr))
+	  begin
+	     fpscr_wr(n_fcsr);
+	  end
+     end // always_ff
+`endif
 
    
    always_ff@(posedge clk)

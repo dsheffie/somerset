@@ -1139,6 +1139,9 @@ endfunction
     * older stores at issue (lsu_older_st), still holding the same store (epoch). */
    localparam N_LSU = 1 << `LG_MEM_SCHED_ENTRIES;
    logic [`PA_WIDTH-1:0] r_sb_pa[N_LSU-1:0];
+   /* a line-crossing store's second line, from its own address pass (split_hi) */
+   logic [`PA_WIDTH-1:0] r_sb_pa_hi[N_LSU-1:0];
+   logic 		 t_sb_wr_hi;
    logic [`LG_L1D_NUM_SETS-1:0] r_sb_idx[N_LSU-1:0];   /* the store's L1D set (C2) */
    logic [15:0] 	 r_sb_mask[N_LSU-1:0];
    mem_op_t		 r_sb_op[N_LSU-1:0];
@@ -1165,6 +1168,10 @@ endfunction
 	     r_sb_cached[r_req2.lsu_idx] <= t_remapped_req2.cached;
 	     r_sb_split[r_req2.lsu_idx] <= ((r_req2.op == MEM_SW) & (r_req2.addr[3:0] > 4'd12)) |
 					   ((r_req2.op == MEM_SH) & (r_req2.addr[3:0] == 4'd15));
+	  end
+	if(t_sb_wr_hi)
+	  begin
+	     r_sb_pa_hi[r_req2.lsu_idx] <= w_mapped_addr;
 	  end
 	if(lsu_sb.data_valid)
 	  begin
@@ -1298,9 +1305,11 @@ endfunction
 	if(r_req2.commit)
 	  begin
 	     t_mq_push_req = r_req2;
-	     /* a crossing store's second half: the next line, same byte offset.
-	      * TODO (MMU): PA + 16 is wrong across a page */
-	     t_mq_push_req.addr = `REQ_ADDR_WIDTH'(r_sb_pa[r_req2.lsu_idx] + (r_req2.split_hi ? `PA_WIDTH'(16) : `PA_WIDTH'(0)));
+	     /* a crossing store's second half: the next line, as its second
+	      * address pass translated it (the same byte offset: sb_line) */
+	     t_mq_push_req.addr = r_req2.split_hi ?
+				  `REQ_ADDR_WIDTH'({r_sb_pa_hi[r_req2.lsu_idx][`PA_WIDTH-1:4], r_sb_pa[r_req2.lsu_idx][3:0]}) :
+				  `REQ_ADDR_WIDTH'(r_sb_pa[r_req2.lsu_idx]);
 	     t_mq_push_idx = r_sb_idx[r_req2.lsu_idx] + (r_req2.split_hi ? `LG_L1D_NUM_SETS'(1) : `LG_L1D_NUM_SETS'(0));
 	     t_mq_push_req.op = r_sb_op[r_req2.lsu_idx];
 	     t_mq_push_req.data = r_sb_data[r_req2.lsu_idx];
@@ -2666,7 +2675,7 @@ endfunction
     * gets PA = VA (the TLB's MMU-off answer), with PA[35:32] = ASI[3:0] for the
     * bypass ASIs. */
    wire 		w_dtlb_hit, w_dtlb_c, w_dtlb_m;
-   wire [2:0] 		w_dtlb_acc;
+   wire [5:0] 		w_dtlb_acc;
    wire [1:0] 		w_dtlb_level;
    wire [`PA_WIDTH-1:0] w_dtlb_pa;
    logic [3:0] 		r_bypass_hi;
@@ -2742,21 +2751,17 @@ endfunction
      end
 
    /* the port-2 request's translation verdict: a TLB miss walks (and blocks the
-    * request in the LSU); a hit is checked against ACC for the access (interpret.cc
-    * mmu_xlate perm tables: bit 0 read, 1 write, 2 execute) */
-   wire 		w_super2 = r_req2.asi[0];   /* 0x9/0xb */
-   wire [2:0] 		w_perm2 = w_super2 ?
-			((w_dtlb_acc == 3'd0) ? 3'd1 : (w_dtlb_acc == 3'd1) ? 3'd3 :
-			 (w_dtlb_acc == 3'd2) ? 3'd5 : (w_dtlb_acc == 3'd3) ? 3'd7 :
-			 (w_dtlb_acc == 3'd4) ? 3'd4 : (w_dtlb_acc == 3'd5) ? 3'd3 :
-			 (w_dtlb_acc == 3'd6) ? 3'd5 : 3'd7) :
-			((w_dtlb_acc == 3'd0) ? 3'd1 : (w_dtlb_acc == 3'd1) ? 3'd3 :
-			 (w_dtlb_acc == 3'd2) ? 3'd5 : (w_dtlb_acc == 3'd3) ? 3'd7 :
-			 (w_dtlb_acc == 3'd4) ? 3'd4 : (w_dtlb_acc == 3'd5) ? 3'd1 : 3'd0);
+    * request in the LSU); a hit is checked against the entry's rights for the
+    * access's privilege (somerset, mmu_ppc.sv: acc = {sup valid, user valid,
+    * sup write, sup read, user write, user read}).  An entry not valid for the
+    * privilege (a BAT the other one uses) is a miss. */
+   wire 		w_super2 = r_req2.asi[0];   /* decode_ppc.sv: 0xb in supervisor state */
+   wire 		w_priv_v2 = w_super2 ? w_dtlb_acc[5] : w_dtlb_acc[4];
+   wire [1:0] 		w_perm2 = w_super2 ? w_dtlb_acc[3:2] : w_dtlb_acc[1:0];   /* {write, read} */
    wire 		w_need_r2 = !r_req2.is_store | r_req2.is_atomic;
    wire 		w_need_w2 = r_req2.is_store;
-   wire 		w_tlb_miss2 = r_xlate2 & !w_dtlb_hit;
-   wire 		w_perm_fault2 = r_xlate2 & w_dtlb_hit &
+   wire 		w_tlb_miss2 = r_xlate2 & !(w_dtlb_hit & w_priv_v2);
+   wire 		w_perm_fault2 = r_xlate2 & w_dtlb_hit & w_priv_v2 &
 			((w_need_r2 & !w_perm2[0]) | (w_need_w2 & !w_perm2[1]));
    wire [2:0] 		w_at2 = {r_req2.is_store, 1'b0, w_super2};
    /* a store to a page whose dtlb entry has M = 0: M must be set, and only for a
@@ -2765,7 +2770,7 @@ endfunction
     * the entry's), and the store waits it out (BLK_TLB) and replays with M = 1.
     * While it is out of the pipe it is an unissued older store, so no younger load
     * issues past it (and in-flight ones see its slot without a PA). */
-   wire 		w_need_m2 = r_xlate2 & w_dtlb_hit & r_req2.is_store & !w_dtlb_m;
+   wire 		w_need_m2 = r_xlate2 & w_dtlb_hit & w_priv_v2 & r_req2.is_store & !w_dtlb_m;
 
    /* the walk: one at a time.  A faulting walk leaves its verdict in a one-entry
     * fault cache that the replayed request (the LSU re-issues it once tlb_busy
@@ -2955,6 +2960,7 @@ endfunction
 	n_core_mem_st_done_valid = 1'b0;
 	n_core_mem_st_done_idx = r_req.lsu_idx;
 	t_sb_wr = 1'b0;
+	t_sb_wr_hi = 1'b0;
 	t_pt2 = 8'd0;
 	t_pt1 = 8'd0;
 	t_p2_accept = 1'b0;
@@ -2980,7 +2986,7 @@ endfunction
 	t_rsp_dst2 = r_req.dst2_valid;
 	n_core_mem_rsp.dst_valid = 1'b0;
 	n_core_mem_rsp.fp_dst = r_req.fp_dst;
-	n_core_mem_rsp.fp_merge = r_req.fp_merge;   /* FR=0 lwc1 merge (carried to writeback) */
+	n_core_mem_rsp.fp_sgl = r_req.fp_sgl;   /* lfs widen (carried to writeback) */
 	n_core_mem_rsp.fp_hi = r_req.fp_hi;
 	n_core_mem_rsp.fp_pres = r_req.fp_pres;
 	n_core_mem_rsp.bad_addr = 1'b0;
@@ -2988,6 +2994,7 @@ endfunction
 	
 	n_core_mem_rsp.lsu_hold = r_req.lsu_hold;
 	n_core_mem_rsp.lsu_idx = r_req.lsu_idx;
+	n_core_mem_rsp.brx = r_req.brx;
 	n_core_mem_rsp.blk = BLK_NONE;
 	n_core_mem_rsp.mmu = '0;
 	t_walk_start = 1'b0;
@@ -3102,11 +3109,12 @@ endfunction
 		    /* port2 response routes to FP-vs-int by THIS port's req (the
 		     * default at the top uses r_req = port1, wrong for a port2 rsp) */
 		    n_core_mem_rsp.fp_dst = r_req2.fp_dst;
-		    n_core_mem_rsp.fp_merge = r_req2.fp_merge;
+		    n_core_mem_rsp.fp_sgl = r_req2.fp_sgl;
 		    n_core_mem_rsp.fp_hi = r_req2.fp_hi;
 		    n_core_mem_rsp.fp_pres = r_req2.fp_pres;
 		    n_core_mem_rsp.lsu_hold = r_req2.lsu_hold;
 		    n_core_mem_rsp.lsu_idx = r_req2.lsu_idx;
+		    n_core_mem_rsp.brx = r_req2.brx;
 		    n_core_mem_rsp.restart_id = r_req2.restart_id;
 		    if(r_req2.commit)
 		      begin
@@ -3124,7 +3132,7 @@ endfunction
 			 /* GPR<->FPR move: no memory access; echo the
 			  * carried data (r_req2.addr) to the dst PRF */
 			 n_core_mem_rsp.fp_dst = r_req2.fp_dst;
-			 n_core_mem_rsp.fp_merge = r_req2.fp_merge;   /* =0 for moves (override port1 default) */
+			 n_core_mem_rsp.fp_sgl = r_req2.fp_sgl;   /* =0 for moves (override port1 default) */
 			 n_core_mem_rsp.fp_hi = r_req2.fp_hi;
 			 n_core_mem_rsp.fp_pres = r_req2.fp_pres;
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
@@ -3219,7 +3227,7 @@ endfunction
 			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			 n_core_mem_rsp.mmu.fault = 1'b1;
-			 n_core_mem_rsp.mmu.ft = (!w_super2 && (w_dtlb_acc[2:1] == 2'b11)) ? FT_PRIVILEGE : FT_PROTECTION;
+			 n_core_mem_rsp.mmu.ft = FT_PROTECTION;
 			 n_core_mem_rsp.mmu.level = w_dtlb_level;
 			 n_core_mem_rsp.mmu.at = w_at2;
 			 n_core_mem_rsp_valid = 1'b1;
@@ -3263,7 +3271,18 @@ endfunction
 			 /* plain store address pass: record PA/mask in the store buffer and
 			  * ack (the ROB entry completes); the LSU holds the store until it
 			  * retires, then commits it */
-			 t_sb_wr = 1'b1;
+			 /* a line-crossing store: the first pass answers partial (the
+			  * LSU replays it for the second line, split_hi), the second
+			  * records only that line's PA */
+			 t_sb_wr = !r_req2.split_hi;
+			 t_sb_wr_hi = r_req2.split_hi;
+			 n_core_mem_rsp.partial = !r_req2.split_hi &&
+						  (((r_req2.op == MEM_SW) && (r_req2.addr[3:0] > 4'd12)) ||
+						   ((r_req2.op == MEM_SH) && (r_req2.addr[3:0] == 4'd15)));
+			 if(r_req2.split_hi)
+			   begin
+			      n_core_mem_rsp.data = r_req2.data[`MEM_WIDTH-1:0];   /* the EA (exec.sv) */
+			   end
 			 n_core_mem_rsp.dst_valid = 1'b0;
 			 n_core_mem_rsp.bad_addr = r_req2.bad_addr;
 			 n_core_mem_rsp_valid = 1'b1;
@@ -3326,7 +3345,7 @@ endfunction
                          n_core_mem_rsp.dst_valid = t_rsp_dst_valid2;
 			 n_core_mem_rsp.partial = (r_req2.op == MEM_LWL);
 			 n_core_mem_rsp.fp_dst = r_req2.fp_dst;   /* port2: route FP loads to the FP PRF */
-			 n_core_mem_rsp.fp_merge = r_req2.fp_merge;   /* FR=0 lwc1 merge */
+			 n_core_mem_rsp.fp_sgl = r_req2.fp_sgl;   /* lfs widen */
 			 n_core_mem_rsp.fp_hi = r_req2.fp_hi;
 			 n_core_mem_rsp.fp_pres = r_req2.fp_pres;
 			 n_core_mem_rsp.cached_ld = 1'b1;

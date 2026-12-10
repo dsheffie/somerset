@@ -69,6 +69,12 @@ module core(clk,
 	    dead_rob_mask,
 	    resume_pc,
 	    halt_no_flush,
+	    oea,
+	    oea_msr,
+	    oea_sr,
+	    oea_bat,
+	    oea_sdr1,
+	    oea_tlb_flush,
 	    ready_for_resume,
 	    flush_req_l1d,
 	    flush_req_l1i,
@@ -192,6 +198,16 @@ module core(clk,
    /* an arch fault halts without writing back the caches (the testbench's
     * --user syscalls that write no guest memory; tied 0 otherwise) */
    input logic halt_no_flush;
+   /* --system: the OEA (exceptions vector instead of halting; the supervisor
+    * ops, sc and FP unavailable decode; the decrementer interrupts) */
+   input logic oea;
+   /* the committed translation state, for the walker and the L1s (mmu_ppc.sv),
+    * and the TLB flush after an SR, BAT or SDR1 write or a tlbie */
+   output logic [31:0] oea_msr;
+   output logic [15:0][31:0] oea_sr;
+   output logic [15:0][31:0] oea_bat;
+   output logic [31:0] oea_sdr1;
+   output logic oea_tlb_flush;
    input logic single_step;
    /* HW_TOPDOWN counter select / value (registered; see the counter bank) */
    input logic [3:0] pmu_sel;
@@ -591,10 +607,10 @@ module core(clk,
       return r;
    endfunction // rob_merge
    logic [`M_WIDTH-1:0 ] r_addrs[ROB_ENTRIES-1:0];
-   /* FP IEEE flags side-band (1W at FP completion / 2R at retire), mirroring
-    * r_addrs: {denorm(E), V,Z,O,U,I} of each completed FP op, indexed by ROB ptr.
-    * Read at retire to update FCSR.Cause/Flags (gated by the fp_set_flags bit). */
-   logic [5:0] 		 r_fp_flags[ROB_ENTRIES-1:0];
+   /* FP side table (1W at FP completion / 2R at retire), mirroring r_addrs:
+    * each completed FP op's FPSCR effect (rob.vh FPF_*), indexed by ROB ptr,
+    * applied at retire (gated by the fp_set_flags bit) */
+   logic [`FPF_W-1:0] 	 r_fp_flags[ROB_ENTRIES-1:0];
 
    
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_complete;
@@ -684,6 +700,12 @@ module core(clk,
    logic [N_ROB_ENTRIES-1:0] 		  t_clr_mask;
    
    rob_entry_t t_rob_head, t_rob_next_head, t_rob_tail, t_rob_next_tail;
+   /* a load with update whose rB is its rD (decode_ppc.sv): uop0 rA += rB
+    * (crack0), uop1 the load from 0(rA).  The pair is one instruction: the add
+    * retires only with the load complete, and a load that faults or must
+    * replay is taken at the add -- unretired, so rA is not updated */
+   logic 		       t_upd_pair;
+   wire 		       w_rp_head;
 
    logic r_bank_sel;
    
@@ -806,11 +828,10 @@ module core(clk,
    logic [`LG_PRF_ENTRIES-1:0]      t_free_fp_reg_ptr, t_free_fp_reg_two_ptr;
 
    /* FCSR (FCR31) Cause/Flags update -> exec (internal), driven at retire/fault */
-   logic			   core_fcsr_we;
-   logic [5:0]			   core_fcsr_cause6;
-   logic [4:0]			   core_fcsr_flags5;
+   logic			   core_fpf0_we, core_fpf1_we;
+   logic [`FPF_W-1:0]		   core_fpf0, core_fpf1;
 
-   logic [N_ROB_ENTRIES-1:0] 	    uq_wait, mq_wait, fp_uq_wait;
+   logic [N_ROB_ENTRIES-1:0] 	    uq_wait, mq_wait, fp_uq_wait, br_uq_wait;
    /* DEBUG: ROB-indexed mem-op PC readback from exec (dbg_trace_index[14]=1 mode). */
    wire [31:0] 			    w_dbg_memop_pc;
    
@@ -1602,11 +1623,20 @@ module core(clk,
    wire w_dec0_crack, w_dec1_crack;
    /* lmw/stmw sequencer: r_seq_k is the next register's offset from rD */
    wire w_dec0_multi, w_dec1_multi;
-   logic [4:0] r_seq_k, n_seq_k;
+   logic [5:0] r_seq_k, n_seq_k;
+   /* string ops: decode builds each step's uop from r_seq_k and names the last */
+   wire w_dec0_str, w_dec0_str_last, w_dec0_str_drain;
    /* the decoded rD's GPR number (arch index - 1) plus k reaches r31; dcbz: the
     * eighth word */
-   wire w_seq_last = t_dec_uop.ppc[`PPC_DCBZ] ? (r_seq_k == 5'd7) :
-		     (((t_dec_uop.is_store ? t_dec_uop.srcB[4:0] : t_dec_uop.dst[4:0]) - 5'd1 + r_seq_k) == 5'd31);
+   wire w_seq_last = w_dec0_str ? w_dec0_str_last :
+		     t_dec_uop.ppc[`PPC_DCBZ] ? (r_seq_k[4:0] == 5'd7) :
+		     (((t_dec_uop.is_store ? t_dec_uop.srcB[4:0] : t_dec_uop.dst[4:0]) - 5'd1 + r_seq_k[4:0]) == 5'd31);
+   /* lswx/stswx read XER's byte count at decode: before step 0, wait until
+    * everything older has retired (the ROB and the decode queue are empty), so
+    * r_xer_bc, the committed count, is this instruction's */
+   logic [6:0] r_xer_bc;
+   wire w_str_hold = w_dec0_str_drain && (r_seq_k == 6'd0) &&
+		     !(t_rob_empty && (r_dq_cnt == 'd0));
 
    /* integer RAT read ports: 4 rename reads, 2 displaced-mapping reads.  A uop
     * that reads more than srcA/srcB from the GPRs (srcC: a reg+reg address
@@ -1628,7 +1658,8 @@ module core(clk,
    /* a cracked instruction takes both decode-queue slots: insn_two waits */
    assign insn_ack = !t_dq_full && insn_valid && (r_state == ACTIVE) && !r_oldest_first_pending &&
 		     !(w_dec0_crack && t_dq_next_full) &&
-		     !(w_dec0_multi && !w_seq_last);   /* lmw/stmw: held until its r31 uop */
+		     !(w_dec0_multi && !w_seq_last) &&   /* lmw/stmw: held until its r31 uop */
+		     !w_str_hold;
    assign insn_ack_two = !t_dq_full &&
 			 insn_valid &&
 			 !t_dq_next_full &&
@@ -1827,6 +1858,23 @@ module core(clk,
 	  end
      end
    
+   /* the committed XER byte count (arch 42) for lswx/stswx (w_str_hold) */
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_xer_bc <= 7'd0;
+	  end
+	else if(t_retire_two && t_rob_next_head.valid_dst && (t_rob_next_head.ldst == 'd42))
+	  begin
+	     r_xer_bc <= t_rob_next_head.data[6:0];
+	  end
+	else if(t_retire && t_rob_head.valid_dst && (t_rob_head.ldst == 'd42))
+	  begin
+	     r_xer_bc <= t_rob_head.data[6:0];
+	  end
+     end // always_ff@ (posedge clk)
+
    always_ff@(posedge clk)
      begin
    	if(reset)
@@ -2068,12 +2116,184 @@ module core(clk,
    
 								      
    wire	w_can_retire = w_rob_empty ? 1'b0 : w_rob_head_complete;
-   
-								      
+
+   /* ---- the OEA (604e): committed supervisor state, interpret.cc state_t ----
+    * MSR, SRR0/1, SPRG0-3, DAR, DSISR, SDR1, SR0-15, the BATs, HID0/1, PIR,
+    * EAR, IABR, DABR, the PMU registers (storage only), TB and DEC.  The
+    * P_MFOEA/P_MTOEA/P_RFI ops are serializing: alone in the machine, a read
+    * sees the committed value (oea_rdata, by the id latched at allocation)
+    * and a write lands when the op completes (WAIT_FOR_SERIALIZE_AND_RESTART,
+    * as it restarts the front end), before anything younger decodes.  TB and
+    * DEC count as the ISS's do, once per instruction retired and once per
+    * exception taken, so mftb/mfdec (serializing: everything older counted)
+    * read one tick ahead -- the ISS ticks before it executes.  So DEC and TB
+    * writes land at retirement, where the tick is. */
+   localparam logic [31:0] MSR_SRR1_MASK = 32'h0000ff73;
+   localparam logic [31:0] MSR_MTMSR_MASK = 32'h0005ff73;   /* | ILE | POW */
+   localparam MSR_EE = 15;
+   localparam MSR_PR = 14;
+   localparam MSR_FP = 13;
+   localparam MSR_ME = 12;
+   localparam MSR_IP = 6;
+   localparam MSR_ILE = 16;
+   localparam logic [31:0] PVR_604E = 32'h00090202;
+
+   logic [31:0] r_msr, n_msr;
+   logic [31:0] r_srr0, n_srr0, r_srr1, n_srr1;
+   logic [31:0] r_dar, n_dar, r_dsisr, n_dsisr, r_sdr1, n_sdr1;
+   logic [3:0][31:0] r_sprg, n_sprg;
+   logic [15:0][31:0] r_sr, n_sr;
+   logic [15:0][31:0] r_bat, n_bat;   /* IBAT0U, IBAT0L, ... IBAT3L, DBAT0U, ... DBAT3L */
+   logic [7:0][31:0] r_oea_pmu, n_oea_pmu;
+   logic [31:0] r_hid0, n_hid0, r_hid1, n_hid1, r_pir, n_pir, r_ear, n_ear;
+   logic [31:0] r_iabr, n_iabr, r_dabr, n_dabr;
+   logic [63:0] r_tb, n_tb;
+   logic [31:0] r_dec, n_dec;
+   logic 	r_dec_pending, n_dec_pending;
+   /* the serializing op's register id (uop.imm) and rS (stwcx.'s alignment
+    * DSISR), latched as it allocates alone */
+   logic [11:0] r_ser_id;
+   logic [`LG_PRF_ENTRIES-1:0] r_ser_rs;
+   always_ff@(posedge clk)
+     begin
+	if((r_state == ALLOC_FOR_SERIALIZE) && t_alloc)
+	  begin
+	     r_ser_id <= t_uop.imm[11:0];
+	     r_ser_rs <= t_uop.srcB;
+	  end
+     end
+
+   /* the decrementer interrupt: requested when DEC[0] goes 0 -> 1, taken
+    * (decode turns the next instruction into it) while MSR[EE] */
+   wire w_dec_irq = oea & r_dec_pending & r_msr[MSR_EE];
+
+   /* P_MFOEA's value */
+   logic [31:0] w_oea_rdata;
+   wire [63:0] w_tb_next = r_tb + 64'd1;
+   always_comb
+     begin
+	w_oea_rdata = 32'd0;
+	if(r_ser_id == `OEA_ID_MSR)
+	  begin
+	     w_oea_rdata = r_msr;
+	  end
+	else if(r_ser_id[11:10] == 2'b10)
+	  begin
+	     w_oea_rdata = r_sr[r_ser_id[3:0]];
+	  end
+	else if((r_ser_id >= 12'd528) && (r_ser_id <= 12'd543))
+	  begin
+	     w_oea_rdata = r_bat[r_ser_id[3:0]];
+	  end
+	else if((r_ser_id >= 12'd952) && (r_ser_id <= 12'd959))
+	  begin
+	     w_oea_rdata = r_oea_pmu[r_ser_id[2:0]];
+	  end
+	else if((r_ser_id >= 12'd272) && (r_ser_id <= 12'd275))
+	  begin
+	     w_oea_rdata = r_sprg[r_ser_id[1:0]];
+	  end
+	else
+	  begin
+	     case(r_ser_id)
+	       12'd18: w_oea_rdata = r_dsisr;
+	       12'd19: w_oea_rdata = r_dar;
+	       12'd22: w_oea_rdata = r_dec - 32'd1;
+	       12'd25: w_oea_rdata = r_sdr1;
+	       12'd26: w_oea_rdata = r_srr0;
+	       12'd27: w_oea_rdata = r_srr1;
+	       12'd268: w_oea_rdata = w_tb_next[31:0];
+	       12'd269: w_oea_rdata = w_tb_next[63:32];
+	       12'd282: w_oea_rdata = r_ear;
+	       12'd287: w_oea_rdata = PVR_604E;
+	       12'd1008: w_oea_rdata = r_hid0;
+	       12'd1009: w_oea_rdata = r_hid1;
+	       12'd1010: w_oea_rdata = r_iabr;
+	       12'd1013: w_oea_rdata = r_dabr;
+	       12'd1023: w_oea_rdata = r_pir;
+	       default: w_oea_rdata = 32'd0;
+	     endcase
+	  end
+     end // always_comb
+
+   /* the exception the faulting ROB head takes (interpret.cc take_exc):
+    * vector offset, SRR0, the SRR1 cause bits, and DAR/DSISR when it sets
+    * them.  The alignment DSISR (lwarx, stwcx.: the only misaligned accesses
+    * that fault) is the X-form's opcode bits, rD/rS and rA */
+   logic [11:0] w_exc_vec;
+   logic [31:0] w_exc_srr0, w_exc_cause, w_exc_dsisr;
+   logic 	w_exc_dar_v;
+   /* (arch index - 1) mod 32: GPR n is arch 1 + n */
+   wire [4:0] 	w_head_ra = t_rob_head.srcA_arch[4:0] - 5'd1;
+   /* a translation fault's cause bits (SRR1 for an ISI, DSISR for a DSI;
+    * mmu_ppc.sv): no translation, protection, no-execute (N or G) */
+   wire [31:0] 	w_xc_bits = (t_rob_head.mmu.ft == FT_INVALID) ? 32'h40000000 :
+		(t_rob_head.mmu.ft == FT_PRIVILEGE) ? 32'h10000000 : 32'h08000000;
+   wire [4:0] 	w_head_rd = t_rob_head.resv[1] ? (r_ser_rs[4:0] - 5'd1) : (t_rob_head.ldst[4:0] - 5'd1);
+   always_comb
+     begin
+	w_exc_vec = 12'h700;
+	w_exc_srr0 = t_rob_head.pc[31:0];
+	w_exc_cause = 32'd0;
+	w_exc_dsisr = 32'd0;
+	w_exc_dar_v = 1'b0;
+	if(t_rob_head.is_ii)
+	  begin
+	     case(t_rob_head.data[7:0])
+	       `EXC_ISI:
+		 begin
+		    w_exc_vec = 12'h400;
+		    w_exc_cause = w_xc_bits;
+		 end
+	       `EXC_ILLEGAL: w_exc_cause = 32'h00080000;
+	       `EXC_PRIV: w_exc_cause = 32'h00040000;
+	       `EXC_FPU: w_exc_vec = 12'h800;
+	       `EXC_SC:
+		 begin
+		    w_exc_vec = 12'hc00;
+		    w_exc_srr0 = t_rob_head.pc[31:0] + 32'd4;
+		 end
+	       `EXC_DEC: w_exc_vec = 12'h900;
+	       default: w_exc_cause = 32'h00080000;
+	     endcase
+	  end
+	else if(t_rob_head.trap)
+	  begin
+	     w_exc_cause = 32'h00020000;
+	  end
+	else if(t_rob_head.mmu.fault)
+	  begin
+	     /* DSI: DAR = the EA, DSISR = the cause and the store bit */
+	     w_exc_vec = 12'h300;
+	     w_exc_dar_v = 1'b1;
+	     w_exc_dsisr = w_xc_bits | (t_rob_head.mmu.at[2] ? 32'h02000000 : 32'd0);
+	  end
+	else if(t_rob_head.is_bad_addr)
+	  begin
+	     w_exc_vec = 12'h600;
+	     w_exc_dar_v = 1'b1;
+	     w_exc_dsisr = {15'd0, t_rob_head.resv[1], 4'd0, t_rob_head.resv[1], 1'b0, w_head_rd,
+			    (t_rob_head.srcA_arch == 'd0) ? 5'd0 : w_head_ra};
+	  end
+	else
+	  begin
+	     /* anything else (a bus error, ...) has no OEA meaning yet */
+	     w_exc_cause = 32'h00080000;
+	  end
+     end // always_comb
+   wire [31:0] w_exc_target = {r_msr[MSR_IP] ? 12'hfff : 12'h000, 8'd0, w_exc_vec};
+   /* ARCH_FAULT with the OEA: the exception is taken (set in the FSM) */
+   logic t_take_exc;
+   /* WAIT_FOR_SERIALIZE_AND_RESTART: the serializing op at the head is done
+    * and the front end restarts (set in the FSM) */
+   logic t_ser_done;
+
    always_comb
      begin
 	
 	t_restart_complete = 1'b0;
+	t_take_exc = 1'b0;
+	t_ser_done = 1'b0;
 	
 
 	n_machine_clr = r_machine_clr;
@@ -2084,9 +2304,10 @@ module core(clk,
 	
 	t_retire = 1'b0;
 	t_retire_two = 1'b0;
-	core_fcsr_we = 1'b0;
-	core_fcsr_cause6 = 6'd0;
-	core_fcsr_flags5 = 5'd0;
+	core_fpf0_we = 1'b0;
+	core_fpf1_we = 1'b0;
+	core_fpf0 = '0;
+	core_fpf1 = '0;
 	t_rat_copy = 1'b0;
 	t_clr_rob = 1'b0;
 	t_clr_dq = 1'b0;
@@ -2232,7 +2453,7 @@ module core(clk,
 			 n_restart_src_pc = t_rob_head.pc;
 			 n_restart_src_is_indirect = t_rob_head.is_indirect && !t_rob_head.is_ret;
 		      end // if (t_rob_head.faulted)
-		    else if(r_rp_head)
+		    else if(w_rp_head)
 		      begin
 			 /* a DMA snoop hit this load's line after it took its data and
 			  * before an older load did (r_snp_replay): do not retire it, run
@@ -2292,7 +2513,7 @@ module core(clk,
 			      //&& (t_uop2.op == NOP || t_uop2.op == J);
 			   end // else: !if(t_uop.serializing_op && !t_dq_empty)
 		      end // if (!t_dq_empty)
-		    t_retire = t_rob_head_complete & !t_arch_fault & (t_rob_head.faulted | !r_rp_head);
+		    t_retire = t_rob_head_complete & !t_arch_fault & (t_rob_head.faulted | !w_rp_head);
 `ifdef SINGLE_RETIRE
 		    /* Bug-hunt knob: force single (in-order, one-per-cycle) retirement.
 		     * Two purposes: it halves the retire-PC ring (one record per row,
@@ -2320,20 +2541,17 @@ module core(clk,
 				   & !t_rob_next_head.is_call
 				   & ~single_step;
 `endif
-		    /* non-trapping FP ops retiring this cycle: accumulate IEEE flags
-		     * into FCSR.Flags and set Cause to the youngest's exceptions. */
+		    /* FP ops retiring this cycle: their FPSCR effects, in order
+		     * (exec.sv; the serializing FP ops wrote theirs in place) */
 		    if(t_retire & t_rob_head.fp_set_flags)
 		      begin
-			 core_fcsr_we = 1'b1;
-			 core_fcsr_cause6 = r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
-			 core_fcsr_flags5 = r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]][4:0];
+			 core_fpf0_we = 1'b1;
+			 core_fpf0 = r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
 		      end
 		    if(t_retire_two & t_rob_next_head.fp_set_flags)
 		      begin
-			 core_fcsr_we = 1'b1;
-			 core_fcsr_cause6 = r_fp_flags[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
-			 core_fcsr_flags5 = core_fcsr_flags5 |
-					    r_fp_flags[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]][4:0];
+			 core_fpf1_we = 1'b1;
+			 core_fpf1 = r_fp_flags[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
 		      end
 		 end // if (t_can_retire_rob_head)
 	       else if(!t_dq_empty)
@@ -2483,8 +2701,8 @@ module core(clk,
 		      begin
 			 t_clr_dq = 1'b1;
 			 /* somerset: no serializing op branches, so the next pc (a
-			  * multiply or divide completes with no target) */
-			 n_restart_pc = t_rob_head.pc + 'd4;
+			  * multiply or divide completes with no target); rfi: SRR0 */
+			 n_restart_pc = (t_rob_head.opcode == P_RFI) ? {r_srr0[31:2], 2'b00} : (t_rob_head.pc + 'd4);
 			 n_restart_src_pc = t_rob_head.pc;
 			 n_restart_why = RST_WHY_SERIALIZE;
 			 n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
@@ -2494,7 +2712,14 @@ module core(clk,
 			 if(n_got_restart_ack)
 			   begin
 			      /* restart debug removed */
+			      t_ser_done = 1'b1;
 			      n_state = ACTIVE;
+			      /* a serializing FP op's FPSCR effect (an FP record form) */
+			      if(t_rob_head.fp_set_flags)
+				begin
+				   core_fpf0_we = 1'b1;
+				   core_fpf0 = r_fp_flags[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
+				end
 			   end
 		      end
 		 end
@@ -2589,21 +2814,44 @@ module core(clk,
 	  ARCH_FAULT:
 	    begin
 	       /* a fault at the ROB head: the faulting instruction does not retire.
-		* No exceptions yet (somerset's first cut): error mode, which halts.
-		* Write the dirty L1D (the L2 chains its own flush, as for XFLUSH)
+		* With the OEA it takes its exception; without, error mode, which
+		* halts.  Write the dirty L1D (the L2 chains its own flush, as for XFLUSH)
 		* back before halting, so memory holds the final state; the L1I
 		* holds nothing dirty */
 	       n_epc = t_rob_head.pc;
 	       t_bump_rob_head = 1'b1;
-	       n_pending_break = 1'b1;
-	       n_flush_req_l1d = !halt_no_flush;
-	       n_l1i_flush_complete = 1'b1;
-	       if(halt_no_flush)
+	       /* somerset: an FP op the RTL does not implement (a denormal, an enabled
+		* exception's special result) halts, as the ISS does */
+	       if(oea && !t_rob_head.is_fpe)
 		 begin
-		    n_l1d_flush_complete = 1'b1;
-		    n_l2_flush_complete = 1'b1;
+		    /* --system: the exception (the OEA block moves the state);
+		     * restart at its vector, through DRAIN and RAT as a
+		     * mispredict */
+		    t_take_exc = 1'b1;
+		    n_restart_pc = w_exc_target;
+		    n_restart_src_pc = t_rob_head.pc;
+		    n_restart_why = RST_WHY_EXCEPTION;
+		    n_restart_head_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
+		    n_restart_src_is_indirect = 1'b0;
+		    n_restart_valid = 1'b1;
+		    n_ds_done = 1'b1;
+		    n_machine_clr = 1'b1;
+		    n_restart_cycles = 'd1;
+		    t_clr_dq = 1'b1;
+		    n_state = DRAIN;
 		 end
-	       n_state = FLUSH_FOR_HALT;
+	       else
+		 begin
+		    n_pending_break = 1'b1;
+		    n_flush_req_l1d = !halt_no_flush;
+		    n_l1i_flush_complete = 1'b1;
+		    if(halt_no_flush)
+		      begin
+			 n_l1d_flush_complete = 1'b1;
+			 n_l2_flush_complete = 1'b1;
+		      end
+		    n_state = FLUSH_FOR_HALT;
+		 end
 	    end
 	  DEAD:
 	    begin
@@ -2705,10 +2953,9 @@ module core(clk,
 	  begin
 	     for(logic [`LG_PRF_ENTRIES-1:0] i_rat = 'd0; i_rat < 'd32; i_rat = i_rat + 'd1)
 	       begin
-		  /* only the even arch indices are used (decode_sparc.sv fidx): an
-		   * odd slot aliases its even neighbour and takes no register */
-		  r_fp_alloc_rat[i_rat[4:0]] <= {i_rat[`LG_PRF_ENTRIES-1:1], 1'b0};
-		  r_fp_retire_rat[i_rat[4:0]] <= {i_rat[`LG_PRF_ENTRIES-1:1], 1'b0};
+		  /* somerset: 32 FPRs, FPR n on physical n */
+		  r_fp_alloc_rat[i_rat[4:0]] <= i_rat;
+		  r_fp_retire_rat[i_rat[4:0]] <= i_rat;
 	       end
 	  end
 	else
@@ -2722,7 +2969,7 @@ module core(clk,
      begin
 	if(!reset)
 	  begin
-	     for(integer i = 0; i < 32; i = i + 2)
+	     for(integer i = 0; i < 32; i = i + 1)
 	       begin
 		  if(n_fp_retire_rat[i] != r_fp_retire_rat[i])
 		    begin
@@ -2869,11 +3116,6 @@ module core(clk,
 		    begin
 		       n_alloc_rat[arch_idx(t_uop.dst)] = n_prf_entry;
 		    end
-		  if(t_uop.flags_dst_valid)
-		    begin
-		       n_icc_alloc_rat[t_uop.fdst[2:0]] = w_icc_entry;
-		       t_alloc_uop.icc_dst = w_icc_entry;
-		    end
 		  for(integer x = 0; x < 2; x = x + 1)
 		    begin
 		       if(t_uop.xdst_valid[x])
@@ -2889,6 +3131,12 @@ module core(clk,
 		  n_fp_alloc_rat[t_uop.dst[4:0]] = n_fp_prf_entry;
 		  t_alloc_uop.dst = n_fp_prf_entry;
 	       end
+	     /* a flag writer: an integer op (with a dst) or fcmp (without) */
+	     if(t_uop.flags_dst_valid)
+	       begin
+		  n_icc_alloc_rat[t_uop.fdst[2:0]] = w_icc_entry;
+		  t_alloc_uop.icc_dst = w_icc_entry;
+	       end
 
 	     t_alloc_uop.rob_ptr = r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0];
 	  end // if (t_alloc)
@@ -2900,11 +3148,6 @@ module core(clk,
 		  if(t_uop2.dst != 'd0)
 		    begin
 		       t_rat_wr1 = 1'b1;
-		    end
-		  if(t_uop2.flags_dst_valid)
-		    begin
-		       n_icc_alloc_rat[t_uop2.fdst[2:0]] = w_icc_entry2;
-		       t_alloc_uop2.icc_dst = w_icc_entry2;
 		    end
 		  for(integer x = 0; x < 2; x = x + 1)
 		    begin
@@ -2920,6 +3163,11 @@ module core(clk,
 	       begin
 		  n_fp_alloc_rat[t_uop2.dst[4:0]] = n_fp_prf_entry;
 		  t_alloc_uop2.dst = n_fp_prf_entry;
+	       end
+	     if(t_uop2.flags_dst_valid)
+	       begin
+		  n_icc_alloc_rat[t_uop2.fdst[2:0]] = w_icc_entry2;
+		  t_alloc_uop2.icc_dst = w_icc_entry2;
 	       end
 	     t_alloc_uop2.rob_ptr = r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0];
 	  end
@@ -2978,10 +3226,6 @@ module core(clk,
 		       t_rrat_idx0 = arch_idx(t_rob_head.ldst);
 		       t_rrat_val0 = t_rob_head.pdst;
 		    end
-		  if(t_rob_head.valid_flags_dst)
-		    begin
-		       n_icc_retire_rat[t_rob_head.fdst[2:0]] = t_rob_head.icc_pdst;
-		    end
 		  for(integer x = 0; x < 2; x = x + 1)
 		    begin
 		       if(t_rob_head.xdst_valid[x])
@@ -3007,10 +3251,6 @@ module core(clk,
 		       t_rrat_idx1 = arch_idx(t_rob_next_head.ldst);
 		       t_rrat_val1 = t_rob_next_head.pdst;
 		    end
-		  if(t_rob_next_head.valid_flags_dst)
-		    begin
-		       n_icc_retire_rat[t_rob_next_head.fdst[2:0]] = t_rob_next_head.icc_pdst;
-		    end
 		  for(integer x = 0; x < 2; x = x + 1)
 		    begin
 		       if(t_rob_next_head.xdst_valid[x])
@@ -3026,6 +3266,15 @@ module core(clk,
 		  n_fp_retire_rat[t_rob_next_head.ldst[4:0]] = t_rob_next_head.pdst;
 		  n_retire_fp_prf_free[t_rob_next_head.pdst[`LG_FP_PRF_ENTRIES-1:0]] = 1'b0;
 		  n_retire_fp_prf_free[t_rob_next_head.old_pdst[`LG_FP_PRF_ENTRIES-1:0]] = 1'b1;
+	       end
+	     /* the flag writers (an integer op, or fcmp with no dst), in order */
+	     if(t_rob_head.valid_flags_dst)
+	       begin
+		  n_icc_retire_rat[t_rob_head.fdst[2:0]] = t_rob_head.icc_pdst;
+	       end
+	     if(t_retire_two && t_rob_next_head.valid_flags_dst)
+	       begin
+		  n_icc_retire_rat[t_rob_next_head.fdst[2:0]] = t_rob_next_head.icc_pdst;
 	       end
 
 	     /* train on whichever retiring slot holds the branch: with a branch and its
@@ -3175,9 +3424,6 @@ module core(clk,
 		  t_rob_tail.ldst = t_uop.dst;
 		  t_rob_tail.pdst = n_prf_entry;
 		  t_rob_tail.old_pdst = w_rat_old0;
-		  t_rob_tail.valid_flags_dst = t_uop.flags_dst_valid;
-		  t_rob_tail.icc_pdst = w_icc_entry;
-		  t_rob_tail.old_icc_pdst = r_icc_alloc_rat[t_uop.fdst[2:0]];
 		  t_rob_tail.xdst_valid = t_uop.xdst_valid;
 		  for(integer x = 0; x < 2; x = x + 1)
 		    begin
@@ -3192,6 +3438,9 @@ module core(clk,
 		  t_rob_tail.pdst = n_fp_prf_entry;
 		  t_rob_tail.old_pdst = r_fp_alloc_rat[t_uop.dst[4:0]];
 	       end
+	     t_rob_tail.valid_flags_dst = t_uop.flags_dst_valid;
+	     t_rob_tail.icc_pdst = w_icc_entry;
+	     t_rob_tail.old_icc_pdst = r_icc_alloc_rat[t_uop.fdst[2:0]];
 	     
 	     if(t_fold_uop)
 	       begin
@@ -3227,10 +3476,6 @@ module core(clk,
 		  t_rob_next_tail.pdst = n_prf_entry2;
 		  t_rob_next_tail.old_pdst = (t_uop.dst_valid && (t_uop.dst != 'd0) && (t_uop.dst == t_uop2.dst)) ?
 					     t_rob_tail.pdst : w_rat_old1;
-		  t_rob_next_tail.valid_flags_dst = t_uop2.flags_dst_valid;
-		  t_rob_next_tail.icc_pdst = w_icc_entry2;
-		  t_rob_next_tail.old_icc_pdst = (t_uop.flags_dst_valid && (t_uop.fdst == t_uop2.fdst)) ? w_icc_entry :
-						 r_icc_alloc_rat[t_uop2.fdst[2:0]];
 		  t_rob_next_tail.xdst_valid = t_uop2.xdst_valid;
 		  for(integer x = 0; x < 2; x = x + 1)
 		    begin
@@ -3245,6 +3490,10 @@ module core(clk,
 		  t_rob_next_tail.pdst = n_fp_prf_entry;
 		  t_rob_next_tail.old_pdst = (t_uop.fp_dst_valid && (t_uop.dst == t_uop2.dst)) ? t_rob_tail.pdst : r_fp_alloc_rat[t_uop2.dst[4:0]];
 	       end
+	     t_rob_next_tail.valid_flags_dst = t_uop2.flags_dst_valid;
+	     t_rob_next_tail.icc_pdst = w_icc_entry2;
+	     t_rob_next_tail.old_icc_pdst = (t_uop.flags_dst_valid && (t_uop.fdst == t_uop2.fdst)) ? w_icc_entry :
+					    r_icc_alloc_rat[t_uop2.fdst[2:0]];
 
 
 
@@ -3516,8 +3765,8 @@ module core(clk,
 	       begin
 		  if(t_complete_bundle_2.rob_ptr[0]) begin
 		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].faulted <= t_complete_bundle_2.faulted;
-		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_fpe <= t_complete_bundle_2.faulted;
-		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].fp_set_flags <= 1'b1;
+		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_fpe <= t_complete_bundle_2.faulted & !t_complete_bundle_2.br_unit;
+		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].fp_set_flags <= !t_complete_bundle_2.br_unit;
 		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].target_pc <= t_complete_bundle_2.restart_pc;
 		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_ii <= t_complete_bundle_2.is_ii;
 		     r_rob_odd[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].take_br <= t_complete_bundle_2.take_br;
@@ -3536,8 +3785,8 @@ module core(clk,
 		  end
 		  else begin
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].faulted <= t_complete_bundle_2.faulted;
-		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_fpe <= t_complete_bundle_2.faulted;
-		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].fp_set_flags <= 1'b1;
+		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_fpe <= t_complete_bundle_2.faulted & !t_complete_bundle_2.br_unit;
+		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].fp_set_flags <= !t_complete_bundle_2.br_unit;
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].target_pc <= t_complete_bundle_2.restart_pc;
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].is_ii <= t_complete_bundle_2.is_ii;
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].take_br <= t_complete_bundle_2.take_br;
@@ -3554,7 +3803,7 @@ module core(clk,
 		     r_rob_even[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:1]].complete_cycle <= r_cycle;
 `endif
 		  end
-		  /* FP IEEE flags side-band (1W), read at retire (see core_fcsr_*) */
+		  /* the FP side table (1W), read at retire (see core_fpf*) */
 		  r_fp_flags[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_2.fp_flags;
 	       end
 	     if(core_mem_rsp_valid)
@@ -3620,7 +3869,7 @@ module core(clk,
 
    always_comb
      begin
-	t_clr_mask = uq_wait|mq_wait|fp_uq_wait;
+	t_clr_mask = uq_wait|mq_wait|fp_uq_wait|br_uq_wait;
 	if(t_complete_valid_1)
 	  begin
 	     t_clr_mask[t_complete_bundle_1.rob_ptr] = 1'b1;
@@ -3815,7 +4064,22 @@ module core(clk,
 	t_rob_next_head_complete = r_rob_sd_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 				   r_rob_ea_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 				   r_rob_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
+	t_upd_pair = t_rob_head.crack0 && (t_rob_head.opcode == S_ADD) &&
+		     (r_rob_next_head_ptr != r_rob_tail_ptr) && is_load(opcode_t'(t_rob_next_head.opcode));
+	if(t_upd_pair)
+	  begin
+	     t_rob_head_complete = t_rob_head_complete & t_rob_next_head_complete;
+	     if(t_rob_next_head.faulted)
+	       begin
+		  t_rob_head.faulted = 1'b1;
+		  t_rob_head.data = t_rob_next_head.data;
+		  t_rob_head.mmu = t_rob_next_head.mmu;
+		  t_rob_head.is_bad_addr = t_rob_next_head.is_bad_addr;
+		  t_rob_head.is_bus_err = t_rob_next_head.is_bus_err;
+	       end
+	  end
      end // always_comb
+   assign w_rp_head = r_rp_head | (t_upd_pair & r_rp_next);
 
    
 
@@ -3823,12 +4087,11 @@ module core(clk,
      begin
 	if(reset)
 	  begin
-	     /* the initial RAT maps the 16 used (even) arch pairs to physical 0, 2,
-	      * .. 30 (the odd slots alias them): only those are taken */
+	     /* the initial RAT maps FPR n to physical n (bank 0): those are taken */
 	     for(integer i = 0; i < N_FP_PRF_ENTRIES; i = i + 1)
 	       begin
-		  r_fp_prf_free[i] <= ((i < 32) && ((i % 2) == 0)) ? 1'b0 : 1'b1;
-		  r_retire_fp_prf_free[i] <= ((i < 32) && ((i % 2) == 0)) ? 1'b0 : 1'b1;
+		  r_fp_prf_free[i] <= (i >= 32);
+		  r_retire_fp_prf_free[i] <= (i >= 32);
 	       end
 	  end
 	else
@@ -4177,6 +4440,10 @@ module core(clk,
 	  begin
 	     $display(">>>>>>>> at cycle %0d, fault at pc %x op %0d data %02x",
 		      r_cycle, t_rob_head.pc, t_rob_head.opcode, t_rob_head.data[7:0]);
+	     if(t_rob_head.is_fpe)
+	       begin
+		  $display(">>>>>>>> unimplemented FP case (denormal, or an enabled exception): halting");
+	       end
 	  end
      end
 `endif
@@ -4231,8 +4498,214 @@ module core(clk,
      end
 `endif
 
+   /* the OEA state's next values: the TB/DEC ticks, the serializing writes,
+    * rfi, and exception entry (interpret.cc take_exc: SRR1 = the saved MSR
+    * bits + the cause; the new MSR keeps ME, IP and ILE; LE = ILE) */
+   wire [1:0] w_arch_retires = {1'b0, t_retire & !is_xflush(t_rob_head.opcode) & !t_rob_head.crack0} +
+	      {1'b0, t_retire_two};
+   wire [31:0] w_oea_wdata = t_rob_head.data[31:0];
+   always_comb
+     begin
+	n_msr = r_msr;
+	n_srr0 = r_srr0;
+	n_srr1 = r_srr1;
+	n_dar = r_dar;
+	n_dsisr = r_dsisr;
+	n_sdr1 = r_sdr1;
+	n_sprg = r_sprg;
+	n_sr = r_sr;
+	n_bat = r_bat;
+	n_oea_pmu = r_oea_pmu;
+	n_hid0 = r_hid0;
+	n_hid1 = r_hid1;
+	n_pir = r_pir;
+	n_ear = r_ear;
+	n_iabr = r_iabr;
+	n_dabr = r_dabr;
+	n_dec_pending = r_dec_pending;
+	/* the ticks: one per instruction retired, one per exception */
+	n_tb = r_tb + 64'(w_arch_retires) + 64'(t_take_exc);
+	n_dec = r_dec - 32'(w_arch_retires) - 32'(t_take_exc);
+	if(!r_dec[31] && n_dec[31])
+	  begin
+	     n_dec_pending = 1'b1;
+	  end
+	/* mtdec, mttbl, mttbu: after the instruction's own tick */
+	if(t_retire && (t_rob_head.opcode == P_MTOEA))
+	  begin
+	     if(r_ser_id == 12'd22)
+	       begin
+		  n_dec = w_oea_wdata;
+	       end
+	     else if(r_ser_id == 12'd284)
+	       begin
+		  n_tb[31:0] = w_oea_wdata;
+	       end
+	     else if(r_ser_id == 12'd285)
+	       begin
+		  n_tb[63:32] = w_oea_wdata;
+	       end
+	  end
+	if(t_ser_done && (t_rob_head.opcode == P_MTOEA))
+	  begin
+	     if(r_ser_id == `OEA_ID_MSR)
+	       begin
+		  n_msr = w_oea_wdata & MSR_MTMSR_MASK;
+	       end
+	     else if(r_ser_id == `OEA_ID_SRIN)
+	       begin
+		  n_sr[t_rob_head.srcB_val[31:28]] = w_oea_wdata;
+	       end
+	     else if(r_ser_id[11:10] == 2'b10)
+	       begin
+		  n_sr[r_ser_id[3:0]] = w_oea_wdata;
+	       end
+	     else if((r_ser_id >= 12'd528) && (r_ser_id <= 12'd543))
+	       begin
+		  n_bat[r_ser_id[3:0]] = w_oea_wdata;
+	       end
+	     else if((r_ser_id >= 12'd952) && (r_ser_id <= 12'd959))
+	       begin
+		  n_oea_pmu[r_ser_id[2:0]] = w_oea_wdata;
+	       end
+	     else if((r_ser_id >= 12'd272) && (r_ser_id <= 12'd275))
+	       begin
+		  n_sprg[r_ser_id[1:0]] = w_oea_wdata;
+	       end
+	     else
+	       begin
+		  case(r_ser_id)
+		    12'd18: n_dsisr = w_oea_wdata;
+		    12'd19: n_dar = w_oea_wdata;
+		    12'd25: n_sdr1 = w_oea_wdata;
+		    12'd26: n_srr0 = w_oea_wdata;
+		    12'd27: n_srr1 = w_oea_wdata;
+		    12'd282: n_ear = w_oea_wdata;
+		    12'd1008: n_hid0 = w_oea_wdata;
+		    12'd1009: n_hid1 = w_oea_wdata;
+		    12'd1010: n_iabr = w_oea_wdata;
+		    12'd1013: n_dabr = w_oea_wdata;
+		    12'd1023: n_pir = w_oea_wdata;
+		    default:
+		      begin
+			 /* DEC and TB at retirement; a PVR write is ignored */
+		      end
+		  endcase
+	       end
+	  end
+	if(t_ser_done && (t_rob_head.opcode == P_RFI))
+	  begin
+	     n_msr = (r_msr & ~MSR_SRR1_MASK) | (r_srr1 & MSR_SRR1_MASK);
+	  end
+	if(t_take_exc)
+	  begin
+	     n_srr0 = w_exc_srr0;
+	     n_srr1 = (r_msr & MSR_SRR1_MASK) | w_exc_cause;
+	     n_msr = r_msr & ((32'd1 << MSR_ME) | (32'd1 << MSR_IP) | (32'd1 << MSR_ILE));
+	     n_msr[0] = r_msr[MSR_ILE];
+	     if(w_exc_dar_v)
+	       begin
+		  n_dar = t_rob_head.data[31:0];
+		  n_dsisr = w_exc_dsisr;
+	       end
+	     if(t_rob_head.is_ii && (t_rob_head.data[7:0] == `EXC_DEC))
+	       begin
+		  n_dec_pending = 1'b0;
+	       end
+	  end
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     /* the --system hand-off state (iss_main.cc): MSR[ME], DEC far off */
+	     r_msr <= 32'd1 << MSR_ME;
+	     r_srr0 <= 32'd0;
+	     r_srr1 <= 32'd0;
+	     r_dar <= 32'd0;
+	     r_dsisr <= 32'd0;
+	     r_sdr1 <= 32'd0;
+	     r_sprg <= '0;
+	     r_sr <= '0;
+	     r_bat <= '0;
+	     r_oea_pmu <= '0;
+	     r_hid0 <= 32'd0;
+	     r_hid1 <= 32'd0;
+	     r_pir <= 32'd0;
+	     r_ear <= 32'd0;
+	     r_iabr <= 32'd0;
+	     r_dabr <= 32'd0;
+	     r_tb <= 64'd0;
+	     r_dec <= 32'h7fffffff;
+	     r_dec_pending <= 1'b0;
+	  end
+	else
+	  begin
+	     r_msr <= n_msr;
+	     r_srr0 <= n_srr0;
+	     r_srr1 <= n_srr1;
+	     r_dar <= n_dar;
+	     r_dsisr <= n_dsisr;
+	     r_sdr1 <= n_sdr1;
+	     r_sprg <= n_sprg;
+	     r_sr <= n_sr;
+	     r_bat <= n_bat;
+	     r_oea_pmu <= n_oea_pmu;
+	     r_hid0 <= n_hid0;
+	     r_hid1 <= n_hid1;
+	     r_pir <= n_pir;
+	     r_ear <= n_ear;
+	     r_iabr <= n_iabr;
+	     r_dabr <= n_dabr;
+	     r_tb <= n_tb;
+	     r_dec <= n_dec;
+	     r_dec_pending <= n_dec_pending;
+	  end
+     end // always_ff@ (posedge clk)
+
+   /* the translation state out, and the TLB flush the cycle after an SR, BAT
+    * or SDR1 write or a tlbie lands (the walker restarts a walk in flight) */
+   logic r_oea_tlb_flush;
+   always_ff@(posedge clk)
+     begin
+	r_oea_tlb_flush <= !reset && t_ser_done && (t_rob_head.opcode == P_MTOEA) &&
+			   ((r_ser_id[11:10] == 2'b10) || (r_ser_id == `OEA_ID_TLBIE) || (r_ser_id == 12'd25) ||
+			    ((r_ser_id >= 12'd528) && (r_ser_id <= 12'd543)));
+     end
+   assign oea_tlb_flush = r_oea_tlb_flush;
+   assign oea_msr = r_msr;
+   assign oea_sr = r_sr;
+   assign oea_bat = r_bat;
+   assign oea_sdr1 = r_sdr1;
+
+`ifdef VERILATOR
+   /* the checker (top.cc): the committed OEA state after each retire or
+    * exception cycle (the layout of top.cc oea_vec), and each exception
+    * taken (the faulting pc and the vector offset) */
+   import "DPI-C" function void rtl_oea_state(input bit [32*60-1:0] v);
+   import "DPI-C" function void rtl_exception(input int pc, input int vec);
+   wire [32*60-1:0] w_oea_vec = {n_oea_pmu, n_bat, n_sr, 32'(n_dec_pending), n_dabr, n_iabr, n_ear, n_pir,
+				 n_hid1, n_hid0, n_sprg, n_tb[63:32], n_tb[31:0], n_dec, n_sdr1, n_dsisr,
+				 n_dar, n_srr1, n_srr0, n_msr};
+   always_ff@(posedge clk)
+     begin
+	if(!reset && oea && (t_retire || t_take_exc))
+	  begin
+	     rtl_oea_state(w_oea_vec);
+	  end
+	if(!reset && t_take_exc)
+	  begin
+	     rtl_exception(int'(t_rob_head.pc[31:0]), int'(w_exc_vec));
+	  end
+     end
+`endif
+
    decode_ppc dec0 (
-		    .irq(1'b0),   /* no interrupts yet */
+		    .oea(oea),
+		    .msr_pr(r_msr[MSR_PR]),
+		    .msr_fp(r_msr[MSR_FP]),
+		    .irq(w_dec_irq),
 		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
 		    .xflush_op(w_xflush_op),
 		    .iacc_exc(insn.tlb_miss | insn.bad_va),
@@ -4249,10 +4722,18 @@ module core(clk,
 		    .uop(t_dec_uop),
 		    .uop_b(t_dec_uop_b),
 		    .crack(w_dec0_crack),
-		    .multi(w_dec0_multi));
+		    .multi(w_dec0_multi),
+		    .seq_k(r_seq_k),
+		    .xer_bc(r_xer_bc),
+		    .str(w_dec0_str),
+		    .str_last(w_dec0_str_last),
+		    .str_drain(w_dec0_str_drain));
 
    decode_ppc dec1 (
-		    .irq(1'b0),   /* no interrupts yet */
+		    .oea(oea),
+		    .msr_pr(r_msr[MSR_PR]),
+		    .msr_fp(r_msr[MSR_FP]),
+		    .irq(w_dec_irq),
 		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
 		    .xflush_op(w_xflush_op),
 		    .iacc_exc(insn_two.tlb_miss | insn_two.bad_va),
@@ -4269,7 +4750,12 @@ module core(clk,
 		    .uop(t_dec_uop2),
 		    .uop_b(t_dec_uop2_b),
 		    .crack(w_dec1_crack),
-		    .multi(w_dec1_multi));
+		    .multi(w_dec1_multi),
+		    .seq_k(6'd0),
+		    .xer_bc(7'd0),
+		    .str(),
+		    .str_last(),
+		    .str_drain());
 
 
    
@@ -4291,9 +4777,10 @@ module core(clk,
 	   .dbg_exec_snap(w_dbg_exec_snap),
 	   .clk(clk), 
 	   .reset(reset),
-	   .core_fcsr_we(core_fcsr_we),
-	   .core_fcsr_cause6(core_fcsr_cause6),
-	   .core_fcsr_flags5(core_fcsr_flags5),
+	   .core_fpf0_we(core_fpf0_we),
+	   .core_fpf0(core_fpf0),
+	   .core_fpf1_we(core_fpf1_we),
+	   .core_fpf1(core_fpf1),
 
 	   .divide_ready(t_divide_ready),
 `ifdef VERILATOR
@@ -4302,12 +4789,16 @@ module core(clk,
 	   .ds_done(r_ds_done),
 	   .flag_rrat(w_flag_rrat),
 	   .xso_rrat(w_xso_rrat),
+	   .oea(oea),
+	   .oea_rdata(w_oea_rdata),
+	   .sr_file(r_sr),
 	   .restart_complete(t_restart_complete),
 	   .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	   .head_of_rob_ptr(head_of_rob_ptr),
 	   .mq_wait(mq_wait),
 	   .uq_wait(uq_wait),
 	   .fp_uq_wait(fp_uq_wait),
+	   .br_uq_wait(br_uq_wait),
 	   .dbg_memop_idx(dbg_trace_index[`LG_ROB_ENTRIES-1:0]),
 	   .dbg_memop_pc(w_dbg_memop_pc),
 	   .uq_full(t_uq_full),
@@ -4332,7 +4823,7 @@ module core(clk,
 	   .mem_rsp_dst_ptr_in(core_mem_rsp.dst_ptr),
 	   .mem_rsp_dst_valid_in(core_mem_rsp.dst_valid),
 	   .mem_rsp_fp_dst_in(core_mem_rsp.fp_dst),
-	   .mem_rsp_fp_merge(core_mem_rsp.fp_merge),
+	   .mem_rsp_fp_sgl(core_mem_rsp.fp_sgl),
 	   .mem_rsp_fp_hi(core_mem_rsp.fp_hi),
 	   .mem_rsp_fp_pres(core_mem_rsp.fp_pres),
 	   .mem_rsp_load_data(core_mem_rsp.data),
@@ -4369,11 +4860,11 @@ module core(clk,
 	     r_dq_next_tail_ptr <= 'd1;
 	     r_dq_tail_ptr <= 'd0;
 	     r_dq_cnt <= 'd0;
-	     r_seq_k <= 5'd0;
+	     r_seq_k <= 6'd0;
 	  end
 	else
 	  begin
-	     r_seq_k <= t_clr_rob ? 5'd0 : n_seq_k;
+	     r_seq_k <= t_clr_rob ? 6'd0 : n_seq_k;
 	     r_dq_head_ptr <= t_clr_rob ? 'd0 :n_dq_head_ptr;
 	     r_dq_tail_ptr <= t_clr_rob ? 'd0 :n_dq_tail_ptr;	     
 	     r_dq_next_head_ptr <= t_clr_rob ? 'd1 : n_dq_next_head_ptr;
@@ -4449,12 +4940,15 @@ module core(clk,
 	n_seq_k = r_seq_k;
 	/* lmw/stmw: the access for rD + k at d + 4k; all but r31's leave the
 	 * instruction unretired (crack0).  dcbz: zero (srcB) at word k */
+	if(w_dec0_multi && !w_dec0_str)
+	  begin
+	     t_dq_push_uop.dst = t_dec_uop.dst + {{(`LG_PRF_ENTRIES-5){1'b0}}, r_seq_k[4:0]};
+	     t_dq_push_uop.srcB = t_dec_uop.ppc[`PPC_DCBZ] ? t_dec_uop.srcB :
+				  (t_dec_uop.srcB + {{(`LG_PRF_ENTRIES-5){1'b0}}, r_seq_k[4:0]});
+	     t_dq_push_uop.imm = t_dec_uop.imm + {9'd0, r_seq_k[4:0], 2'b00};
+	  end
 	if(w_dec0_multi)
 	  begin
-	     t_dq_push_uop.dst = t_dec_uop.dst + {{(`LG_PRF_ENTRIES-5){1'b0}}, r_seq_k};
-	     t_dq_push_uop.srcB = t_dec_uop.ppc[`PPC_DCBZ] ? t_dec_uop.srcB :
-				  (t_dec_uop.srcB + {{(`LG_PRF_ENTRIES-5){1'b0}}, r_seq_k});
-	     t_dq_push_uop.imm = t_dec_uop.imm + {9'd0, r_seq_k, 2'b00};
 	     t_dq_push_uop.crack0 = !w_seq_last;
 	  end
 	if(t_clr_dq)
@@ -4464,18 +4958,23 @@ module core(clk,
 	     n_dq_next_head_ptr = 'd1;
 	     n_dq_next_tail_ptr = 'd1;
 	     n_dq_cnt = 'd0;
-	     n_seq_k = 5'd0;
+	     n_seq_k = 6'd0;
 	  end
 	else
 	  begin
-	     if(insn_valid && w_dec0_multi && !t_dq_full && !r_oldest_first_pending)
+	     if(insn_valid && w_dec0_multi)
 	       begin
-		  /* the lmw/stmw sequencer: one access per cycle */
-		  t_push_dq_one = 1'b1;
-		  n_dq_tail_ptr = r_dq_tail_ptr + 'd1;
-		  n_dq_next_tail_ptr = r_dq_next_tail_ptr + 'd1;
-		  n_dq_cnt = n_dq_cnt + 'd1;
-		  n_seq_k = w_seq_last ? 5'd0 : (r_seq_k + 5'd1);
+		  /* the lmw/stmw sequencer: one access per cycle.  Held (a full queue,
+		   * a serializing op, lswx/stswx draining), it pushes nothing: the
+		   * branches below would push the step without acking it */
+		  if(!t_dq_full && !r_oldest_first_pending && !w_str_hold)
+		    begin
+		       t_push_dq_one = 1'b1;
+		       n_dq_tail_ptr = r_dq_tail_ptr + 'd1;
+		       n_dq_next_tail_ptr = r_dq_next_tail_ptr + 'd1;
+		       n_dq_cnt = n_dq_cnt + 'd1;
+		       n_seq_k = w_seq_last ? 6'd0 : (r_seq_k + 6'd1);
+		    end
 	       end
 	     else if(insn_valid && w_dec0_crack && !t_dq_full && !t_dq_next_full && !r_oldest_first_pending)
 	       begin

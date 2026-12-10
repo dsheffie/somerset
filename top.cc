@@ -1,5 +1,7 @@
 #include "top.hh"
+#include "uart16550.hh"
 #include <cstring>
+#include <deque>
 #include <map>
 #include <vector>
 #include <algorithm>
@@ -56,14 +58,119 @@ static void put_word(sparse_mem *m, uint32_t a, uint32_t v) {
 /* ---- checker mirrors of the registers that do not leave through the retire
  * ports: the flag registers (CR fields: exec.sv flag_prf_wr, core.sv
  * flag_rrat_wr), XER's CA and {SO, OV} files (xer_prf_wr, xer_rrat_wr) and the FP registers (fp_regfile.sv, core.sv) ---- */
+/* --system with the checker: the RTL's device loads (uncached, performed once
+ * each, at the ROB head, in program order), byte k of the line at by[k]; the
+ * ISS's device loads take them in the same order */
+struct dev_ld_t {
+  uint32_t la = 0;
+  uint32_t mask = 0;
+  uint8_t by[16] = {0};
+};
+static std::deque<dev_ld_t> g_dev_ld;
+static uint32_t dev_ld_replay(uint32_t pa, uint32_t size) {
+  if(g_dev_ld.empty()) {
+    fprintf(stderr, "checker: ISS device load at %08x (size %u) with no RTL device load\n", pa, size);
+    ss->brk = true;
+    ss->error_mode = true;
+    return 0;
+  }
+  const dev_ld_t r = g_dev_ld.front();
+  g_dev_ld.pop_front();
+  uint32_t v = 0;
+  for(uint32_t i = 0; i < size; i++) {
+    const uint32_t b = pa + i - r.la;
+    if(b >= 16 or not ((r.mask >> b) & 1)) {
+      fprintf(stderr, "checker: ISS device load at %08x (size %u) is not the RTL's (line %08x mask %04x)\n",
+	      pa, size, r.la, r.mask);
+      ss->brk = true;
+      ss->error_mode = true;
+      return 0;
+    }
+    v = (v << 8) | r.by[b];
+  }
+  return v;
+}
+
 static uint32_t g_flag_prf[64] = {0};
 static uint32_t g_flag_rrat[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 static uint32_t g_xer_prf[2][64] = {{0}};   /* [0] CA, [1] {SO, OV} */
 static uint32_t g_xer_rrat[2] = {0, 0};
 static uint64_t g_rtl_fp_prf[1024] = {0};
-static uint32_t g_rtl_fp_rrat[32] = {0};
+static uint32_t g_rtl_fpscr = 0;   /* exec.sv's committed FPSCR */
+static uint32_t g_rtl_fp_rrat[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+				     16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+
+/* --system: core.sv's committed OEA state (rtl_oea_state, OEA_WORDS words in
+ * oea_vec's layout) and the exceptions it took (rtl_exception: pc, vector) */
+static const uint32_t OEA_WORDS = 60;
+static const uint32_t OEA_CMP_WORDS = 52;   /* the PMU registers (52-59) are not compared */
+static uint32_t g_rtl_oea[OEA_WORDS] = {0};
+static bool g_rtl_oea_valid = false;
+static std::vector<std::pair<uint32_t, uint32_t>> g_rtl_exc;
+
+static void oea_vec(const state_t *st, uint32_t v[OEA_WORDS]) {
+  v[0] = st->msr;
+  v[1] = st->srr0;
+  v[2] = st->srr1;
+  v[3] = st->dar;
+  v[4] = st->dsisr;
+  v[5] = st->sdr1;
+  v[6] = st->dec;
+  v[7] = static_cast<uint32_t>(st->tb);
+  v[8] = static_cast<uint32_t>(st->tb >> 32);
+  for(uint32_t i = 0; i < 4; i++) {
+    v[9 + i] = st->sprg[i];
+  }
+  v[13] = st->hid0;
+  v[14] = st->hid1;
+  v[15] = st->pir;
+  v[16] = st->ear;
+  v[17] = st->iabr;
+  v[18] = st->dabr;
+  v[19] = st->dec_pending ? 1 : 0;
+  for(uint32_t i = 0; i < 16; i++) {
+    v[20 + i] = st->sr[i];
+  }
+  for(uint32_t i = 0; i < 4; i++) {
+    v[36 + 2 * i] = st->ibat[i][0];
+    v[37 + 2 * i] = st->ibat[i][1];
+    v[44 + 2 * i] = st->dbat[i][0];
+    v[45 + 2 * i] = st->dbat[i][1];
+  }
+  for(uint32_t i = 52; i < OEA_WORDS; i++) {
+    v[i] = 0;
+  }
+}
+static const char *oea_name(uint32_t i) {
+  static const char *names[20] = {"msr", "srr0", "srr1", "dar", "dsisr", "sdr1", "dec", "tbl", "tbu",
+				  "sprg0", "sprg1", "sprg2", "sprg3", "hid0", "hid1", "pir", "ear",
+				  "iabr", "dabr", "dec_pending"};
+  static char buf[16];
+  if(i < 20) {
+    return names[i];
+  }
+  if(i < 36) {
+    snprintf(buf, sizeof(buf), "sr%u", i - 20);
+  }
+  else if(i < 52) {
+    snprintf(buf, sizeof(buf), "%cbat%u%c", (i < 44) ? 'i' : 'd', ((i - 36) & 7) >> 1, (i & 1) ? 'l' : 'u');
+  }
+  else {
+    snprintf(buf, sizeof(buf), "pmu%u", i - 52);
+  }
+  return buf;
+}
 
 extern "C" {
+  void rtl_oea_state(const svBitVecVal *v) {
+    for(uint32_t i = 0; i < OEA_WORDS; i++) {
+      g_rtl_oea[i] = v[i];
+    }
+    g_rtl_oea_valid = true;
+  }
+  void rtl_exception(int pc, int vec) {
+    g_rtl_exc.emplace_back(static_cast<uint32_t>(pc), static_cast<uint32_t>(vec));
+  }
   void flag_prf_wr(int ptr, int data) {
     g_flag_prf[ptr & 63] = static_cast<uint32_t>(data);
   }
@@ -81,6 +188,9 @@ extern "C" {
   void fp_prf_wr(int ptr, long long data) {
     g_rtl_fp_prf[ptr & 1023] = static_cast<uint64_t>(data);
   }
+  void fpscr_wr(int v) {
+    g_rtl_fpscr = static_cast<uint32_t>(v);
+  }
   void fp_rrat_wr(int arch, int preg) {
     g_rtl_fp_rrat[arch & 31] = static_cast<uint32_t>(preg);
   }
@@ -90,7 +200,14 @@ extern "C" {
   /* the SRMMU control register the RTL resets to: MBus mode, data cache on
    * (DE), MMU-off accesses cacheable (AC) -- the RTL caches only with them */
   int mmu_preload(int regid) { return (regid == 0) ? 0x8900 : 0; }
-  void mmu_set_ref(long long, int) {}
+  /* mmu_ppc.sv: a walk set R in a PTE (a wrong-path walk too): the same word
+   * into the ISS's memory, so the two match (the ISS sets R itself only for the
+   * accesses it executes) */
+  void mmu_set_ref(long long pte_pa, int pte) {
+    if(ss != nullptr) {
+      ss->mem.set<uint32_t>(static_cast<uint32_t>(pte_pa), __builtin_bswap32(static_cast<uint32_t>(pte)));
+    }
+  }
   void tlb_fill(int, int, int, int, int, int, int) {}
   void l1i_fill_chk(long long, int, int, int, int, int, int) {}
 
@@ -222,7 +339,7 @@ static void dump_regs(const state_t *st) {
 
 int main(int argc, char **argv) {
   namespace po = boost::program_options;
-  bool enable_checker = true, user = false;
+  bool enable_checker = true, user = false, sys = false;
   std::string binary, pipelog, bplog;
   std::vector<std::string> args;
   std::string guest_stdout;
@@ -239,6 +356,7 @@ int main(int argc, char **argv) {
       ("heartbeat,h", po::value<uint64_t>(&heartbeat), "print a line every this many retired instructions")
       ("trace,t", po::bool_switch(&globals::trace_retirement), "print every retired instruction")
       ("user,u", po::bool_switch(&user), "linux ppc32 user-mode syscall emulation")
+      ("system,s", po::bool_switch(&sys), "full system: the OEA, exceptions, the minimal board's devices")
       ("args,a", po::value<std::vector<std::string>>(&args)->multitoken(), "--user: the guest's arguments (argv[1..])")
       ("guest-stdout", po::value<std::string>(&guest_stdout), "--user: write the guest's stdout to this file")
       ("pipelog,p", po::value<std::string>(&pipelog), "pipeline trace log (render with gen_html)")
@@ -289,6 +407,19 @@ int main(int argc, char **argv) {
   s->args = ss->args = args;
   load_elf(binary.c_str(), s);
   load_elf(binary.c_str(), ss);
+  if(sys) {
+    /* the hand-off state (iss_main.cc); the RTL resets to the same.  The
+     * devices are the RTL's (s->uart); with the checker the ISS's device
+     * loads replay the RTL's values (dev_ld_replay) */
+    for(state_t *st : {s, ss}) {
+      st->oea = true;
+      st->msr = MSR_ME;
+      st->dec = 0x7fffffff;
+    }
+    ss->irq_ext = true;
+    s->uart = new uart16550_t();
+    ss->io_ld_hook = dev_ld_replay;
+  }
   if(user) {
     for(sparse_mem *m : {sm0, sm1}) {
       put_word(m, ENTRY_STUB, 0xb8208200u);   /* lmw r1, -0x7e00(0) */
@@ -311,7 +442,7 @@ int main(int argc, char **argv) {
   /* the RTL is in a stub (it writes no memory: its halt needs no flush) */
   bool in_stub = user;
   uint32_t ret_stub = STUB_REGION;   /* the next return stub's address */
-  uint64_t n_syscalls = 0, sc_cycles = 0;
+  uint64_t n_syscalls = 0, sc_cycles = 0, n_exceptions = 0;
   /* the RTL's memory against the ISS's (after a halt: the caches are flushed) */
   auto memory_matches = [&]() {
     uint64_t n_bad_pages = 0, first_bad = 0;
@@ -337,6 +468,7 @@ int main(int argc, char **argv) {
   /* reset (>= 128 cycles: exec.sv seeds its backing RF one entry per cycle) */
   tb->retire_allowed = 1;
   tb->mem_rsp_bad = 0;
+  tb->oea = sys;
   for(globals::cycle = 0; globals::cycle < 256; ++globals::cycle) {
     contextp->timeInc(1);
     tb->mem_rsp_valid = 0;
@@ -422,6 +554,18 @@ int main(int argc, char **argv) {
       ++n_checks;
       last_check = 0;
       last_match_pc = rpc;
+      if(ss->brk and sys and not ss->error_mode) {
+	/* the sim-control store: the run's end, its value the exit code */
+	std::cout << "sim-control exit(" << ss->exit_code << ") at pc " << std::hex << rpc << std::dec << "\n";
+	if(ss->exit_code == 0) {
+	  std::cout << "PASS\n";
+	  passed = true;
+	}
+	else {
+	  incorrect = true;
+	}
+	break;
+      }
       if(ss->brk) {
 	std::cout << "FAIL: the RTL retired pc " << std::hex << rpc << std::dec
 		  << ", where the ISS halted\n";
@@ -429,7 +573,44 @@ int main(int argc, char **argv) {
 	break;
       }
     }
-    if(incorrect) {
+    /* --system: the exceptions the RTL took this cycle (after its
+     * retirements): the ISS takes each at the same pc -- the decrementer's
+     * when told to (irq_ext) -- and must land on the same vector */
+    for(const auto &e : g_rtl_exc) {
+      if(not enable_checker or incorrect or passed) {
+	break;
+      }
+      const uint32_t n_before = ss->exc_count[(e.second >> 8) & 31];
+      if(ss->pc != e.first) {
+	std::cout << "FAIL: the RTL took exception " << std::hex << e.second << " at pc " << e.first
+		  << ", the ISS is at pc " << ss->pc << std::dec << "\n";
+	incorrect = true;
+	break;
+      }
+      if(e.second == 0x900) {
+	if(not (ss->dec_pending and (ss->msr & MSR_EE))) {
+	  std::cout << "FAIL: the RTL took the decrementer interrupt at pc " << std::hex << e.first
+		    << std::dec << ", the ISS has none pending\n";
+	  incorrect = true;
+	  break;
+	}
+	ss->take_irq = true;
+      }
+      execPPC(ss);
+      ss->take_irq = false;
+      ++n_exceptions;
+      if(globals::trace_retirement) {
+	std::cout << "exception " << std::hex << e.second << " at pc " << e.first << std::dec << "\n";
+      }
+      if(ss->exc_count[(e.second >> 8) & 31] != n_before + 1) {
+	std::cout << "FAIL: the RTL took exception " << std::hex << e.second << " at pc " << e.first
+		  << ", the ISS did not (now at pc " << ss->pc << ")" << std::dec << "\n";
+	incorrect = true;
+	break;
+      }
+    }
+    g_rtl_exc.clear();
+    if(incorrect or passed) {
       break;
     }
     if(tb->retire_reg_two_valid) {
@@ -441,12 +622,45 @@ int main(int argc, char **argv) {
       sync_flags(s);
       s->r[AR_ZERO] = 0;
       for(uint32_t i = 0; i < N_ARCH_REGS; i++) {
+	/* 45..47: the string ops' scratch registers (decode_ppc AR_T0..AR_T2) */
+	if(i >= 45) {
+	  continue;
+	}
 	if(s->r[i] != ss->r[i]) {
 	  std::cout << "register r[" << i << "] does not match : rtl " << std::hex << s->r[i]
 		    << " simulator " << ss->r[i] << std::dec << " after " << std::hex << last_match_pc << std::dec
 		    << " : " << getAsmString(get_insn(last_match_pc, s), last_match_pc) << "\n";
 	  incorrect = true;
 	}
+      }
+      /* the FPRs: the committed physical register of each (core.sv FP retire RAT) */
+      for(uint32_t i = 0; i < 32; i++) {
+	const uint64_t rf = g_rtl_fp_prf[g_rtl_fp_rrat[i] & 1023];
+	if(rf != ss->f[i]) {
+	  std::cout << "fpr f[" << i << "] does not match : rtl " << std::hex << rf
+		    << " simulator " << ss->f[i] << std::dec << " after " << std::hex << last_match_pc << std::dec
+		    << " : " << getAsmString(get_insn(last_match_pc, s), last_match_pc) << "\n";
+	  incorrect = true;
+	}
+      }
+      if(g_rtl_fpscr != ss->fpscr) {
+	std::cout << "fpscr does not match : rtl " << std::hex << g_rtl_fpscr
+		  << " simulator " << ss->fpscr << std::dec << " after " << std::hex << last_match_pc << std::dec
+		  << " : " << getAsmString(get_insn(last_match_pc, s), last_match_pc) << "\n";
+	incorrect = true;
+      }
+      if(sys and g_rtl_oea_valid) {
+	uint32_t iv[OEA_WORDS];
+	oea_vec(ss, iv);
+	for(uint32_t i = 0; i < OEA_CMP_WORDS; i++) {
+	  if(iv[i] != g_rtl_oea[i]) {
+	    std::cout << "OEA " << oea_name(i) << " does not match : rtl " << std::hex << g_rtl_oea[i]
+		      << " simulator " << iv[i] << std::dec << " after " << std::hex << last_match_pc << std::dec
+		      << " : " << getAsmString(get_insn(last_match_pc, s), last_match_pc) << "\n";
+	    incorrect = true;
+	  }
+	}
+	g_rtl_oea_valid = false;
       }
       if(incorrect) {
 	std::cout << "rtl registers:\n";
@@ -587,6 +801,45 @@ int main(int argc, char **argv) {
 	  perform_word_store(s, ea, m, tb->mem_req_store_data[i]);
 	}
       }
+      else if(sys and (tb->mem_req_addr >= 0xf0000000u)) {
+	/* --system: an uncached device access, bytes by the mask.  Without
+	 * the checker the RTL's side owns the devices (s->uart) */
+	dev_ld_t rec;
+	const uint32_t la = static_cast<uint32_t>(tb->mem_req_addr) & ~15u;
+	uint8_t by[16] = {0};
+	for(uint32_t b = 0; b < 16; b++) {
+	  if(not ((m >> b) & 1)) {
+	    continue;
+	  }
+	  const uint32_t pa = la + b;
+	  if(tb->mem_req_opcode == 7) {
+	    by[b] = static_cast<uint8_t>(tb->mem_req_store_data[b / 4] >> (8 * (b % 4)));
+	    if(s->uart and ((pa & ~7u) == UART_PA)) {
+	      s->uart->write_reg(pa & 7, by[b]);
+	    }
+	  }
+	  else if(s->uart and ((pa & ~7u) == UART_PA)) {
+	    by[b] = s->uart->read_reg(pa & 7);
+	  }
+	}
+	if(tb->mem_req_opcode != 7) {
+	  rec.la = la;
+	  rec.mask = m;
+	  memcpy(rec.by, by, 16);
+	  g_dev_ld.push_back(rec);
+	}
+	if((tb->mem_req_opcode == 7) and (la == SIMCTL_PA) and ((m & 0xf) == 0xf) and not enable_checker) {
+	  const int code = static_cast<int32_t>((by[0] << 24) | (by[1] << 16) | (by[2] << 8) | by[3]);
+	  std::cout << "sim-control exit(" << code << ")\n";
+	  passed = (code == 0);
+	  incorrect = (code != 0);
+	  break;
+	}
+	for(uint32_t i = 0; i < 4; i++) {
+	  tb->mem_rsp_load_data[i] = by[4 * i] | (by[4 * i + 1] << 8) | (by[4 * i + 2] << 16) |
+	    (static_cast<uint32_t>(by[4 * i + 3]) << 24);
+	}
+      }
       else if(tb->mem_req_opcode == 4) {   /* load line */
 	for(int i = 0; i < 4; i++) {
 	  const uint32_t ea = (tb->mem_req_addr + 4*i) & (~0U);
@@ -617,6 +870,9 @@ int main(int argc, char **argv) {
 
   std::cout << "instructions retired = " << insns_retired << ", cycles = " << globals::cycle
 	    << ", ipc = " << (globals::cycle ? static_cast<double>(insns_retired) / globals::cycle : 0.0) << "\n";
+  if(sys) {
+    std::cout << "exceptions taken = " << n_exceptions << "\n";
+  }
   std::cout << "branches = " << n_branches << ", mispredicts = " << n_mispredicts
 	    << ", checked = " << n_checks << "\n";
   if(user) {

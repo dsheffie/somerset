@@ -6,7 +6,7 @@
 
 `include "fp_nan.vh"
 
-module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
+module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags, fr);
    input  logic [63:0] in;
    input  logic        to_double;
    input  logic [1:0]  rm;
@@ -14,6 +14,7 @@ module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
    output logic [63:0] out;
    output logic        denorm;
    output logic [4:0]  fflags;          // {V,Z,O,U,I}
+   output logic        fr;              // narrowing: rounded up in magnitude (FPSCR[FR])
 
    // ---- source f32 fields (widen) ----
    wire 	 s_sign = in[31];
@@ -93,5 +94,7 @@ module fpu_f2f(in, to_double, rm, ns, out, denorm, fflags);
    wire 	 w_inexact  = to_double ? 1'b0
 		 : (~n_is_special & ~n_underflow & (n_inexact | n_overflow));
    assign fflags = {w_invalid, 1'b0, w_overflow, narrow_ftz, w_inexact | narrow_ftz};
+   /* an overflow to infinity is larger than the largest finite (the truncated result) */
+   assign fr = ~to_double & ~n_is_special & (n_overflow ? n_ovf_inf : n_round_up);
 
 endmodule // fpu_f2f

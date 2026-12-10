@@ -3,6 +3,18 @@
 
 `include "machine.vh"
 
+/* somerset: an FP op's FPSCR effect (complete_bundle_2.fp_flags, core.sv
+ * r_fp_flags), applied at retire in order (exec.sv, fp_ppc.vh fpscr_apply) */
+`define FPF_W 23
+`define FPF_UNIMPL 22   /* not modeled yet (a denormal, an enabled exception): halts at the ROB head */
+`define FPF_WFRFI 21    /* writes FR and FI */
+`define FPF_WC 20       /* writes FPRF's C */
+`define FPF_WFPCC 19    /* writes FPCC (FPRF[3:0]) */
+`define FPF_FPRF 18:14
+`define FPF_FR 13
+`define FPF_FI 12
+`define FPF_EXC 11:0    /* {OX, UX, ZX, XX, VXSNAN, VXISI, VXIDI, VXZDZ, VXIMZ, VXVC, VXSQRT, VXCVI} */
+
 
 typedef struct packed {
    logic       faulted;
@@ -157,7 +169,8 @@ typedef struct packed {
    logic 		       is_ii;
    logic		       overflow;
    logic		       trap;
-   logic [5:0]		       fp_flags;  /* {denorm(E), V,Z,O,U,I} of a completing FP op (port 2) */
+   logic [`FPF_W-1:0]	       fp_flags;  /* the FP op's FPSCR effect (FPF_*), applied at retire */
+   logic		       br_unit;   /* port 2: a branch-queue completion, not an FP op */
    logic [(`MEM_WIDTH-1):0]    data;
    /* Which source the operand mux actually used for srcA at execute:
     *   bit1 = r_fwd_int_srcA (forwarded ALU result)
@@ -237,9 +250,10 @@ typedef struct packed {
    logic [`LG_PRF_ENTRIES-1:0] dst2_ptr;   /* SPARC ldd: rd+1 takes the low word */
    logic 		       dst2_valid;
    logic 		       fp_dst;   /* result writes the FP PRF (vs int) — for moves/FP loads */
-   /* FR=0 lwc1 merge: write only the fp_hi-selected 32b half of the load result,
-    * preserving the other half (fp_pres = the old 32b half read at issue). */
-   logic 		       fp_merge;
+   /* somerset lfs: the loaded single widens to a double at the FP PRF write
+    * (exec.sv, fp_ppc.vh ppc_sgl_to_dbl).  fp_hi / fp_pres: the MIPS FR=0 lwc1
+    * merge, unused (0) */
+   logic 		       fp_sgl;
    logic 		       fp_hi;
    logic [31:0]		       fp_pres;
    logic [(`MEM_WIDTH-1):0]    data;
@@ -267,6 +281,9 @@ typedef struct packed {
     * the same byte offset, the bytes past the first line (l1d make_mask,
     * sb_line) */
    logic 		       split_hi;
+   /* somerset lwbrx/lhbrx (PPC_BRX): reverse the result's bytes -- 1 word,
+    * 2 halfword (core_l1d_l1i.sv); echoed in mem_rsp_t */
+   logic [1:0] 		       brx;
 `ifdef VERILATOR
    logic [63:0] 	       uuid;
 `endif
@@ -292,7 +309,7 @@ typedef struct packed {
    logic [`LG_PRF_ENTRIES-1:0] dst2_ptr;   /* SPARC ldd: rd+1 (rd gets data[63:32], rd+1 data[31:0]) */
    logic 		       dst2_valid;
    logic 		       fp_dst;   /* result writes the FP PRF (vs int) */
-   logic 		       fp_merge; /* FR=0 lwc1: merge into the fp_hi half, preserve fp_pres */
+   logic 		       fp_sgl; /* lfs: widen the single at writeback */
    logic 		       fp_hi;
    logic [31:0]		       fp_pres;
    logic 		       bad_addr;
@@ -310,6 +327,7 @@ typedef struct packed {
    /* somerset: the first half (MEM_LWL) of a line-crossing load: no register
     * write and no completion -- the LSU keeps the bytes and replays the entry */
    logic 		       partial;
+   logic [1:0] 		       brx;        /* echo of mem_req_t.brx */
 } mem_rsp_t;
 
 
@@ -322,8 +340,9 @@ typedef struct packed {
    logic [1:0]	level;
    logic [23:0] ppn;    /* PTE[31:8] = PA[35:12] */
    logic	c;      /* cacheable */
-   logic	m;      /* modified */
-   logic [2:0]	acc;
+   logic	m;      /* modified (PPC: C) */
+   logic [5:0]	acc;    /* somerset (mmu_ppc.sv): {sup valid, user valid, sup write,
+			 * sup read, user write, user read}; the I-side's read is execute */
 } page_walk_rsp_t;
 
 /* SRMMU fault types (fault status register FT) */

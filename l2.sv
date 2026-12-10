@@ -896,18 +896,26 @@ module l2(clk,
     * is what the L1I gets.  (r9999's IRIX wrote the D-cache back in software.) */
    wire w_ifill_pd = !r_from_d && !r_is_uncache && w_hit && w_pres[N_PIDX] && (r_opcode == 6'd4);
    wire 		w_need_wb = w_valid ? w_dirty : 1'b0;
-   /* a walk read's R/M update: OR the requested bits into the entry's bus word
-    * (the big-endian entry byte-swapped, so ET = bits 25:24) if it is a PTE */
-   function automatic logic [31:0] pte_set(input logic [31:0] w, input logic [31:0] b);
+   /* a walk read's R/C update (mmu_ppc.sv): the line holds two 8-byte PTEs,
+    * bus words {0, 1} and {2, 3}; the request names, per PTE, the word 0 it
+    * looks for (bus words 0 and 2) and the bits to set in word 1 (bus words 1
+    * and 3).  Word 1 takes the bits only where word 0 matches, inside the read,
+    * so the update is atomic with the lookup and never lands on another entry */
+   function automatic logic [127:0] pte_set(input logic [127:0] o, input logic [127:0] b);
       begin
-	 pte_set = ((b != 32'd0) && (w[25:24] == 2'd2)) ? (w | b) : w;
+	 pte_set = o;
+	 if((b[63:32] != 32'd0) && (o[31:0] == b[31:0]))
+	   begin
+	      pte_set[63:32] = o[63:32] | b[63:32];
+	   end
+	 if((b[127:96] != 32'd0) && (o[95:64] == b[95:64]))
+	   begin
+	      pte_set[127:96] = o[127:96] | b[127:96];
+	   end
       end
    endfunction
    wire [127:0] 	w_mmu_old = r_probe_dirty ? r_probe_data : w_d0;
-   wire [127:0] 	w_mmu_new = {pte_set(w_mmu_old[127:96], r_store_data[127:96]),
-				     pte_set(w_mmu_old[95:64], r_store_data[95:64]),
-				     pte_set(w_mmu_old[63:32], r_store_data[63:32]),
-				     pte_set(w_mmu_old[31:0], r_store_data[31:0])};
+   wire [127:0] 	w_mmu_new = pte_set(w_mmu_old, r_store_data);
    /* the block op's current line; the index form takes whatever line sits at the set */
    wire [`PA_WIDTH-1:0] w_blk_line = {r_blk_addr, r_blk_cnt[2:0], 4'd0};
    wire 		w_blk_hit = (r_opcode == MEM_BLK_IDX) ? w_valid : w_hit;
@@ -1068,10 +1076,7 @@ module l2(clk,
    wire 		  w_s2_probe = w_pres[N_PIDX] &&
 			  (w_s2_mmu || !r_s2.from_d || (w_pres[N_PIDX-1:0] != w_s2_pidx));
 `endif
-   wire [127:0] 	  w_s2_mmu_new = {pte_set(w_d0[127:96], r_s2.store_data[127:96]),
-					  pte_set(w_d0[95:64], r_s2.store_data[95:64]),
-					  pte_set(w_d0[63:32], r_s2.store_data[63:32]),
-					  pte_set(w_d0[31:0], r_s2.store_data[31:0])};
+   wire [127:0] 	  w_s2_mmu_new = pte_set(w_d0, r_s2.store_data);
    always_comb
      begin
 	t_p_fast = w_s2_hit && ((w_s2_lw && !w_s2_idrop && !w_s2_probe) || (w_s2_sw && !w_ipres));

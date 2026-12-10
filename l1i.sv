@@ -790,7 +790,7 @@ endfunction
    /* SRMMU itlb: looked up with the next fetch pc, so its (registered) outputs
     * line up with r_cache_pc.  MMU off: PA = VA, cached. */
    wire 		w_itlb_hit, w_itlb_c, w_itlb_m;
-   wire [2:0] 		w_itlb_acc;
+   wire [5:0] 		w_itlb_acc;
    wire [1:0] 		w_itlb_level;
    wire [`PA_WIDTH-1:0] w_itlb_pa;
    logic 		r_xlate;
@@ -827,10 +827,12 @@ endfunction
 
    /* the fetch's verdict: an itlb miss walks; a hit needs execute permission
     * (interpret.cc mmu_xlate: user ACC 2-4, supervisor ACC 2-4 and 6-7) */
-   wire 		w_ix = psr_s ? ((w_itlb_acc[2:1] == 2'b01) | (w_itlb_acc == 3'd4) | (w_itlb_acc[2:1] == 2'b11)) :
-			((w_itlb_acc[2:1] == 2'b01) | (w_itlb_acc == 3'd4));
-   wire 		w_itlb_miss1 = r_xlate & !w_itlb_hit;
-   wire 		w_iperm_fault = r_xlate & w_itlb_hit & !w_ix;
+   /* somerset (mmu_ppc.sv): acc = {sup valid, user valid, -, sup execute, -,
+    * user execute}; an entry not valid for the privilege is a miss */
+   wire 		w_ix = psr_s ? w_itlb_acc[2] : w_itlb_acc[0];
+   wire 		w_ipriv_v = psr_s ? w_itlb_acc[5] : w_itlb_acc[4];
+   wire 		w_itlb_miss1 = r_xlate & !(w_itlb_hit & w_ipriv_v);
+   wire 		w_iperm_fault = r_xlate & w_itlb_hit & w_ipriv_v & !w_ix;
    /* no fetch from device space but the PROM (machine.vh SUN4M_IFETCH_PA) */
    wire 		w_idev_fault = r_xlate & w_itlb_hit & w_ix & !`SUN4M_IFETCH_PA(w_tlb_pc);
 
@@ -1504,7 +1506,7 @@ endfunction
 	t_insn.bad_va      = 1'b0;
 	t_insn.mmu.fault   = w_ifault;
 	t_insn.mmu.ft      = w_itlb_miss1 ? r_ifc_ft :
-			     (!psr_s && (w_itlb_acc[2:1] == 2'b11)) ? FT_PRIVILEGE : FT_PROTECTION;
+			     FT_PROTECTION;
 	t_insn.mmu.level   = w_itlb_miss1 ? r_ifc_level : w_itlb_level;
 	t_insn.mmu.at      = {1'b0, 1'b1, psr_s};
 	t_insn.pc = r_cache_pc;

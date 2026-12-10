@@ -236,9 +236,57 @@ typedef enum logic [8:0]
 		 * {op[17:15], ba[14:10], bb[9:5], bt[4:0]} */
    P_STWCX,     /* stwcx.'s int half: CR0 = {0, 0, ea_upd (the store half
 		 * exists: the reservation was held), SO} */
-   P_TW         /* tw/twi: trap (an arch fault: error mode) if the TO conditions
+   P_TW,        /* tw/twi: trap (an arch fault: error mode) if the TO conditions
 		 * in cond hold for R[srcA] vs operand 2 */
+   /* the OEA (core.sv, --system): serializing, so they read and write the
+    * committed supervisor state.  imm[11:0] names the register (OEA_ID_*):
+    * an SPR number, the MSR, or a segment register */
+   P_MFOEA,     /* rd = the register (core.sv oea_rdata; mfsrin: exec.sv picks
+		 * the SR by R[srcB][31:28]) */
+   P_MTOEA,     /* the register = R[srcA] (the ROB data), written by core.sv when
+		 * the op completes; mtsrin: the SR by R[srcB][31:28] (srcB_val) */
+   P_RFI,       /* MSR from SRR1, then on at SRR0 (core.sv) */
+   /* ---- somerset PowerPC FP (decode_ppc.sv).  FPR n is arch index n of the FP
+    * RAT; an FPR holds a double.  fmr / fneg / fabs are DP_MOV / DP_NEG / DP_ABS */
+   PF_NABS,     /* fnabs: the sign set */
+   /* the FPSCR ops: serializing, so alone in the machine they read and write
+    * exec.sv's committed FPSCR (and, mcrfs / Rc = 1, a CR field) in place on
+    * the FP queue's single-cycle path.  Any FP op with Rc = 1 serializes too
+    * (CR1 = the new FPSCR[0:3]) */
+   PF_MFFS,     /* frD = {0xfff80000, FPSCR} */
+   PF_MTFSF,    /* imm[7:0] FM: those fields from R[srcA]'s low word */
+   PF_MTFSFI,   /* imm[6:4] the field, imm[3:0] the value */
+   PF_MTFSB,    /* imm[5] set (mtfsb1), imm[4:0] the bit */
+   PF_MCRFS,    /* CR field imm[2:0] = FPSCR field imm[5:3]; its exception bits clear */
+   /* arithmetic: ppc[PPC_FSGL] rounds to single; the operands as fp_ppc.vh's
+    * NaN rule wants them: srcA = frA, srcB = frB (fmul: frC); a unary op's frB
+    * is srcA.  Each leaves its FPSCR effect in the side table (rob.vh FPF_*) */
+   PF_ADD,
+   PF_SUB,
+   PF_MUL,
+   PF_DIV,      /* uni_divider */
+   PF_SQRT,     /* uni_divider */
+   PF_RES,      /* fres: 1.0 / srcA rounded to single (uni_divider) */
+   PF_FRSP,     /* round srcA to single (fpu_f2f) */
+   PF_FCTIW,    /* imm[0]: toward zero (fctiwz); frD = {0xfff80000, the word} */
+   PF_FSEL,     /* srcA >= 0 (not a NaN) ? srcC : srcB */
+   PF_FCMP      /* the CR field fdst (renamed, flags_dst_valid without dst_valid) =
+		 * {LT, GT, EQ, UN}; FPSCR[FPCC] by the side table; imm[0] fcmpo */
    } opcode_t;
+
+/* P_MFOEA/P_MTOEA register ids (uop.imm[11:0]) */
+`define OEA_ID_MSR   12'h400
+`define OEA_ID_SR    12'h800   /* | n: SR n */
+`define OEA_ID_SRIN  12'h810   /* the SR named by R[srcB][31:28] */
+`define OEA_ID_TLBIE 12'hc00   /* P_MTOEA tlbie: no register, the TLB flush */
+
+/* the exception an II carries (decode_ppc.sv, the ROB data[7:0]) */
+`define EXC_ISI      8'h01   /* instruction fetch fault (iacc_exc) */
+`define EXC_ILLEGAL  8'h02   /* 0x700, SRR1[12] */
+`define EXC_PRIV     8'h03   /* 0x700, SRR1[13] */
+`define EXC_FPU      8'h08   /* 0x800 */
+`define EXC_SC       8'h0c   /* 0xc00, SRR0 = pc + 4 */
+`define EXC_DEC      8'h11   /* 0x900: the interrupt replaces the instruction */
 
 /* uop.ppc bits */
 /* lwarx / stwcx. (stwcx. is the serializing one): core.sv r_resv */
@@ -254,6 +302,16 @@ typedef enum logic [8:0]
 /* dcbz: one of core.sv's eight sequenced word stores of zero; the AGU puts
  * the word imm[4:2] at the 32-byte block of (rA|0) + rB (exec.sv w_agu) */
 `define PPC_DCBZ 8
+/* lwbrx/lhbrx/stwbrx/sthbrx: a plain LW/LHU/SW/SH whose register value is
+ * byte-reversed (the load's result in core_l1d_l1i.sv, the store's data in
+ * exec.sv's store-data stage) */
+`define PPC_BRX 9
+/* FP: the arithmetic op rounds to single precision (fadds ... frsp); the
+ * operands and the result are doubles */
+`define PPC_FSGL 10
+/* stfiwx: SWC1 stores the FPR's low word as is (else SWC1 is stfs, which
+ * narrows the double, fp_ppc.vh) */
+`define PPC_FRAW 11
 /* XER's renamed files (uop.xsrc / uop.xdst index) */
 `define XCA 0
 `define XSO 1
@@ -383,7 +441,7 @@ typedef struct packed {
    logic [1:0] 		    xdst_valid;
    logic [1:0][`LG_XER_PRF_ENTRIES-1:0] xsrc;
    logic [1:0][`LG_XER_PRF_ENTRIES-1:0] xdst;
-   logic [8:0] 		    ppc;               /* PPC: PPC_* bits */
+   logic [11:0] 		    ppc;               /* PPC: PPC_* bits */
    logic 		    crack0;            /* uop0 of a cracked instruction: not an architectural retirement */
    logic 			    is_call;           /* SPARC call / jmpl rd=%o7 (return stack push) */
    logic 			    is_ret;            /* SPARC ret / retl: jmpl %i7+8 / %o7+8, rd %g0 */
@@ -399,6 +457,8 @@ typedef struct packed {
    logic 		       br_pred;
    logic 		       is_int;
    logic 		       is_br;
+   logic 		       is_bru;     /* a branch that only reads a CR field: the in-order
+					    * branch queue (exec.sv), not the integer ALU */
    logic 		       is_mem;
    logic 		       is_store;
    logic 		       ea_upd;     /* store with update: one ROB entry, dispatched to the

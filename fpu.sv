@@ -13,6 +13,7 @@ module fpu(clk,
 	   src_fcr,
 	   rm,
 	   ns,
+	   sgl,
 	   rob_ptr_in,
 	   dst_ptr_in,
 	   fcr_ptr_in,
@@ -22,6 +23,7 @@ module fpu(clk,
 	   cmp_val,
 	   y,
 	   fflags,
+	   fr,
 	   denorm,
 	   rob_ptr_out,
 	   dst_ptr_out,
@@ -45,6 +47,7 @@ module fpu(clk,
    input logic [7:0]  src_fcr;
    input logic [1:0]  rm;          // FCSR.RM (0=RN 1=RZ 2=RP 3=RM)
    input logic 	      ns;          // FSR.NS: flush denormals to zero (fp_nan.vh fp_ftz)
+   input logic 	      sgl;         // somerset PF_*: round to single (double operands and result)
 
    input logic [LG_ROB_WIDTH-1:0] rob_ptr_in;
    input logic [LG_PRF_WIDTH-1:0] dst_ptr_in;
@@ -57,6 +60,7 @@ module fpu(clk,
    
    output logic [63:0] 		  y;
    output logic [4:0] 		  fflags;   /* {V,Z,O,U,I} of the emerging result */
+   output logic 		  fr;       /* FPSCR[FR] of the emerging result (PF_*) */
    output logic 		  denorm;   /* denormal operand/result -> Unimplemented (E) */
    output logic [LG_ROB_WIDTH-1:0] rob_ptr_out;
    output logic [LG_PRF_WIDTH-1:0] dst_ptr_out;
@@ -70,6 +74,7 @@ module fpu(clk,
    /* per-unit IEEE flags + denorm (aligned with each unit's result) */
    wire [4:0] 		   w_add_fflags, w_mul_fflags, w_cmp_fflags;
    wire 			   w_add_denorm, w_mul_denorm;
+   wire 			   w_add_fr, w_mul_fr;
       
    logic [FPU_LAT-1:0] 		   r_val;
    logic [LG_PRF_WIDTH-1:0] 	   r_ptr [FPU_LAT-1:0];
@@ -211,6 +216,16 @@ module fpu(clk,
 	       y = t_mult_result;
 	       val = r_val[0];
 	    end
+	  PF_ADD, PF_SUB:
+	    begin
+	       y = t_adder_result;
+	       val = r_val[0];
+	    end
+	  PF_MUL:
+	    begin
+	       y = t_mult_result;
+	       val = r_val[0];
+	    end
 	  DP_MUL, S_FSMULD:
 	    begin
 	       y = t_mult_result;
@@ -261,11 +276,16 @@ module fpu(clk,
      begin
 	fflags = 5'd0;
 	denorm = 1'b0;
+	fr = 1'b0;
 	case(r_opcode[0])
 	  SP_ADD, SP_SUB, DP_ADD, DP_SUB:
 	    begin fflags = w_add_fflags; denorm = w_add_denorm; end
 	  SP_MUL, DP_MUL, S_FSMULD:
 	    begin fflags = w_mul_fflags; denorm = w_mul_denorm; end
+	  PF_ADD, PF_SUB:
+	    begin fflags = w_add_fflags; denorm = w_add_denorm; fr = w_add_fr; end
+	  PF_MUL:
+	    begin fflags = w_mul_fflags; denorm = w_mul_denorm; fr = w_mul_fr; end
 `ifdef ENABLE_MIPS4
 	  SP_MADD, DP_MADD, SP_MSUB, DP_MSUB, SP_NMADD, DP_NMADD, SP_NMSUB, DP_NMSUB:
 	    begin
@@ -328,13 +348,14 @@ module fpu(clk,
     * Single operands ride the low 32 bits of src_a/src_b (MIPS layout); the unit
     * extracts/packs per fmt and rounds once at the target precision.
     * Rounding mode comes from FCSR.RM (the rm port). */
-   wire w_add_is_double = w_restart ? w_madd_dbl : ((opcode == DP_ADD) || (opcode == DP_SUB));
+   wire w_add_is_double = w_restart ? w_madd_dbl : ((opcode == DP_ADD) || (opcode == DP_SUB) ||
+						    (opcode == PF_ADD) || (opcode == PF_SUB));
    /* msub = p - fr, nmsub = -(p - fr) */
    wire w_add_is_sub    = w_restart ? ((r_opcode[0] == SP_MSUB) || (r_opcode[0] == DP_MSUB) ||
 				       (r_opcode[0] == SP_NMSUB) || (r_opcode[0] == DP_NMSUB))
-				    : ((opcode == SP_SUB) || (opcode == DP_SUB));
+				    : ((opcode == SP_SUB) || (opcode == DP_SUB) || (opcode == PF_SUB));
    wire w_add_en        = w_restart | (opcode == SP_ADD) || (opcode == SP_SUB) ||
-			  (opcode == DP_ADD) || (opcode == DP_SUB);
+			  (opcode == DP_ADD) || (opcode == DP_SUB) || (opcode == PF_ADD) || (opcode == PF_SUB);
    /* FSR.NS: a denormal operand reads as a zero of its sign */
    wire [63:0] w_add_a = ns ? fp_ftz(src_a, w_add_is_double) : src_a;
    wire [63:0] w_add_b = ns ? fp_ftz(src_b, w_add_is_double) : src_b;
@@ -347,16 +368,19 @@ module fpu(clk,
 	 .rm(rm),
 	 .ns(ns),
 	 .fmt(w_add_is_double),
+	 .sgl(sgl),
 	 .y(t_adder_result),
 	 .denorm(w_add_denorm),
-	 .fflags(w_add_fflags)
+	 .fflags(w_add_fflags),
+	 .fr(w_add_fr)
 	 );
    
    /* one unified single/double multiplier: fmt selects format.
     * Rounding mode comes from FCSR.RM (the rm port). */
    wire w_fsmuld        = (opcode == S_FSMULD);
-   wire w_mul_is_double = (opcode == DP_MUL) || madd_dbl(opcode) || w_fsmuld;
-   wire w_mul_en        = (opcode == SP_MUL) || (opcode == DP_MUL) || is_madd(opcode) || w_fsmuld;
+   wire w_mul_is_double = (opcode == DP_MUL) || madd_dbl(opcode) || w_fsmuld || (opcode == PF_MUL);
+   wire w_mul_en        = (opcode == SP_MUL) || (opcode == DP_MUL) || is_madd(opcode) || w_fsmuld ||
+			  (opcode == PF_MUL);
    /* fsmuld: the singles widened as they stand (no quieting: the quiet bit lands
     * on the double's, so the double multiply picks and quiets a NaN as the single
     * one would), then a double multiply, always exact (24x24 bits, no over- or
@@ -379,9 +403,11 @@ module fpu(clk,
 	 .rm(rm),
 	 .ns(ns),
 	 .fmt(w_mul_is_double),
+	 .sgl(sgl),
 	 .y(t_mult_result),
 	 .denorm(w_mul_denorm),
-	 .fflags(w_mul_fflags)
+	 .fflags(w_mul_fflags),
+	 .fr(w_mul_fr)
 	 );
 
    

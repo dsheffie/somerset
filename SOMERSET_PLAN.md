@@ -232,7 +232,7 @@ stubs' retirements.
   the BLK_MISS code, so it never issued again.  Fixed (exec.sv: a partial
   answer clears the block); ppc_tests/misld2.S (cold lines) hangs without it.
 
-## Supervisor mode + MMU plan (user, 2026-12-08; not started)
+## Supervisor mode + MMU plan (user, 2026-12-08; steps 1, 3 done, 4 boots)
 Order changed: supervisor/MMU before FP -- Linux boots with a soft-float
 userland (user).  MMU = the 604's: BATs + 16 segment registers + a hardware
 hashed page table walk (user picked it over the 603's software TLB reload and
@@ -328,6 +328,67 @@ an instruction.
   off on 6xx) is harmless with a soft-float userland.  Boot to the busybox
   prompt is ~280M instructions; ~150M instructions/s on the ISS.
 
+### Step 3 status (2026-12-08): OEA + translation in the RTL, directed tests pass
+`ooo_core -s` (port `oea`); ppc_tests/sys/rtl_run.sh runs exc.S and mmu.S
+(built -DNO_FP) under the checker, which also compares the OEA state (DPI
+rtl_oea_state: MSR, SRRs, DAR/DSISR, SDR1, DEC/TB, SPRGs, HIDs, SRs, BATs).
+* core.sv: the OEA state as committed state.  mfspr/mtspr of an OEA SPR,
+  mfmsr/mtmsr, mfsr/mtsr(in), rfi and tlbie decode to P_MFOEA/P_MTOEA/P_RFI,
+  serializing; a write lands at the op's restart, before anything younger
+  decodes (DEC/TB at retire, after the op's own tick).  TB/DEC tick per
+  retired instruction and per exception taken, as the ISS does.  Exceptions
+  vector from the ROB head (ARCH_FAULT), restarting through DRAIN like a
+  mispredict; decode turns privilege/illegal/sc/FP-unavailable/pending DEC
+  into II ops with a cause code.  The checker steps the ISS through each
+  exception the RTL takes (rtl_exception) and forces its DEC interrupt onto
+  the same instruction (state_t::irq_ext/take_irq).
+* mmu_ppc.sv replaces the SRMMU walker (mmu.sv stays in the tree, out of the
+  build): BAT, segment, PTEG search, primary then secondary, two PTEs per
+  line read.  No L2 TLB or walk cache.  The R/C set rides the line read: the
+  L2 (pte_set) ORs the bits into the PTE whose word 0 matches the one
+  looked for, so it is atomic with the lookup.  R may be set on a wrong path
+  (mirrored into the ISS by mmu_set_ref); C only by a mark walk at the ROB
+  head.  TLB acc is 6 bits ({sup valid, user valid, sup w, sup r, user w,
+  user r}): an entry from a BAT valid for one privilege only misses for the
+  other.  SR/BAT/SDR1 writes and tlbie flush every TLB entry (tlbie: all,
+  not by page index) and restart a walk in flight.
+* L1D/L1I translate on MSR[DR]/[IR]; privilege = !MSR[PR] (the L1D sees it
+  as asi 0xb/0xa from decode).  DSI 0x300 (DAR = EA, DSISR cause | store),
+  ISI 0x400 (cause in SRR1).
+* the split store TODO is closed: a line-crossing store makes a second
+  address pass for the next line (exec r_mem_sched_xa, l1d r_sb_pa_hi), so
+  that line is translated and permission-checked on its own; a fault there
+  reports the line's first byte, which is the second page's first byte when
+  it crosses a page (the ISS's DAR).
+* Known gaps: device loads under the checker return 0 to the ISS (step 4
+  must hand the RTL's value over); dcbi/dcbf/dcbst/icbi do not translate (no
+  DSI); a misaligned stwcx. without a reservation does not fault; the
+  load-with-update fault ordering across a page is unchecked; T=1 segments,
+  trace, external interrupts and machine check are not modeled.
+
+### Step 4 status (2026-12-08): Linux boots to the busybox prompt on the RTL
+`ooo_core -s -f simpleImage.somerset.elf` under the checker (no mismatch), ~300M
+cycles to `~ # `.  `poweroff -f` ends a run (the board's pm_power_off writes
+sim-control).  Changes the boot needed:
+* devices under the checker are the RTL's: top.cc queues every RTL device
+  load's bytes (performed once, at the ROB head, in order) and the ISS's
+  device loads take them (state_t::io_ld_hook); its device stores are dropped
+  but for sim-control.
+* lwbrx/lhbrx/stwbrx/sthbrx: the plain op with PPC_BRX.  A load's result is
+  byte-reversed between the L1D and the core (core_l1d_l1i.sv, mem_rsp_t.brx),
+  a store's data in exec's store-data stage.
+* a load with update whose rB is rD (cracked add first) retires as a pair
+  (core.sv t_upd_pair): the add waits for the load, and a faulting or
+  replaying load is taken at the add, so rA keeps its value (mmu.S 50-54).
+A scripted session passes end to end under the checker (292M instructions,
+every one checked): boot, then `cat /proc/cpuinfo`, `ls /`, `echo`, `sleep 1;
+poweroff -f` -> sim-control exit(0).  Feed the commands only once `~ # ` is in
+the log (earlier bytes are eaten by the 8250 probe or go to /init's tty), log
+unbuffered (`stdbuf -o0`, no `head` in the pipe: the prompt has no newline),
+and sleep before poweroff (the polled 8250 drains TX from a timer).
+Still to do: the OS co-sim harness's random start points; string ops
+(lswi/stswi, not used by the kernel).
+
 ## FP plan (user, 2026-12-07; not started)
 * FMA: reuse the r9999 MIPS IV madd plumbing somerset still carries (ENABLE_MIPS4:
   uop fp_srcC / fp_regfile rd4 / scheduler srcC wakeup / exec's 2*FPU_LAT+1 slot
@@ -335,25 +396,29 @@ an instruction.
   unrounded product to a widened add pass that rounds once.  PPC frA*frC + frB:
   frB rides srcC.  rd2 (mfc1) has no PPC user -> fp_regfile can drop to 4R.
 * FP PRF: 32 arch FPRs, banked by producer -> LG_FP_PRF_ENTRIES 7.
-* FPR format: Hauser's recoded format (Berkeley hardfloat recFN), 65 bits:
-  sign, 12-bit exponent (top 3 bits classify: 000 zero, 110 inf, 111 NaN),
-  52-bit fraction; denormals held normalized.  Lossless both ways (NaN payloads,
-  -0).  Denormals in full hardware at fixed latency -- no microcode assists, no
-  replays, no data-dependent FPU stalls (user, 2026-12-07; the 604e instead
-  stalls per case, MPC604EUM 6.5.3).
-  - PPC has no GPR<->FPR moves, so the only conversions are FP loads (recode:
-    lzc + shift; lfs single -> double in the same step) and FP stores (decode:
-    right shift), plus the raw-bit-pattern ops through the same converters:
-    mffs, mtfsf, fctiw/fctiwz results (stored by stfd/stfiwx).
-  - The recoder sits in the FP load writeback (L1D response -> fp_regfile MEM
-    bank), NOT in the L1D: the L1D <-> LSU loop is already the critical path.
-    Expect +1 FP load-use cycle; integer loads unaffected.  The decoder sits on
-    the store-data read (rd3) before the store queue.
-  - The units never see a denormal input: no hidden-bit / max(exp,1) handling,
-    no divider prenormalize; class = 3-bit compare (FPRF, NaN).  The rounder
-    still rounds tiny results at denormal precision (hardfloat
-    roundRawFNToRecFN), in double or single (fadds/fmadds/frsp).
-  - Checker: the FPR DPI mirror decodes to IEEE double; the ISS keeps doubles.
+* FPR format: IEEE double, 64 bits (user, 2026-12-09; replaces the earlier
+  plan of Hauser's recoded format in the registers).  Denormals in full
+  hardware at fixed latency -- no traps, no microcode, no replays, no
+  data-dependent FPU stalls (user, 2026-12-07).  Timing problems are fixed by
+  adding pipe flops (user).
+  - Why IEEE over recoded: no recoder on the FP load writeback and no decoder on
+    the store path (the L1D <-> LSU loop is the critical path); the validated
+    IEEE-interface units keep their interfaces; mffs / fctiw / stfiwx / raw
+    lfd-stfd bits need no converters; the FPR file stays 64 wide; the checker's
+    FPR mirror is unchanged.
+  - Denormal operands are normalized at unpack, in the units: the adder needs
+    only hidden bit = (exp != 0) and exp = max(exp, 1) (its final normalize
+    absorbs the leading zeros); mul / FMA get an lzc + left shift ahead of the
+    array (one more stage, fixed latency, if timing needs it); uni_divider
+    normalizes in its unpack state; fctiw / frsp just see a tiny input.  The
+    604e does the same (MPC604EUM 2.2: two extra exponent bits inside the FPU,
+    "when denormalized double-precision numbers are prenormalized").
+  - Tiny results: one shared round/pack module (add, mul/FMA, divider, f2f) that
+    denormalizes (right shift by emin - exp, emin = -1022 or -126 for single
+    precision) and rounds at denormal precision, tininess before rounding, UX
+    only when tiny and inexact.  The 604e returns true denormals with NI = 0
+    (MPC604EUM Tables 2-12/2-13); NI = 1 (flush to zero) is not needed by
+    Linux and is unimplemented.
 * Divide: fdiv/fdivs/fres need hardware (no unimplemented-FPop trap on PPC;
   Mac OS has no emulation).  An iterative unit (r9999 fpu_iter.sv as a start).
   fsqrt optional (-mpowerpc-gpopt for the Linux bakeoff only).
@@ -375,6 +440,113 @@ an instruction.
   mffs executes at the ROB head without the restart.
 * Exceptions: MSR[FE0,FE1] = 0 (ignore mode) first; enabled traps later.
 
+### ISS FP status (2026-12-09)
+fp_iss.cc/.hh: pure functions (op, operands, FPSCR) -> (frD, FPSCR, write);
+interpret.cc dispatches opcodes 59/63 to them.  Berkeley SoftFloat 3e is a git
+submodule (./softfloat, the interp_mips/ss10sim pin a0c6494).  SoftFloat never
+sees a NaN operand: PowerPC NaN propagation (frA, frB, frC, quieted; default
+0x7ff8...) and the invalid causes are decided first.  Single precision = the op
+in double with round-to-odd, then f64_to_f32 in the real mode (one rounding);
+an exact zero from the odd step is redone in the real mode (its sign depends on
+it).  FR = the op re-run toward zero, set when the rounded magnitude is larger.
+Tininess before rounding (qemu agrees at the min-normal boundary).
+lfs/stfs are now exact bit moves (the host float cast quieted SNaNs and made
+stfs round); stfs denormalizes by truncation, per the architecture.
+Choices where the architecture leaves a value undefined (the RTL must match):
+fctiw(z) and mffs high word 0xfff80000 (the 750's); FPRF unchanged by fctiw(z);
+FPRF of a single-precision result classed as a single (C set for a single
+denormal); FPSCR bit 20 reserved (reads 0); NI ignored (IEEE behavior).
+fres = 1/x rounded to single; frsqrte = 1/sqrt(x) in double (qemu's formulas);
+both become whatever estimate the RTL builds.  fsqrt/fsqrts are in the ISS but
+not in the sweep (qemu's default CPU lacks them).  Not modeled (the ISS halts
+loudly): OE/UE = 1 scaled results, and enabled-exception program interrupts
+(MSR[FE0|FE1] != 0 with FEX).
+Validation:
+- Host cross-check (session scratch, fpchk/hostchk.cc): 20M random operands,
+  every op, all four RN, double and single, against x86 SSE/FMA: results, FI,
+  FR, OX, ZX, UX (except the 26 cases at the min-normal boundary, where x86
+  detects tininess after rounding).  Found the exact-zero sign bug above.
+- ppc_tests/fp.c, in run.sh: 214K cases (26 special operands x every FP op x 8
+  starting FPSCRs, plus the FPSCR moves), ISS vs qemu-ppc.  fp_cmp.py names
+  each place qemu departs from the architecture text, and the ISS keeps the
+  text: qemu never sets FR; negates fnmadd/fnmsub before rounding (the text:
+  rounded, then negated); sets C on an unordered fcmpo and VXVC for an SNaN with
+  VE = 1; omits VXSNAN on inf*0 + SNaN; mtfsb1 of an exception bit doesn't set
+  FX; can't set NI; fres(+-0) = +-0.5 instead of +-inf.  qemu-user runs with
+  FE0/FE1 set, so fp.c steps over its SIGFPEs.
+
+## Branch queue (2026-12-09)
+Dhrystone pipetraces showed the single integer ALU as the limit: ALU uops
+issue one a cycle, oldest first, and branches took ALU slots.  b and bc with
+no link and no CTR decrement (uop.is_bru, decode_ppc.sv) now go to a 4-entry
+in-order queue in exec.sv (LG_BR_UQ_ENTRIES).  The head pops when its CR
+field is not in flight (r_icc_inflight) and resolves from the head entry's own
+pc and imm, so it needs no GPR or pc-table port.  It completes on ROB port 2;
+FP completions have priority there, and complete_t.br_unit keeps is_fpe and
+fp_set_flags off for branches.  Its wait bits join the fault-drain clear mask.
+Dhrystone, cycles per iteration (4000 minus 2000 runs):
+
+| | byte-loop runtime | word-at-a-time runtime |
+|---|---|---|
+| without the branch queue | 589 | 378 |
+| with the branch queue | 568 | 353 |
+
+The runtime (ppc_tests/dhrystone/dhry_rt.c) now copies and compares a word
+at a time, as the vendor libcs did; with the byte loops, about 3/4 of the
+cycles were in strcpy/strcmp/memcpy.  353 cycles is 1.61 Dhrystone MIPS/MHz.
+
+## String ops (2026-12-09)
+lswi/lswx/stswi/stswx run as a step program on the lmw/stmw sequencer:
+decode_ppc builds each step's uop from core.sv's r_seq_k (now 6 bits; lswx can
+take 36 steps) and names the last one.  Step 0 puts (rA|0) [+ rB] in a scratch
+register, so an rA inside the target range (an invalid form) still reads the
+EA once, as the ISS does.  Whole words are lwz/stw off it (misaligned and
+line-crossing handled by the LSU as usual; register numbers wrap r31 -> r0).
+The 1-3 byte tail uses lhz/lbz into scratch registers and rlwinm/rlwimi into
+place (loads), or rlwinm then sth/stb (stores): no L1D changes.  Scratch
+registers are arch 45..47, unused otherwise; top.cc skips them in the
+architectural compare.
+lswx/stswx: functional first (user).  Before step 0, decode holds the
+instruction until the ROB and the decode queue are empty, then reads r_xer_bc,
+a copy of XER's byte count that core.sv takes at retire of every arch-42 write.
+Found on the way: a held multi-step instruction fell through to the generic
+push branch, which pushed its step every cycle without acking it; the
+sequencer branch now owns a held multi op.
+Tests: ppc_tests/str.S (every NB at aligned, misaligned and line-crossing EAs,
+the wrap, an invalid-form rA, lswx/stswx counts 0..40 just after mtxer) in
+rtl_regress; isa --user now passes on the RTL.  Not yet tested: a DSI part way
+through a string op.  Register state then matches the ISS (whole words before
+the fault are written in both), but a store word that crosses into the
+faulting page writes nothing in the RTL, while the ISS has already written its
+first-page bytes.  The OS restarts the instruction, so memory converges.
+
+## Future perf fixes (found 2026-12-09, not started)
+In rough order of payoff per unit of work:
+* Split-store load block (l1d.sv, the `t_sb_older & r_sb_split` case): an
+  older line-crossing store blocks EVERY younger load until both halves
+  drain after retire.  The word strcpy with a misaligned destination loses
+  about 17 cycles per crossing (3 blocked loads per Dhrystone iteration).
+  Fix: block only loads whose line matches r_sb_pa or r_sb_pa_hi (or all
+  loads while the hi pass has not run); still never forward from a split
+  store.  Verify with misst, rtl_regress, and a Linux boot under the checker.
+* Update-form loads (lbzu/lwzu): the address update cracks into a second ALU
+  uop, about 21% of ALU uops in the byte loops, and costs a decode slot.  The
+  AGU already has the EA; writing rA back from the memory pipe removes the
+  uop.  The catch is a write port: a load already uses the memory bank's
+  only write port.
+* Compares: they allocate a dummy int destination and write the CR field on
+  the int writeback port (an icc-era artifact).  Dropping the dummy frees a
+  physical register and a write-port cycle.  cmpi/cmpli could then run in
+  the branch unit with one more GPR read port; cmp/cmpl would need two.
+* Compare + branch fusion: adjacent cmp/bc where BI's field is the compare's
+  crfD, one uop that writes the CR field and resolves the branch.  strcmp's
+  pairs are adjacent; strcpy's are not (a stbu sits between).
+* Front end: every predicted-taken branch costs a one-cycle fetch bubble
+  (all 1118 taken branches in a 10-iteration trace), and the cracked lbzu's
+  extra uop eats decode bandwidth (stbu and bne then decode one a cycle).
+  The byte strcpy loop is front-end bound at 4 cycles once the branch is off
+  the ALU.
+
 ## Deferred (user, 2026-12-06)
 Misaligned and cache-line-crossing accesses: still trap (as the SPARC LSU did)
 until the bigger pieces are done.  Then: unaligned within a line in hardware,
@@ -385,6 +557,8 @@ decode-time length (NB immediate, or XER's byte count -- also a decode
 constant), a register count that wraps r31 -> r0, and special last-uop
 opcodes for a partial register (left-justified 1-3 byte load, byte-masked
 store).  Every access is EA + 4k, so unaligned support covers the rest.
+(Done 2026-12-09 without the special opcodes: the tail is lhz/lbz plus
+rotates through scratch registers; see "String ops".)
 
 ## Milestones
 1. straight-line integer code (ALU, compares, record forms, loads/stores)

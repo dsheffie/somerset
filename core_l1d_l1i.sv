@@ -22,6 +22,7 @@ module core_l1d_l1i(clk,
 		    resume,
 		    resume_pc,
 		    halt_no_flush,
+		    oea,
 		    ready_for_resume,
 		    
 		    mem_req_valid, 
@@ -145,6 +146,8 @@ module core_l1d_l1i(clk,
    input logic [(`M_WIDTH-1):0] resume_pc;
    /* an arch fault halts without a cache flush (top.cc --user, sim only) */
    input logic 			halt_no_flush;
+   /* --system: the OEA (core.sv) */
+   input logic 			oea;
    output logic 		in_flush_mode;
    output logic 		ready_for_resume;
    
@@ -357,6 +360,27 @@ module core_l1d_l1i(clk,
    
    mem_req_t core_mem_req;
    mem_rsp_t core_mem_rsp;
+   /* lwbrx/lhbrx (mem_rsp_t.brx): the load's result byte-reversed on its way
+    * to the core (its register write and the ROB's copy); a fault's data (the
+    * address) and a split load's first half pass as they are */
+   mem_rsp_t w_core_mem_rsp;
+   always_comb
+     begin
+	w_core_mem_rsp = core_mem_rsp;
+	if(core_mem_rsp.dst_valid && !core_mem_rsp.partial && !core_mem_rsp.bad_addr &&
+	   !core_mem_rsp.bus_err && !core_mem_rsp.mmu.fault)
+	  begin
+	     if(core_mem_rsp.brx == 2'd1)
+	       begin
+		  w_core_mem_rsp.data = `MEM_WIDTH'({core_mem_rsp.data[7:0], core_mem_rsp.data[15:8],
+						      core_mem_rsp.data[23:16], core_mem_rsp.data[31:24]});
+	       end
+	     else if(core_mem_rsp.brx == 2'd2)
+	       begin
+		  w_core_mem_rsp.data = `MEM_WIDTH'({core_mem_rsp.data[7:0], core_mem_rsp.data[15:8]});
+	       end
+	  end
+     end // always_comb
    
    logic 				  core_mem_req_valid;
    logic 				  core_mem_req_ack;
@@ -994,47 +1018,50 @@ module core_l1d_l1i(clk,
    wire w_mmureg_wr, w_mmureg_fsr_clr, w_tlb_flush, w_asi_tlb_flush;
    wire [2:0] w_mmureg_sel;
    wire [31:0] w_mmureg_wdata, w_mmureg_ctrl, w_mmureg_ctpr, w_mmureg_fsr, w_mmureg_far;
-   mmu mmu0(
-	    .clk(clk),
-	    .reset(reset),
-	    .sys_reset(sys_reset),
-	    .ctrl_e(w_mmu_ctrl_e),
-	    .ctrl_nf(w_mmu_ctrl_nf),
-	    .ctrl_bm(w_mmu_ctrl_bm),
-	    .ctx(w_mmu_ctx),
-	    .l1i_req(w_itlb_walk_req),
-	    .l1i_va(w_itlb_walk_va),
-	    .l1d_req(w_dtlb_walk_req),
-	    .l1d_va(w_dtlb_walk_va),
-	    .l1d_mark(w_dtlb_walk_mark),
-	    .l1d_probe(w_dtlb_walk_probe),
-	    .page_walk_rsp(w_page_walk_rsp),
-	    .walk_pte(w_walk_pte),
-	    .l1i_rsp_valid(w_mmu_l1i_rsp_valid),
-	    .l1d_rsp_valid(w_mmu_l1d_rsp_valid),
-	    .fault_valid(w_mmu_fault_valid | w_buserr_valid),
-	    .fault_ft(w_mmu_fault_valid ? w_mmu_fault.ft : FT_BUS_ERROR),
-	    .fault_level(w_mmu_fault_valid ? w_mmu_fault.level : 2'd0),
-	    .fault_at(w_mmu_fault_valid ? w_mmu_fault.at : w_buserr_at),
-	    .fault_va(w_mmu_fault_valid ? w_mmu_fault_va : w_buserr_pa),
-	    .fault_asi(!w_mmu_fault_valid & w_buserr_asi),
-	    .mem_req_valid(w_mmu_mem_req_valid),
-	    .mem_req_addr(w_mmu_mem_req_addr),
-	    .mem_req_data(w_mmu_mem_req_data),
-	    .mem_req_ack(t_mmu_mem_req_ack),
-	    .mem_rsp_valid(t_mmu_mem_rsp_valid),
-	    .mem_rsp_data(w_l1_mem_load_data),
-	    .reg_wr(w_mmureg_wr),
-	    .reg_fsr_clr(w_mmureg_fsr_clr),
-	    .reg_sel(w_mmureg_sel),
-	    .reg_wdata(w_mmureg_wdata),
-	    .reg_ctrl(w_mmureg_ctrl),
-	    .reg_ctpr(w_mmureg_ctpr),
-	    .reg_fsr(w_mmureg_fsr),
-	    .reg_far(w_mmureg_far),
-	    .flush_req(w_asi_tlb_flush),
-	    .tlb_flush(w_tlb_flush)
-	    );
+   /* somerset: the 604's translation (mmu_ppc.sv) in place of the SRMMU
+    * walker; the SRMMU register file and its controls are gone: translation
+    * follows MSR[IR]/[DR] (core.sv's committed OEA state), and the L1D's old
+    * control-register inputs are tied to "data cache on, untranslated
+    * accesses cacheable" */
+   wire [31:0] 			  w_oea_msr;
+   wire [15:0][31:0] 		  w_oea_sr;
+   wire [15:0][31:0] 		  w_oea_bat;
+   wire [31:0] 			  w_oea_sdr1;
+   wire 			  w_oea_tlb_flush;
+   assign w_tlb_flush = w_oea_tlb_flush;
+   assign w_mmu_ctrl_e = 1'b0;   /* (unused: the L1s take MSR[IR]/[DR]) */
+   assign w_mmu_ctrl_nf = 1'b0;
+   assign w_mmu_ctrl_bm = 1'b0;
+   assign w_mmu_ctx = 'd0;
+   assign w_walk_pte = 32'd0;
+   assign w_mmureg_ctrl = 32'h00008900;   /* DE (bit 8), AC (bit 15) */
+   assign w_mmureg_ctpr = 32'd0;
+   assign w_mmureg_fsr = 32'd0;
+   assign w_mmureg_far = 32'd0;
+   mmu_ppc mmu0(
+		.clk(clk),
+		.reset(reset | sys_reset),
+		.sr(w_oea_sr),
+		.bat(w_oea_bat),
+		.sdr1(w_oea_sdr1),
+		.tlb_flush(w_oea_tlb_flush),
+		.l1i_req(w_itlb_walk_req),
+		.l1i_va(w_itlb_walk_va),
+		.l1i_super(!w_oea_msr[14]),
+		.l1d_req(w_dtlb_walk_req),
+		.l1d_va(w_dtlb_walk_va),
+		.l1d_super(!w_oea_msr[14]),
+		.l1d_mark(w_dtlb_walk_mark),
+		.page_walk_rsp(w_page_walk_rsp),
+		.l1i_rsp_valid(w_mmu_l1i_rsp_valid),
+		.l1d_rsp_valid(w_mmu_l1d_rsp_valid),
+		.mem_req_valid(w_mmu_mem_req_valid),
+		.mem_req_addr(w_mmu_mem_req_addr),
+		.mem_req_data(w_mmu_mem_req_data),
+		.mem_req_ack(t_mmu_mem_req_ack),
+		.mem_rsp_valid(t_mmu_mem_rsp_valid),
+		.mem_rsp_data(w_l1_mem_load_data)
+		);
 
    logic 			  drain_ds_complete;
    logic [(1<<`LG_ROB_ENTRIES)-1:0] dead_rob_mask;
@@ -1113,7 +1140,7 @@ module core_l1d_l1i(clk,
 
 	       .cache_accesses(l1d_cache_accesses),
 	       .cache_hits(l1d_cache_hits),
-	       .mmu_ctrl_e(w_mmu_ctrl_e),
+	       .mmu_ctrl_e(w_oea_msr[4]),   /* MSR[DR] */
 	       .mmu_ctrl_nf(w_mmu_ctrl_nf),
 	       .mmu_ctrl_de(w_mmureg_ctrl[8]),
 	       .mmu_ctrl_ac(w_mmureg_ctrl[15]),
@@ -1195,11 +1222,11 @@ module core_l1d_l1i(clk,
 	      .mem_rsp_load_data(w_l1_mem_load_data),
 	      .cache_accesses(l1i_cache_accesses),
 	      .cache_hits(l1i_cache_hits),
-	      .mmu_ctrl_e(w_mmu_ctrl_e),
+	      .mmu_ctrl_e(w_oea_msr[5]),   /* MSR[IR] */
 	       .mmu_ctrl_bm(w_mmu_ctrl_bm),
 	      .mmu_ctx(w_mmu_ctx),
 	      .tlb_flush(w_tlb_flush),
-	      .psr_s(w_psr_s),
+	      .psr_s(!w_oea_msr[14]),   /* supervisor: !MSR[PR] */
 	      .page_walk_req_valid(w_itlb_walk_req),
 	      .page_walk_req_va(w_itlb_walk_va),
 	      .page_walk_rsp_valid(w_mmu_l1i_rsp_valid),
@@ -1262,6 +1289,12 @@ module core_l1d_l1i(clk,
 	     .head_of_rob_ptr(head_of_rob_ptr),
 	     .resume_pc(resume_pc),
 	     .halt_no_flush(halt_no_flush),
+	     .oea(oea),
+	     .oea_msr(w_oea_msr),
+	     .oea_sr(w_oea_sr),
+	     .oea_bat(w_oea_bat),
+	     .oea_sdr1(w_oea_sdr1),
+	     .oea_tlb_flush(w_oea_tlb_flush),
 	     .ready_for_resume(ready_for_resume),  
 	     .flush_req_l1d(flush_req_l1d),
 	     .flush_req_l1i(flush_req_l1i),
@@ -1313,7 +1346,7 @@ module core_l1d_l1i(clk,
 	     .restart_color(restart_color),
 	     .mem_color_busy(mem_color_busy),
 	     .mem_quiet(mem_quiet),
-	     .core_mem_rsp(core_mem_rsp),
+	     .core_mem_rsp(w_core_mem_rsp),
 	     
 	     .retire_reg_ptr(retire_reg_ptr),
 	     .retire_reg_data(retire_reg_data),

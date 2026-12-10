@@ -17,11 +17,15 @@
  * The case arms only set the t_* shape below; uop and uop_b are assembled from
  * it at the end.
  *
- * First cut: anything not handled here (FP, string ops, byte-reversed accesses, mfcr,
- * multi-field mtcrf and CR ops, sc, decrementing bclr, bcl with a
- * decrement) is op II: with PSR.ET = 0 the core halts in error mode at it. */
+ * Anything not handled here (FP, decrementing bclr, bcl with a decrement)
+ * is op II.  Without --system (oea)
+ * an II -- sc too -- halts the core in error mode at it; with it, an II
+ * carries its exception (uop.vh EXC_*) and core.sv vectors. */
 
 module decode_ppc(
+		  oea,
+		  msr_pr,
+		  msr_fp,
 		  irq,
 		  xflush,
 		  xflush_op,
@@ -39,7 +43,18 @@ module decode_ppc(
 		  uop,
 		  uop_b,
 		  crack,
-		  multi);
+		  multi,
+		  seq_k,
+		  xer_bc,
+		  str,
+		  str_last,
+		  str_drain);
+   /* --system (the OEA): the supervisor ops, sc, FP unavailable and the
+    * privilege checks; off, all of them are illegal (error mode).  MSR[PR]
+    * and MSR[FP] are the committed bits: every MSR writer serializes */
+   input logic			oea;
+   input logic			msr_pr;
+   input logic			msr_fp;
    input logic			irq;
    input logic			xflush;
    input opcode_t		xflush_op;
@@ -60,6 +75,15 @@ module decode_ppc(
    /* lmw/stmw: uop is the rD access; core.sv's sequencer repeats it for
     * rD+1 .. r31 at +4, +8, ... (only the r31 one retires the instruction) */
    output logic			multi;
+   /* string ops (lswi lswx stswi stswx): seq_k is the sequencer's step; str_last
+    * marks the step that retires the instruction; str_drain (lswx, stswx) asks
+    * core.sv to drain the machine before step 0, so xer_bc (the committed XER
+    * byte count) is the one this instruction reads */
+   input logic [5:0]		seq_k;
+   input logic [6:0]		xer_bc;
+   output logic			str;
+   output logic			str_last;
+   output logic			str_drain;
 
    localparam LGP = `LG_PRF_ENTRIES;
    localparam logic [LGP-1:0] AR_LR = 'd43;
@@ -88,6 +112,12 @@ module decode_ppc(
    wire [LGP-1:0]		w_rd = {{(LGP-5){1'b0}}, rd} + 'd1;
    wire [LGP-1:0]		w_ra = {{(LGP-5){1'b0}}, ra} + 'd1;
    wire [LGP-1:0]		w_rb = {{(LGP-5){1'b0}}, rb} + 'd1;
+   /* FPR n's architectural index (the FP RAT) */
+   wire [LGP-1:0]		w_frd = {{(LGP-5){1'b0}}, rd};
+   wire [LGP-1:0]		w_frb = {{(LGP-5){1'b0}}, rb};
+   wire [LGP-1:0]		w_fra = {{(LGP-5){1'b0}}, ra};
+   wire [LGP-1:0]		w_frc = {{(LGP-5){1'b0}}, insn[10:6]};
+   wire [4:0]			xo5 = insn[5:1];   /* the A-form FP ops */
    /* (rA|0) */
    wire [LGP-1:0]		w_ra0 = (ra == 5'd0) ? 'd0 : w_ra;
    wire [31:0]			w_simm = {{16{insn[15]}}, insn[15:0]};
@@ -95,6 +125,23 @@ module decode_ppc(
    wire [31:0]			w_shimm = {insn[15:0], 16'd0};
    /* mfspr/mtspr: SPR number, halves swapped */
    wire [9:0]			w_spr = {rb, ra};
+   /* the OEA SPRs (interpret.cc oea_spr): those mfspr reads, those mtspr
+    * writes.  TBL/TBU read as 268/269 and write as 284/285; a PVR write is
+    * ignored.  Bit 4 set: supervisor only */
+   wire				w_spr_any = (w_spr == 10'd18) | (w_spr == 10'd19) | (w_spr == 10'd22) |
+				(w_spr == 10'd25) | (w_spr == 10'd26) | (w_spr == 10'd27) |
+				((w_spr >= 10'd272) & (w_spr <= 10'd275)) | (w_spr == 10'd282) |
+				(w_spr == 10'd287) | ((w_spr >= 10'd528) & (w_spr <= 10'd543)) |
+				((w_spr >= 10'd952) & (w_spr <= 10'd959)) |
+				(w_spr == 10'd1008) | (w_spr == 10'd1009) | (w_spr == 10'd1010) |
+				(w_spr == 10'd1013) | (w_spr == 10'd1023);
+   wire				w_spr_mf_ok = w_spr_any | (w_spr == 10'd268) | (w_spr == 10'd269);
+   wire				w_spr_mt_ok = w_spr_any | (w_spr == 10'd284) | (w_spr == 10'd285);
+   /* every FP instruction, loads and stores included (interpret.cc is_fp_insn) */
+   wire				w_fp_insn = ((opcd >= 6'd48) & (opcd <= 6'd55)) | (opcd == 6'd59) | (opcd == 6'd63) |
+				((opcd == 6'd31) & ((xo == 10'd535) | (xo == 10'd567) | (xo == 10'd599) |
+						    (xo == 10'd631) | (xo == 10'd663) | (xo == 10'd695) |
+						    (xo == 10'd727) | (xo == 10'd759) | (xo == 10'd983)));
    /* update forms: rA != 0, and a load's rA != rD */
    wire				w_upd_ok_ld = (ra != 5'd0) & (ra != rd);
    wire				w_upd_ok_st = (ra != 5'd0);
@@ -144,10 +191,14 @@ module decode_ppc(
    logic			t_rec;        /* record form: CR0 from the result */
    logic			t_int, t_mem, t_store, t_br, t_ser, t_call, t_ret;
    logic [4:0]			t_cond;
-   logic [8:0]			t_ppc;
+   logic [11:0]			t_ppc;
    logic			t_crack;
    logic			t_ea_upd;     /* store with update: dual-dispatched (uop.ea_upd) */
    logic			t_multi;
+   logic			t_str, t_str_st, t_str_x;   /* string op: store form, count from XER */
+   /* FP: which of srcA/srcB/srcC/dst name FPRs (arch index = the FPR number),
+    * and a compute op for the FP queue */
+   logic			t_fp_srcA_v, t_fp_srcB_v, t_fp_srcC_v, t_fp_dst_v, t_fp;
    /* uop_b, when cracked: an ALU op rd = srcA + operand 2 (update forms), or
     * P_REC of t_b_srcA (record forms) */
    opcode_t			t_b_op;
@@ -182,10 +233,18 @@ module decode_ppc(
 	t_call = 1'b0;
 	t_ret = 1'b0;
 	t_cond = 5'd0;
-	t_ppc = 9'd0;
+	t_ppc = 12'd0;
 	t_crack = 1'b0;
 	t_ea_upd = 1'b0;
 	t_multi = 1'b0;
+	t_str = 1'b0;
+	t_str_st = 1'b0;
+	t_str_x = 1'b0;
+	t_fp_srcA_v = 1'b0;
+	t_fp_srcB_v = 1'b0;
+	t_fp_srcC_v = 1'b0;
+	t_fp_dst_v = 1'b0;
+	t_fp = 1'b0;
 	t_b_op = S_ADD;
 	t_b_srcA = 'd0;
 	t_b_srcB = 'd0;
@@ -199,7 +258,7 @@ module decode_ppc(
 
 	if(irq)
 	  begin
-	     t_imm32 = 32'h11;   /* no interrupts in the first cut */
+	     t_imm32 = {24'd0, `EXC_DEC};   /* the interrupt replaces the instruction */
 	  end
 	else if(xflush)
 	  begin
@@ -210,7 +269,7 @@ module decode_ppc(
 	  end
 	else if(iacc_exc)
 	  begin
-	     t_imm32 = 32'h01;
+	     t_imm32 = {24'd0, `EXC_ISI};
 	  end
 	else if(iacc_err)
 	  begin
@@ -632,19 +691,23 @@ module decode_ppc(
 			       end
 			     /* X-form loads and stores, plain and with update */
 			     10'd23, 10'd87, 10'd279, 10'd343, 10'd151, 10'd215, 10'd407,
-			     10'd55, 10'd119, 10'd311, 10'd375, 10'd183, 10'd247, 10'd439:
+			     10'd55, 10'd119, 10'd311, 10'd375, 10'd183, 10'd247, 10'd439,
+			     10'd534, 10'd790, 10'd662, 10'd918:
 			       begin
+				  /* lwbrx lhbrx stwbrx sthbrx (no update forms: xo[5] = 0)
+				   * are the plain ops with PPC_BRX */
 				  case(xo)
-				    10'd23, 10'd55:   t_op = LW;
-				    10'd87, 10'd119:  t_op = LBU;
-				    10'd279, 10'd311: t_op = LHU;
-				    10'd343, 10'd375: t_op = LH;
-				    10'd151, 10'd183: t_op = SW;
-				    10'd215, 10'd247: t_op = SB;
-				    default:          t_op = SH;
+				    10'd23, 10'd55, 10'd534:   t_op = LW;
+				    10'd87, 10'd119:           t_op = LBU;
+				    10'd279, 10'd311, 10'd790: t_op = LHU;
+				    10'd343, 10'd375:          t_op = LH;
+				    10'd151, 10'd183, 10'd662: t_op = SW;
+				    10'd215, 10'd247:          t_op = SB;
+				    default:                   t_op = SH;
 				  endcase
+				  t_ppc[`PPC_BRX] = (xo == 10'd534) | (xo == 10'd790) | (xo == 10'd662) | (xo == 10'd918);
 				  t_store = (xo == 10'd151) | (xo == 10'd183) | (xo == 10'd215) | (xo == 10'd247) |
-					    (xo == 10'd407) | (xo == 10'd439);
+					    (xo == 10'd407) | (xo == 10'd439) | (xo == 10'd662) | (xo == 10'd918);
 				  /* the update forms have xo[5] set */
 				  if(!xo[5] || (t_store ? w_upd_ok_st : w_upd_ok_ld))
 				    begin
@@ -667,8 +730,8 @@ module decode_ppc(
 					 begin
 					    /* rB = rD: the add would read the loaded rD, so
 					     * add first (rA += rB), then load rD from 0(rA).
-					     * TODO (MMU): a fault on the load is then taken
-					     * with rA already updated */
+					     * core.sv retires the two as one (t_upd_pair): a
+					     * fault on the load leaves rA as it was */
 					    t_crack = 1'b1;
 					    t_b_op = t_op;
 					    t_b_mem = 1'b1;
@@ -697,6 +760,44 @@ module decode_ppc(
 				    begin
 				       t_op = II;
 				       t_store = 1'b0;
+				    end
+			       end
+			     /* lfsx lfsux lfdx lfdux stfsx stfsux stfdx stfdux stfiwx:
+			      * xo[7] store, xo[6] double (stfiwx: the raw low word),
+			      * xo[5] update */
+			     10'd535, 10'd567, 10'd599, 10'd631, 10'd663, 10'd695, 10'd727, 10'd759, 10'd983:
+			       begin
+				  if(!xo[5] || (ra != 5'd0))
+				    begin
+				       t_op = xo[7] ? ((xo[6] && (xo != 10'd983)) ? SDC1 : SWC1) :
+					      (xo[6] ? LDC1 : LWC1);
+				       t_ppc[`PPC_FRAW] = (xo == 10'd983);
+				       t_store = xo[7];
+				       t_mem = 1'b1;
+				       t_srcA = xo[5] ? w_ra : w_ra0;
+				       t_srcA_v = 1'b1;
+				       t_srcC = w_rb;
+				       t_srcC_v = 1'b1;
+				       t_srcB = w_frd;
+				       t_fp_srcB_v = xo[7];
+				       t_dst = xo[7] ? w_ra : w_frd;
+				       t_dst_v = xo[7] & xo[5];
+				       t_fp_dst_v = !xo[7];
+				       t_imm32 = 32'd0;
+				       /* as the integer forms: a store with update also runs
+					* rA = rA + rB in the int queue; a load with update
+					* cracks (rD is an FPR, so rB = rD is no hazard) */
+				       t_ea_upd = xo[7] & xo[5];
+				       t_int = xo[7] & xo[5];
+				       if(xo[5] & !xo[7])
+					 begin
+					    t_crack = 1'b1;
+					    t_b_op = S_ADD;
+					    t_b_srcA = w_ra;
+					    t_b_srcB = w_rb;
+					    t_b_srcB_v = 1'b1;
+					    t_b_dst = w_ra;
+					 end
 				    end
 			       end
 			     /* tw: trap if the TO conditions hold for rA vs rB */
@@ -761,6 +862,16 @@ module decode_ppc(
 				  t_multi = 1'b1;
 				  t_ppc[`PPC_DCBZ] = 1'b1;
 			       end
+			     /* lswx lswi stswx stswi: the step program below (w_str_*) */
+			     10'd533, 10'd597, 10'd661, 10'd725:
+			       begin
+				  t_op = S_ADD;
+				  t_int = 1'b1;
+				  t_multi = 1'b1;
+				  t_str = 1'b1;
+				  t_str_st = (xo == 10'd661) || (xo == 10'd725);
+				  t_str_x = (xo == 10'd533) || (xo == 10'd661);
+			       end
 			     /* cache hints and ordering: nops (TSO memory, coherent L1I) */
 			     10'd54, 10'd86, 10'd246, 10'd278, 10'd982, 10'd598, 10'd854:
 			       begin
@@ -820,6 +931,188 @@ module decode_ppc(
 			 t_store = 1'b0;
 		      end
 		 end
+	       /* lfs lfsu lfd lfdu stfs stfsu stfd stfdu: opcd[2] store, [1] double,
+		* [0] update (rA != 0) */
+	       6'd48, 6'd49, 6'd50, 6'd51, 6'd52, 6'd53, 6'd54, 6'd55:
+		 begin
+		    if(!opcd[0] || (ra != 5'd0))
+		      begin
+			 t_op = opcd[2] ? (opcd[1] ? SDC1 : SWC1) : (opcd[1] ? LDC1 : LWC1);
+			 t_store = opcd[2];
+			 t_mem = 1'b1;
+			 t_srcA = opcd[0] ? w_ra : w_ra0;
+			 t_srcA_v = 1'b1;
+			 t_srcB = w_frd;
+			 t_fp_srcB_v = opcd[2];
+			 t_dst = opcd[2] ? w_ra : w_frd;
+			 t_dst_v = opcd[2] & opcd[0];
+			 t_fp_dst_v = !opcd[2];
+			 t_imm32 = w_simm;
+			 t_ea_upd = opcd[2] & opcd[0];
+			 t_int = opcd[2] & opcd[0];
+			 if(opcd[0] & !opcd[2])
+			   begin
+			      t_crack = 1'b1;
+			      t_b_op = S_ADD;
+			      t_b_srcA = w_ra;
+			      t_b_imm32 = w_simm;
+			      t_b_dst = w_ra;
+			   end
+		      end
+		 end
+	       6'd59, 6'd63:
+		 begin
+		    /* t_imm32 stays below 64K: jmp_imm 0, so exec.sv's SPARC part
+		     * selects take the whole register */
+		    t_imm32 = 32'd0;
+		    t_ppc[`PPC_RC] = rc;
+		    /* opcode 59: rounded to single */
+		    t_ppc[`PPC_FSGL] = (opcd == 6'd59);
+		    /* the A-forms first (interpret.cc exec_fp); each op's operands as
+		     * fp_ppc.vh's NaN rule wants them: fmul's frC is srcB, and a unary
+		     * op's frB srcA */
+		    case(xo5)
+		      5'd18, 5'd20, 5'd21, 5'd25: /* fdiv fsub fadd fmul */
+			begin
+			   t_op = (xo5 == 5'd18) ? PF_DIV : (xo5 == 5'd20) ? PF_SUB :
+				  (xo5 == 5'd21) ? PF_ADD : PF_MUL;
+			   t_fp = 1'b1;
+			   t_srcA = w_fra;
+			   t_fp_srcA_v = 1'b1;
+			   t_srcB = (xo5 == 5'd25) ? w_frc : w_frb;
+			   t_fp_srcB_v = 1'b1;
+			   t_dst = w_frd;
+			   t_fp_dst_v = 1'b1;
+			end
+		      5'd22, 5'd24: /* fsqrt, fres (opcode 59 only) */
+			begin
+			   if((xo5 == 5'd22) || (opcd == 6'd59))
+			     begin
+				t_op = (xo5 == 5'd22) ? PF_SQRT : PF_RES;
+				t_fp = 1'b1;
+				t_srcA = w_frb;
+				t_fp_srcA_v = 1'b1;
+				t_dst = w_frd;
+				t_fp_dst_v = 1'b1;
+			     end
+			end
+		      5'd23: /* fsel (opcode 63 only): no FPSCR change */
+			begin
+			   if(opcd == 6'd63)
+			     begin
+				t_op = PF_FSEL;
+				t_fp = 1'b1;
+				t_srcA = w_fra;
+				t_fp_srcA_v = 1'b1;
+				t_srcB = w_frb;
+				t_fp_srcB_v = 1'b1;
+				t_srcC = w_frc;
+				t_fp_srcC_v = 1'b1;
+				t_dst = w_frd;
+				t_fp_dst_v = 1'b1;
+			     end
+			end
+		      default:
+			begin
+			   /* the X-forms: opcode 63 only */
+			   if(opcd == 6'd63)
+			     begin
+				case(xo)
+				  10'd72, 10'd40, 10'd264, 10'd136: /* fmr fneg fabs fnabs */
+				    begin
+				       t_op = (xo == 10'd72) ? DP_MOV : (xo == 10'd40) ? DP_NEG :
+					      (xo == 10'd264) ? DP_ABS : PF_NABS;
+				       t_fp = 1'b1;
+				       t_srcA = w_frb;
+				       t_fp_srcA_v = 1'b1;
+				       t_dst = w_frd;
+				       t_fp_dst_v = 1'b1;
+				    end
+				  10'd0, 10'd32: /* fcmpu fcmpo (no Rc): a renamed CR field, no dst */
+				    begin
+				       t_op = PF_FCMP;
+				       t_fp = 1'b1;
+				       t_ppc[`PPC_RC] = 1'b0;
+				       t_fdst_v = 1'b1;
+				       t_fdst = {1'b0, crfd};
+				       t_srcA = w_fra;
+				       t_fp_srcA_v = 1'b1;
+				       t_srcB = w_frb;
+				       t_fp_srcB_v = 1'b1;
+				       t_imm32 = {31'd0, xo[5]};
+				    end
+				  10'd12: /* frsp */
+				    begin
+				       t_op = PF_FRSP;
+				       t_fp = 1'b1;
+				       t_ppc[`PPC_FSGL] = 1'b1;
+				       t_srcA = w_frb;
+				       t_fp_srcA_v = 1'b1;
+				       t_dst = w_frd;
+				       t_fp_dst_v = 1'b1;
+				    end
+				  10'd14, 10'd15: /* fctiw fctiwz */
+				    begin
+				       t_op = PF_FCTIW;
+				       t_fp = 1'b1;
+				       t_imm32 = {31'd0, xo[0]};
+				       t_srcA = w_frb;
+				       t_fp_srcA_v = 1'b1;
+				       t_dst = w_frd;
+				       t_fp_dst_v = 1'b1;
+				    end
+				  10'd583: /* mffs */
+				    begin
+				       t_op = PF_MFFS;
+				       t_fp = 1'b1;
+				       t_ser = 1'b1;
+				       t_dst = w_frd;
+				       t_fp_dst_v = 1'b1;
+				    end
+				  10'd711: /* mtfsf */
+				    begin
+				       t_op = PF_MTFSF;
+				       t_fp = 1'b1;
+				       t_ser = 1'b1;
+				       t_srcA = w_frb;
+				       t_fp_srcA_v = 1'b1;
+				       t_imm32 = {24'd0, insn[24:17]};
+				    end
+				  10'd134: /* mtfsfi */
+				    begin
+				       t_op = PF_MTFSFI;
+				       t_fp = 1'b1;
+				       t_ser = 1'b1;
+				       t_imm32 = {25'd0, crfd, insn[15:12]};
+				    end
+				  10'd38, 10'd70: /* mtfsb1 mtfsb0 */
+				    begin
+				       t_op = PF_MTFSB;
+				       t_fp = 1'b1;
+				       t_ser = 1'b1;
+				       t_imm32 = {26'd0, (xo == 10'd38), rd};
+				    end
+				  10'd64: /* mcrfs (no Rc) */
+				    begin
+				       t_op = PF_MCRFS;
+				       t_fp = 1'b1;
+				       t_ser = 1'b1;
+				       t_ppc[`PPC_RC] = 1'b0;
+				       t_imm32 = {26'd0, crfs, crfd};
+				    end
+				  default:
+				    begin
+				    end
+				endcase // case (xo)
+			     end
+			end
+		    endcase // case (xo5)
+		    /* a record form: CR1 = FPSCR[0:3], in place, so it serializes */
+		    if(t_ppc[`PPC_RC] && (t_op != II))
+		      begin
+			 t_ser = 1'b1;
+		      end
+		 end
 	       6'd46, 6'd47: /* lmw (rA in rD..r31 -- rA = 0 too -- is invalid) stmw */
 		 begin
 		    if(opcd[0] || (ra < rd))
@@ -841,6 +1134,136 @@ module decode_ppc(
 		 begin
 		 end
 	     endcase // case (opcd)
+	  end
+	/* sc, the OEA ops and FP unavailable, over whatever the case above made
+	 * of them (II, or a NOP for dcbi/tlbie).  Each OEA op is serializing:
+	 * alone in the machine, it sees the committed state (core.sv) */
+	if(!irq && !xflush && !iacc_exc && !iacc_err)
+	  begin
+	     if((opcd == 6'd17) && insn[1])
+	       begin
+		  t_op = II;
+		  t_imm32 = {24'd0, `EXC_SC};
+	       end
+	     else if(oea && w_fp_insn && !msr_fp)
+	       begin
+		  /* FP unavailable (an FP op the case above did not decode is
+		   * illegal: t_imm32's default) */
+		  t_op = II;
+		  t_imm32 = {24'd0, `EXC_FPU};
+	       end
+	     else if(oea && (opcd == 6'd31) && ((xo == 10'd339) || (xo == 10'd467)) &&
+		     (w_spr != 10'd1) && (w_spr != 10'd8) && (w_spr != 10'd9))
+	       begin
+		  /* mfspr/mtspr of an OEA SPR */
+		  t_op = II;
+		  t_imm32 = {24'd0, `EXC_ILLEGAL};
+		  if(w_spr[4] && msr_pr)
+		    begin
+		       t_imm32 = {24'd0, `EXC_PRIV};
+		    end
+		  else if((xo == 10'd339) ? w_spr_mf_ok : w_spr_mt_ok)
+		    begin
+		       t_op = (xo == 10'd339) ? P_MFOEA : P_MTOEA;
+		       t_int = 1'b1;
+		       t_ser = 1'b1;
+		       t_imm32 = {22'd0, w_spr};
+		       t_srcA = w_rd;
+		       t_srcA_v = (xo == 10'd467);
+		       t_dst = w_rd;
+		       t_dst_v = (xo == 10'd339);
+		    end
+	       end
+	     else if(oea && (opcd == 6'd31) && (xo == 10'd371))
+	       begin
+		  /* mftb: TBL/TBU, user too */
+		  t_op = II;
+		  t_imm32 = {24'd0, `EXC_ILLEGAL};
+		  if((w_spr == 10'd268) || (w_spr == 10'd269))
+		    begin
+		       t_op = P_MFOEA;
+		       t_int = 1'b1;
+		       t_ser = 1'b1;
+		       t_imm32 = {22'd0, w_spr};
+		       t_dst = w_rd;
+		       t_dst_v = 1'b1;
+		    end
+	       end
+	     else if(oea && (((opcd == 6'd31) && ((xo == 10'd83) || (xo == 10'd146) || (xo == 10'd210) ||
+						  (xo == 10'd242) || (xo == 10'd595) || (xo == 10'd659) ||
+						  (xo == 10'd306) || (xo == 10'd566) || (xo == 10'd470))) ||
+			     ((opcd == 6'd19) && (xo == 10'd50))))
+	       begin
+		  /* the supervisor-only ops */
+		  t_op = II;
+		  t_imm32 = {24'd0, `EXC_PRIV};
+		  if(!msr_pr)
+		    begin
+		       t_int = 1'b1;
+		       t_ser = 1'b1;
+		       t_srcA = w_rd;
+		       t_srcB = w_rb;
+		       t_dst = w_rd;
+		       if(opcd == 6'd19)
+			 begin
+			    t_op = P_RFI;   /* rfi */
+			 end
+		       else
+			 begin
+			    case(xo)
+			      10'd83: /* mfmsr */
+				begin
+				   t_op = P_MFOEA;
+				   t_imm32 = {20'd0, `OEA_ID_MSR};
+				   t_dst_v = 1'b1;
+				end
+			      10'd146: /* mtmsr */
+				begin
+				   t_op = P_MTOEA;
+				   t_imm32 = {20'd0, `OEA_ID_MSR};
+				   t_srcA_v = 1'b1;
+				end
+			      10'd210: /* mtsr */
+				begin
+				   t_op = P_MTOEA;
+				   t_imm32 = {20'd0, `OEA_ID_SR | {8'd0, insn[19:16]}};
+				   t_srcA_v = 1'b1;
+				end
+			      10'd242: /* mtsrin */
+				begin
+				   t_op = P_MTOEA;
+				   t_imm32 = {20'd0, `OEA_ID_SRIN};
+				   t_srcA_v = 1'b1;
+				   t_srcB_v = 1'b1;
+				end
+			      10'd595: /* mfsr */
+				begin
+				   t_op = P_MFOEA;
+				   t_imm32 = {20'd0, `OEA_ID_SR | {8'd0, insn[19:16]}};
+				   t_dst_v = 1'b1;
+				end
+			      10'd659: /* mfsrin */
+				begin
+				   t_op = P_MFOEA;
+				   t_imm32 = {20'd0, `OEA_ID_SRIN};
+				   t_srcB_v = 1'b1;
+				   t_dst_v = 1'b1;
+				end
+			      10'd306: /* tlbie: flushes every TLB entry (a superset of
+					* the 604's congruence class) */
+				begin
+				   t_op = P_MTOEA;
+				   t_imm32 = {20'd0, `OEA_ID_TLBIE};
+				end
+			      default: /* tlbsync; dcbi (no DSI: TODO, it translates as
+					* a store in interpret.cc) */
+				begin
+				   t_op = NOP;
+				end
+			    endcase
+			 end
+		    end
+	       end
 	  end
 	/* a record form that writes a flag already, or runs on the multiplier or
 	 * divider, cracks its CR0 off into P_REC of its result */
@@ -872,6 +1295,167 @@ module decode_ppc(
 	     t_ret = 1'b0;
 	     t_crack = 1'b0;
 	     t_multi = 1'b0;
+	     t_str = 1'b0;
+	     t_fp_srcA_v = 1'b0;
+	     t_fp_srcB_v = 1'b0;
+	     t_fp_srcC_v = 1'b0;
+	     t_fp_dst_v = 1'b0;
+	     t_fp = 1'b0;
+	  end
+     end // always_comb
+
+   /* ---- string ops: a step program for core.sv's lmw/stmw sequencer ----
+    * n bytes (lswi/stswi: NB, 0 = 32; lswx/stswx: XER's byte count), nw = n / 4
+    * whole words, rem = n % 4 tail bytes.  Step seq_k:
+    *   0         T1 = (rA|0) [+ rB]: the base, so an rA inside the target range
+    *             (an invalid form) still matches the ISS, which reads it once
+    *   1 .. nw   lwz / stw r(rD + k - 1) at 4(k - 1)(T1), register numbers wrap
+    *   then the tail register rX = r(rD + nw), through scratch T0 / T2:
+    *     load  rem 1: lbz T0;  rlwinm rX = T0 << 24
+    *           rem 2: lhz T0;  rlwinm rX = T0 << 16
+    *           rem 3: lhz T0;  lbz T2 (+2);  rlwinm rX = T0 << 16;  rlwimi rX |= T2 << 8
+    *     store rem 1: rlwinm T0 = rX >> 24;  stb T0
+    *           rem 2: rlwinm T0 = rX >> 16;  sth T0
+    *           rem 3: rlwinm T0 = rX >> 16;  sth T0;  rlwinm T2 = rX >> 8;  stb T2 (+2)
+    * T0..T2 are arch 45..47, which nothing else names (top.cc skips them in the
+    * architectural compare).  Each access is an ordinary (possibly misaligned)
+    * load or store, so a fault restarts the instruction like lmw: the words before
+    * it are already written, as in the ISS. */
+   localparam logic [LGP-1:0] AR_T0 = 'd45;
+   localparam logic [LGP-1:0] AR_T1 = 'd46;
+   localparam logic [LGP-1:0] AR_T2 = 'd47;
+   wire [7:0]			w_str_n = t_str_x ? {1'b0, xer_bc} : ((rb == 5'd0) ? 8'd32 : {3'd0, rb});
+   wire [5:0]			w_str_nw = w_str_n[7:2];
+   wire [1:0]			w_str_rem = w_str_n[1:0];
+   wire [2:0]			w_str_tlen = (w_str_rem == 2'd0) ? 3'd0 : (w_str_rem == 2'd3) ? 3'd4 : 3'd2;
+   wire [5:0]			w_str_wk = seq_k - 6'd1;           /* the word step's index */
+   wire [5:0]			w_str_tk = seq_k - w_str_nw - 6'd1;   /* the tail step's index */
+   wire [4:0]			w_str_wr = rd + w_str_wk[4:0];
+   wire [4:0]			w_str_xr = rd + w_str_nw[4:0];
+   wire [LGP-1:0]		w_str_wreg = {{(LGP-5){1'b0}}, w_str_wr} + 'd1;
+   wire [LGP-1:0]		w_str_xreg = {{(LGP-5){1'b0}}, w_str_xr} + 'd1;
+   wire [15:0]			w_str_toff = {8'd0, w_str_nw, 2'b00};
+
+   opcode_t			s_op;
+   logic [LGP-1:0]		s_srcA, s_srcB, s_dst;
+   logic			s_srcB_v, s_dst_v, s_int, s_mem, s_store;
+   logic [15:0]			s_imm;
+
+   always_comb
+     begin
+	/* step 0: the base */
+	s_op = S_ADD;
+	s_srcA = w_ra0;
+	s_srcB = w_rb;
+	s_srcB_v = t_str_x;
+	s_dst = AR_T1;
+	s_dst_v = 1'b1;
+	s_int = 1'b1;
+	s_mem = 1'b0;
+	s_store = 1'b0;
+	s_imm = 16'd0;
+	if((seq_k != 6'd0) && (seq_k <= w_str_nw))
+	  begin
+	     /* a whole word */
+	     s_op = t_str_st ? SW : LW;
+	     s_srcA = AR_T1;
+	     s_srcB = w_str_wreg;
+	     s_srcB_v = t_str_st;
+	     s_dst = w_str_wreg;
+	     s_dst_v = !t_str_st;
+	     s_int = 1'b0;
+	     s_mem = 1'b1;
+	     s_store = t_str_st;
+	     s_imm = {8'd0, w_str_wk, 2'b00};
+	  end
+	else if((seq_k != 6'd0) && !t_str_st)
+	  begin
+	     /* the load tail */
+	     if(w_str_tk == 6'd0)
+	       begin
+		  s_op = (w_str_rem == 2'd1) ? LBU : LHU;
+		  s_srcA = AR_T1;
+		  s_srcB_v = 1'b0;
+		  s_dst = AR_T0;
+		  s_int = 1'b0;
+		  s_mem = 1'b1;
+		  s_imm = w_str_toff;
+	       end
+	     else if((w_str_rem == 2'd3) && (w_str_tk == 6'd1))
+	       begin
+		  s_op = LBU;
+		  s_srcA = AR_T1;
+		  s_srcB_v = 1'b0;
+		  s_dst = AR_T2;
+		  s_int = 1'b0;
+		  s_mem = 1'b1;
+		  s_imm = w_str_toff + 16'd2;
+	       end
+	     else if((w_str_rem == 2'd3) && (w_str_tk == 6'd3))
+	       begin
+		  /* rlwimi rX, T2, 8, 16, 23 */
+		  s_op = P_RLWIMI;
+		  s_srcA = AR_T2;
+		  s_srcB = w_str_xreg;
+		  s_srcB_v = 1'b1;
+		  s_dst = w_str_xreg;
+		  s_imm = {1'b0, 5'd8, 5'd16, 5'd23};
+	       end
+	     else
+	       begin
+		  /* rlwinm rX, T0, 24, 0, 7 (rem 1) or 16, 0, 15 */
+		  s_op = P_RLWINM;
+		  s_srcA = AR_T0;
+		  s_srcB_v = 1'b0;
+		  s_dst = w_str_xreg;
+		  s_imm = (w_str_rem == 2'd1) ? {1'b0, 5'd24, 5'd0, 5'd7} : {1'b0, 5'd16, 5'd0, 5'd15};
+	       end
+	  end
+	else if(seq_k != 6'd0)
+	  begin
+	     /* the store tail */
+	     if(w_str_tk == 6'd0)
+	       begin
+		  /* rlwinm T0, rX, 8, 24, 31 (rem 1) or 16, 16, 31 */
+		  s_op = P_RLWINM;
+		  s_srcA = w_str_xreg;
+		  s_srcB_v = 1'b0;
+		  s_dst = AR_T0;
+		  s_imm = (w_str_rem == 2'd1) ? {1'b0, 5'd8, 5'd24, 5'd31} : {1'b0, 5'd16, 5'd16, 5'd31};
+	       end
+	     else if(w_str_tk == 6'd1)
+	       begin
+		  s_op = (w_str_rem == 2'd1) ? SB : SH;
+		  s_srcA = AR_T1;
+		  s_srcB = AR_T0;
+		  s_srcB_v = 1'b1;
+		  s_dst_v = 1'b0;
+		  s_int = 1'b0;
+		  s_mem = 1'b1;
+		  s_store = 1'b1;
+		  s_imm = w_str_toff;
+	       end
+	     else if(w_str_tk == 6'd2)
+	       begin
+		  /* rlwinm T2, rX, 24, 24, 31 */
+		  s_op = P_RLWINM;
+		  s_srcA = w_str_xreg;
+		  s_srcB_v = 1'b0;
+		  s_dst = AR_T2;
+		  s_imm = {1'b0, 5'd24, 5'd24, 5'd31};
+	       end
+	     else
+	       begin
+		  s_op = SB;
+		  s_srcA = AR_T1;
+		  s_srcB = AR_T2;
+		  s_srcB_v = 1'b1;
+		  s_dst_v = 1'b0;
+		  s_int = 1'b0;
+		  s_mem = 1'b1;
+		  s_store = 1'b1;
+		  s_imm = w_str_toff + 16'd2;
+	       end
 	  end
      end // always_comb
 
@@ -910,8 +1494,14 @@ module decode_ppc(
 	uop.srcB_valid = t_srcB_v;
 	uop.srcC = t_srcC;
 	uop.srcC_valid = t_srcC_v | t_fsrc_v;   /* a flag reader rides srcC (as icc) */
+	uop.fp_srcA_valid = t_fp_srcA_v;
+	uop.fp_srcB_valid = t_fp_srcB_v;
+	uop.fp_srcC_valid = t_fp_srcC_v;
+	uop.fp_dst_valid = t_fp_dst_v;
+	uop.is_fp = t_fp;
 	uop.dst = t_dst;
-	uop.dst_valid = t_dst_v | t_fdst_v | t_rec | (|t_xdst_v);   /* a flag writer keeps a dst */
+	/* an integer flag writer keeps a dst; fcmp (an FP op) renames only its CR field */
+	uop.dst_valid = t_dst_v | (t_fdst_v & !t_fp) | t_rec | (|t_xdst_v);
 	uop.flags_src_valid = t_fsrc_v;
 	uop.fsrc = t_fsrc;
 	/* a record form reads XSO for CR0's SO */
@@ -931,17 +1521,41 @@ module decode_ppc(
 	uop.is_br = t_br;
 	uop.is_call = t_call;
 	uop.is_ret = t_ret;
-	uop.is_int = t_int;
+	/* b and bc with no link, no CTR decrement: no GPR source or destination */
+	uop.is_bru = t_br && !t_dst_v && !t_srcA_v;
+	uop.is_int = t_int && !(t_br && !t_dst_v && !t_srcA_v);
 	uop.is_mem = t_mem;
 	uop.is_store = t_store;
 	uop.ea_upd = t_ea_upd;
 	uop.serializing_op = t_ser;
 	uop.cache_act = CA_NONE;
-	uop.asi = 8'h0a;
+	/* the access's privilege for the L1D's rights check (asi[0]: supervisor) */
+	uop.asi = (oea && !msr_pr) ? 8'h0b : 8'h0a;
 	uop.crack0 = t_crack;
 	if(iacc_exc)
 	  begin
 	     uop.mmu = iacc_mmu;
+	  end
+	if(t_str)
+	  begin
+	     uop.op = s_op;
+	     uop.srcA = s_srcA;
+	     uop.srcA_valid = 1'b1;
+	     uop.srcB = s_srcB;
+	     uop.srcB_valid = s_srcB_v;
+	     uop.srcC_valid = 1'b0;
+	     uop.dst = s_dst;
+	     uop.dst_valid = s_dst_v;
+	     uop.flags_src_valid = 1'b0;
+	     uop.flags_dst_valid = 1'b0;
+	     uop.xsrc_valid = 2'd0;
+	     uop.xdst_valid = 2'd0;
+	     uop.ppc = 12'd0;
+	     uop.imm = s_imm;
+	     uop.jmp_imm = 'd0;
+	     uop.is_int = s_int;
+	     uop.is_mem = s_mem;
+	     uop.is_store = s_store;
 	  end
 
 	uop_b = '0;
@@ -973,10 +1587,13 @@ module decode_ppc(
 	uop_b.is_int = !t_b_mem;
 	uop_b.is_mem = t_b_mem;
 	uop_b.cache_act = CA_NONE;
-	uop_b.asi = 8'h0a;
+	uop_b.asi = (oea && !msr_pr) ? 8'h0b : 8'h0a;
 
 	crack = t_crack;
 	multi = t_multi;
+	str = t_str;
+	str_last = t_str && (seq_k == (w_str_nw + {3'd0, w_str_tlen}));
+	str_drain = t_str && t_str_x;
      end // always_comb
 
 endmodule // decode_ppc

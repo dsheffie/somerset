@@ -28,9 +28,9 @@ endmodule
 
 module fpu_add(/*AUTOARG*/
    // Outputs
-   y, denorm, fflags,
+   y, denorm, fflags, fr,
    // Inputs
-   clk, sub, a, b, en, rm, ns, fmt
+   clk, sub, a, b, en, rm, ns, fmt, sgl
    );
    parameter ADD_LAT = 4;     // informational; pipeline below is 4 deep
 
@@ -42,9 +42,13 @@ module fpu_add(/*AUTOARG*/
    input logic [1:0]  rm;
    input logic 	      ns;   /* FSR.NS: a tiny result -> a signed zero (UF, NX), no punt */
    input logic 	      fmt;
+   /* somerset (fmt = 1): round to single precision, in single range; the
+    * operands and the result are doubles */
+   input logic 	      sgl;
    output logic [63:0] y;
    output logic        denorm;
    output logic [4:0]  fflags;
+   output logic        fr;   /* the rounded magnitude is larger than the truncated one */
 
    localparam EW = 11;
    localparam FW = 52;
@@ -91,7 +95,15 @@ module fpu_add(/*AUTOARG*/
    wire [63:0] 	zz_y = fmt ? {zz_sign, 63'd0} : {32'd0, zz_sign, 31'd0};
    wire [63:0] 	s1_early_y = special ? special_y : both_zero ? zz_y : a_is_zero ? b_pass : a_pass;  // b_zero -> a
    wire 	s1_early_valid = special | a_is_zero | b_is_zero;
-   wire 	s1_in_denorm = ((exp_a == 'd0) & (frac_a != 'd0)) | ((exp_b == 'd0) & (frac_b != 'd0));
+   /* sgl: x + 0 takes the early path unrounded, right only for an x in single
+    * format (normal single range, the low 29 fraction bits clear); any other x is
+    * not modeled, as a denormal (single operands not in single format are
+    * undefined in the architecture; the ISS rounds them) */
+   wire 	a_sgl_ok = (exp_a >= 11'd897) & (exp_a <= 11'd1150) & (frac_a[28:0] == 29'd0);
+   wire 	b_sgl_ok = (exp_b >= 11'd897) & (exp_b <= 11'd1150) & (frac_b[28:0] == 29'd0);
+   wire 	s1_sgl_bad = fmt & sgl & ~special & ((b_is_zero & ~a_is_zero & ~a_sgl_ok) |
+						     (a_is_zero & ~b_is_zero & ~b_sgl_ok));
+   wire 	s1_in_denorm = ((exp_a == 'd0) & (frac_a != 'd0)) | ((exp_b == 'd0) & (frac_b != 'd0)) | s1_sgl_bad;
 
    // alignment
    wire [FW+3:0] t_a_mant = {1'b1, frac_a, 3'b0};
@@ -123,9 +135,10 @@ module fpu_add(/*AUTOARG*/
    logic [63:0]   r1_early_y;
    logic 	  r1_early_valid, r1_special, r1_inv, r1_in_den, r1_fmt;
    logic [1:0] 	  r1_rm;
-   logic 	  r1_ns;
+   logic 	  r1_ns, r1_sgl;
    always_ff @(posedge clk)
      begin
+	r1_sgl <= fmt & sgl;
 	r1_a <= t_a_align; r1_b <= t_b_align; r1_exp <= t_align_exp;
 	r1_sgn_a <= sgn_a; r1_sgn_b <= sgn_b;
 	r1_early_y <= s1_early_y; r1_early_valid <= s1_early_valid;
@@ -169,9 +182,10 @@ module fpu_add(/*AUTOARG*/
    logic [63:0] r2_early_y;
    logic 	r2_early_valid, r2_special, r2_inv, r2_in_den, r2_fmt;
    logic [1:0] 	r2_rm;
-   logic 	r2_ns;
+   logic 	r2_ns, r2_sgl;
    always_ff @(posedge clk)
      begin
+	r2_sgl <= r1_sgl;
 	r2_mant <= t_add_mant; r2_exp <= t_add_exp;
 	r2_g <= t_guard; r2_r <= t_round; r2_s <= t_sticky; r2_sign <= t_align_sign;
 	r2_early_y <= r1_early_y; r2_early_valid <= r1_early_valid;
@@ -222,6 +236,8 @@ module fpu_add(/*AUTOARG*/
    wire [EW:0] 	w_lead = w_guard_only ? (FW + 1) : (r2_mant[FW] == 1'b0) ? w_shift : {(EW+1){1'b0}};
    wire signed [EW+1:0] w_real_exp = $signed({1'b0, r2_exp}) - $signed({1'b0, w_lead});
    wire 	s3_exp_le0 = w_real_exp[EW+1] | ~(|w_real_exp);
+   /* below the smallest normal single (897 in double bias) */
+   wire 	s3_exp_tiny_s = w_real_exp[EW+1] | (w_real_exp < $signed({1'b0, 1'b0, 11'd897}));
 
    logic [FW:0] r3_mant;
    logic [EW:0] r3_exp;
@@ -229,12 +245,13 @@ module fpu_add(/*AUTOARG*/
    logic [63:0] r3_early_y;
    logic 	r3_early_valid, r3_special, r3_inv, r3_in_den, r3_fmt;
    logic [1:0] 	r3_rm;
-   logic 	r3_ns;
+   logic 	r3_ns, r3_sgl;
    always_ff @(posedge clk)
      begin
+	r3_sgl <= r2_sgl;
 	r3_mant <= t_norm_mant; r3_exp <= t_norm_exp;
 	r3_g <= t_norm_g; r3_r <= t_norm_r; r3_s <= t_norm_s; r3_sign <= r2_sign;
-	r3_exp_le0 <= s3_exp_le0;
+	r3_exp_le0 <= r2_sgl ? s3_exp_tiny_s : s3_exp_le0;
 	r3_early_y <= r2_early_y; r3_early_valid <= r2_early_valid;
 	r3_special <= r2_special; r3_inv <= r2_inv; r3_in_den <= r2_in_den;
 	r3_fmt <= r2_fmt; r3_rm <= r2_rm; r3_ns <= r2_ns;
@@ -245,24 +262,27 @@ module fpu_add(/*AUTOARG*/
    wire g_s = r3_mant[28], r_s = r3_mant[27];
    wire s_s = (|r3_mant[26:0]) | r3_g | r3_r | r3_s;
    wire lsb_s = r3_mant[29];
-   wire w_g = r3_fmt ? g_d : g_s;
-   wire w_r = r3_fmt ? r_d : r_s;
-   wire w_s = r3_fmt ? s_d : s_s;
-   wire w_lsb = r3_fmt ? lsb_d : lsb_s;
+   /* the double rounding position, or the single one (fmt 0, or sgl) */
+   wire w_rd = r3_fmt & ~r3_sgl;
+   wire w_g = w_rd ? g_d : g_s;
+   wire w_r = w_rd ? r_d : r_s;
+   wire w_s = w_rd ? s_d : s_s;
+   wire w_lsb = w_rd ? lsb_d : lsb_s;
    wire w_inexact = w_g | w_r | w_s;
    wire w_round_up =
 	(r3_rm == 2'd0) ? (w_g & (w_r | w_s | w_lsb)) :
 	(r3_rm == 2'd1) ? 1'b0 :
 	(r3_rm == 2'd2) ? (~r3_sign & w_inexact) :
 	                  ( r3_sign & w_inexact);
-   wire [FW:0]  w_inc = r3_fmt ? {{(FW){1'b0}}, 1'b1} : ({{(FW){1'b0}}, 1'b1} << 29);
+   wire [FW:0]  w_inc = w_rd ? {{(FW){1'b0}}, 1'b1} : ({{(FW){1'b0}}, 1'b1} << 29);
    wire [FW+1:0] w_sum_r = {1'b0, r3_mant} + (w_round_up ? {1'b0, w_inc} : {(FW+2){1'b0}});
    wire 	w_round_carry = w_sum_r[FW+1];
    wire [FW:0]  t_round_mant = w_round_carry ? w_sum_r[FW+1:1] : w_sum_r[FW:0];
    wire [EW:0]  t_round_exp  = w_round_carry ? (r3_exp + 'd1) : r3_exp;
 
    wire 	w_is_zero = (r3_sign & 1'b0) | (t_round_mant == 'd0);   // a-a etc -> +0
-   wire [EW-1:0] INF_E = r3_fmt ? INF_EXP : 11'd255;
+   /* sgl: the single range in double bias (above 1150 overflows) */
+   wire [EW-1:0] INF_E = r3_sgl ? 11'd1151 : r3_fmt ? INF_EXP : 11'd255;
    wire 	w_overflow = (t_round_exp[EW-1:0] >= INF_E) | t_round_exp[EW];
    wire 	w_ovf_inf =
 		(r3_rm == 2'd0) ? 1'b1 :
@@ -270,9 +290,11 @@ module fpu_add(/*AUTOARG*/
 		(r3_rm == 2'd2) ? ~r3_sign :
 		                   r3_sign;
    wire [63:0] 	ovf_inf = r3_fmt ? {r3_sign, 11'h7ff, 52'd0} : {32'd0, r3_sign, 8'hff, 23'd0};
-   wire [63:0] 	ovf_max = r3_fmt ? {r3_sign, 11'h7fe, 52'hfffffffffffff} : {32'd0, r3_sign, 8'hfe, 23'h7fffff};
+   wire [63:0] 	ovf_max = r3_sgl ? {r3_sign, 11'd1150, 23'h7fffff, 29'd0} :
+		r3_fmt ? {r3_sign, 11'h7fe, 52'hfffffffffffff} : {32'd0, r3_sign, 8'hfe, 23'h7fffff};
    wire [63:0] 	ovf_y = w_ovf_inf ? ovf_inf : ovf_max;
-   wire [63:0] 	norm_y = r3_fmt ? {r3_sign, t_round_exp[10:0], t_round_mant[51:0]}
+   wire [63:0] 	norm_y = r3_sgl ? {r3_sign, t_round_exp[10:0], t_round_mant[51:29], 29'd0} :
+		r3_fmt ? {r3_sign, t_round_exp[10:0], t_round_mant[51:0]}
 		              : {32'd0, r3_sign, t_round_exp[7:0], t_round_mant[51:29]};
 
    wire 	w_res_denorm = ~r3_early_valid & r3_exp_le0 & (t_round_mant != 'd0);
@@ -292,16 +314,23 @@ module fpu_add(/*AUTOARG*/
    wire 	w_f_underflow = ~r3_early_valid & w_res_denorm;
    wire [4:0] 	w_fflags = {r3_inv, 1'b0, w_f_overflow, w_f_underflow, w_f_inexact};
 
+   /* FR: an overflow to infinity is larger than the largest finite (the
+    * truncated result); otherwise the round up */
+   wire 	w_fr = ~r3_early_valid & ~w_is_zero & (w_overflow ? w_ovf_inf : w_round_up);
+
    logic [63:0] r4_y;
    logic 	r4_denorm;
    logic [4:0] 	r4_fflags;
+   logic 	r4_fr;
    always_ff @(posedge clk)
      begin
 	r4_y <= w_ftz ? (r3_fmt ? {r3_sign, 63'd0} : {32'd0, r3_sign, 31'd0}) : w_y;
 	r4_denorm <= w_denorm; r4_fflags <= w_fflags;
+	r4_fr <= w_fr;
      end
    assign y = r4_y;
    assign denorm = r4_denorm;
    assign fflags = r4_fflags;
+   assign fr = r4_fr;
 
 endmodule // fpu_add

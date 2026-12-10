@@ -189,15 +189,15 @@
  `define LG_PRF_ENTRIES 7
 `endif
 
-/* FP physical registers: their own size, not the integer PRF's.  SPARC
- * renames the 16 64-bit FP pairs (only the even arch indices, decode_sparc.sv
- * fidx), and allocation is banked by producer (fpu arith -> low half, memory ->
- * high half), so each half must hold all 16 arch pairs plus every in-flight FP
- * destination (at most one per ROB entry): (1 << LG_FP_PRF_ENTRIES) / 2 >=
- * 16 + ROB_ENTRIES.  Sizing it at the integer PRF's 512 cost ~20K LUTs (the
+/* FP physical registers: their own size, not the integer PRF's.  somerset
+ * renames the 32 FPRs, and allocation is banked by producer (fpu arith -> low
+ * half, memory -> high half), so each half must hold all 32 FPRs plus at least
+ * one in-flight destination, or a bank holding every FPR deadlocks its next
+ * producer: (1 << LG_FP_PRF_ENTRIES) / 2 > 32 (in-flight beyond that stalls
+ * allocation).  Sizing it at the integer PRF's 512 cost ~20K LUTs (the
  * register file and its two 512-wide free-list searches). */
 `ifndef LG_FP_PRF_ENTRIES
-`define LG_FP_PRF_ENTRIES 6
+`define LG_FP_PRF_ENTRIES 7
 `endif
 
 /* the flat integer arch register space (interpret.hh arch_reg): 0 = the zero
@@ -290,6 +290,9 @@
 //`define NO_FPU
 /* FP issue queue (in-order, mirrors the int UQ) */
 `define LG_FP_UQ_ENTRIES 3
+
+/* somerset branch queue (exec.sv): b / bc that only read a CR field, in order */
+`define LG_BR_UQ_ENTRIES 2
 
 /* nu_divider worst case = IDLE -> CLZ -> DIVIDE(M_WIDTH) -> PACK -> WAIT: one
  * cycle longer than the old fixed divider (the extra CLZ state), so the writeback

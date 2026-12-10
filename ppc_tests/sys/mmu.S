@@ -284,6 +284,19 @@ user_mmu:
 	bctrl
 	CHECK 3, 0x77, 49
 
+	/* 50-54: lwzux with rB = rD into an unmapped page: DSI, and neither rA
+	 * nor rD is written (the RTL cracks it add-first: core.sv t_upd_pair) */
+	EXPECT 1f
+	LI32 3, 0x30002000
+	LI32 5, 0x1000
+	lwzux 5, 3, 5
+	FAIL 50
+1:	CHECK 27, 0x30003000, 51
+	CHECK 26, 0x40000000, 52
+	CHECK 3, 0x30002000, 53
+	CHECK 5, 0x1000, 54
+	MTMSR MSR_ME | MSR_IR | MSR_DR
+
 	/* tlbie / tlbsync run in supervisor state */
 	LI32 3, 0x30001000
 	tlbie 3

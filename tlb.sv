@@ -37,7 +37,7 @@ module tlb(clk,
    input logic [31:0] va;
    output logic [`PA_WIDTH-1:0] pa;
    output logic hit;
-   output logic [2:0] acc;
+   output logic [5:0] acc;
    output logic [1:0] level;
    output logic c;
    output logic m;
@@ -71,7 +71,7 @@ module tlb(clk,
    logic [N-1:0] r_valid;
    logic [N-1:0] r_c;
    logic [N-1:0] r_m;
-   logic [2:0]	 r_acc[N-1:0];
+   logic [5:0]	 r_acc[N-1:0];
    logic [1:0]	 r_level[N-1:0];
    logic [19:0]	 r_va_tag[N-1:0];   /* VA[31:12]; the level picks how much compares */
    logic [`SRMMU_CTX_BITS-1:0] r_ctx[N-1:0];

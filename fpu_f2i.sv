@@ -6,13 +6,14 @@
 // Out-of-range / NaN / inf -> Invalid (V), the saturated value (SPARC);
 // non-integer source -> Inexact (I).
 
-module fpu_f2i(in, fmt, dst_long, rm, out, fflags);
+module fpu_f2i(in, fmt, dst_long, rm, out, fflags, fr);
    input  logic [63:0] in;
    input  logic        fmt;
    input  logic        dst_long;
    input  logic [1:0]  rm;
    output logic [63:0] out;
    output logic [4:0]  fflags;          // {V,Z,O,U,I}
+   output logic        fr;              // rounded away from zero (FPSCR[FR])
 
    localparam SW = 53 + 64;             // 117
 
@@ -70,5 +71,6 @@ module fpu_f2i(in, fmt, dst_long, rm, out, fflags);
     * overflow the smallest (interpret.cc f2i) */
    assign out    = !w_overflow ? val : (is_nan | !sign) ? lim_pos : lim_neg;
    assign fflags = {w_overflow, 1'b0, 1'b0, 1'b0, ~w_overflow & w_inexact};
+   assign fr     = ~w_overflow & w_round_up;
 
 endmodule // fpu_f2i

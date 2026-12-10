@@ -58,6 +58,7 @@ module uni_divider(clk,
 		   fp_src_b,
 		   fp_rm,
 		   fp_ns,
+		   fp_sgl,
 		   fp_rob_ptr_in,
 		   fp_dst_ptr_in,
 		   fp_wb_slot_used,
@@ -65,6 +66,7 @@ module uni_divider(clk,
 		   fp_complete,
 		   fp_y,
 		   fp_fflags,
+		   fp_fr,
 		   fp_denorm,
 		   fp_rob_ptr_out,
 		   fp_dst_ptr_out
@@ -112,6 +114,7 @@ module uni_divider(clk,
    input logic [63:0]  fp_src_b;
    input logic [1:0]   fp_rm;		/* FCSR.RM (0=RN 1=RZ 2=RP 3=RM) */
    input logic 	       fp_ns;		/* FSR.NS: flush denormals to zero (fp_nan.vh fp_ftz) */
+   input logic 	       fp_sgl;		/* somerset (a .d op): round to single, in single range */
    input logic [`LG_ROB_ENTRIES-1:0] fp_rob_ptr_in;
    input logic [`LG_PRF_ENTRIES-1:0] fp_dst_ptr_in;
    input logic 			     fp_wb_slot_used;
@@ -119,6 +122,7 @@ module uni_divider(clk,
    output logic 		     fp_complete;
    output logic [63:0] 		     fp_y;
    output logic [4:0] 		     fp_fflags;	/* {V,Z,O,U,I} */
+   output logic 		     fp_fr;	/* FPSCR[FR]: rounded up in magnitude */
    output logic 		     fp_denorm;	/* denormal operand/result -> E (trap) */
    output logic [`LG_ROB_ENTRIES-1:0] fp_rob_ptr_out;
    output logic [`LG_PRF_ENTRIES-1:0] fp_dst_ptr_out;
@@ -169,6 +173,7 @@ module uni_divider(clk,
    logic [1:0] 			     r_rm, n_rm;
    logic 			     r_ns, n_ns;
    logic 			     r_fmt, n_fmt;
+   logic 			     r_sgl, n_sgl;
    logic 			     r_fp_sign, n_fp_sign;
    logic signed [EW+2:0] 	     r_ebase, n_ebase;	/* biased result exponent (pre round-carry) */
    logic 			     r_special, n_special;
@@ -382,6 +387,7 @@ module uni_divider(clk,
 	r_rm <= n_rm;
 	r_ns <= n_ns;
 	r_fmt <= n_fmt;
+	r_sgl <= n_sgl;
 	r_fp_sign <= n_fp_sign;
 	r_ebase <= n_ebase;
 	r_special <= n_special;
@@ -417,6 +423,7 @@ module uni_divider(clk,
 	n_rm = r_rm;
 	n_ns = r_ns;
 	n_fmt = r_fmt;
+	n_sgl = r_sgl;
 	n_fp_sign = r_fp_sign;
 	n_ebase = r_ebase;
 	n_special = r_special;
@@ -473,6 +480,7 @@ module uni_divider(clk,
 		    n_rm = fp_rm;
 		    n_ns = fp_ns;
 		    n_fmt = w_fmt_op;
+		    n_sgl = w_fmt_op & fp_sgl;
 		    n_fp_sign = w_sign;
 		    n_special = w_op_early | w_in_denorm;
 		    n_early_y = w_op_early_y;
@@ -606,23 +614,26 @@ module uni_divider(clk,
     * ===================================================================== */
    wire g_s = r_sig[28], r_s = r_sig[27];
    wire s_s = (|r_sig[26:0]) | r_gd | r_rd | r_sd;
-   wire w_g = r_fmt ? r_gd : g_s;
-   wire w_r = r_fmt ? r_rd : r_s;
-   wire w_s = r_fmt ? r_sd : s_s;
-   wire w_lsb = r_fmt ? r_sig[0] : r_sig[29];
+   /* the double rounding position, or the single one (.s, or sgl) */
+   wire w_rdp = r_fmt & ~r_sgl;
+   wire w_g = w_rdp ? r_gd : g_s;
+   wire w_r = w_rdp ? r_rd : r_s;
+   wire w_s = w_rdp ? r_sd : s_s;
+   wire w_lsb = w_rdp ? r_sig[0] : r_sig[29];
    wire w_inexact = w_g | w_r | w_s;
    wire w_round_up =
 	(r_rm == 2'd0) ? (w_g & (w_r | w_s | w_lsb)) :
 	(r_rm == 2'd1) ? 1'b0 :
 	(r_rm == 2'd2) ? (~r_fp_sign & w_inexact) :
 	                 ( r_fp_sign & w_inexact);
-   wire [FW:0]  w_inc = r_fmt ? {{(FW){1'b0}}, 1'b1} : ({{(FW){1'b0}}, 1'b1} << 29);
+   wire [FW:0]  w_inc = w_rdp ? {{(FW){1'b0}}, 1'b1} : ({{(FW){1'b0}}, 1'b1} << 29);
    wire [FW+1:0] w_sum_r = {1'b0, r_sig} + (w_round_up ? {1'b0, w_inc} : {(FW+2){1'b0}});
    wire        w_round_carry = w_sum_r[FW+1];
    wire [FW:0] w_final_sig = w_round_carry ? w_sum_r[FW+1:1] : w_sum_r[FW:0];
 
    wire signed [EW+2:0] w_exp_real = r_ebase + {{(EW+2){1'b0}}, w_round_carry};
-   wire [EW-1:0] INF_E = r_fmt ? 11'd2047 : 11'd255;
+   /* sgl: the single range in double bias (above 1150 overflows) */
+   wire [EW-1:0] INF_E = r_sgl ? 11'd1151 : r_fmt ? 11'd2047 : 11'd255;
    wire        w_arith = ~r_special;
    wire        w_overflow  = w_arith & (w_exp_real >= $signed({3'b0, INF_E}));
    wire        w_underflow = w_arith & (w_exp_real[EW+2] | ~(|w_exp_real));
@@ -633,9 +644,11 @@ module uni_divider(clk,
 	                         r_fp_sign;
    wire [EW-1:0] w_pack_exp = w_exp_real[EW-1:0];
    wire [63:0] ovf_inf = r_fmt ? {r_fp_sign, 11'h7ff, 52'd0} : {32'd0, r_fp_sign, 8'hff, 23'd0};
-   wire [63:0] ovf_max = r_fmt ? {r_fp_sign, 11'h7fe, 52'hfffffffffffff} : {32'd0, r_fp_sign, 8'hfe, 23'h7fffff};
+   wire [63:0] ovf_max = r_sgl ? {r_fp_sign, 11'd1150, 23'h7fffff, 29'd0} :
+	       r_fmt ? {r_fp_sign, 11'h7fe, 52'hfffffffffffff} : {32'd0, r_fp_sign, 8'hfe, 23'h7fffff};
    wire [63:0] ovf_y = w_ovf_inf ? ovf_inf : ovf_max;
-   wire [63:0] norm_y = r_fmt ? {r_fp_sign, w_pack_exp[10:0], w_final_sig[51:0]}
+   wire [63:0] norm_y = r_sgl ? {r_fp_sign, w_pack_exp[10:0], w_final_sig[51:29], 29'd0} :
+	       r_fmt ? {r_fp_sign, w_pack_exp[10:0], w_final_sig[51:0]}
 		              : {32'd0, r_fp_sign, w_pack_exp[7:0], w_final_sig[51:29]};
 
    /* special/early result (NaN/Inf/zero/DZ-inf) bypasses the arithmetic pack;
@@ -644,7 +657,8 @@ module uni_divider(clk,
    /* the unfinished_FPop punt (the same rule in interpret.cc fp_unfinished): any
     * denormal operand, or a nonzero exact result below the smallest normal
     * (tininess before rounding) */
-   wire        w_tiny = w_arith & (r_ebase[EW+2] | ~(|r_ebase));
+   wire        w_tiny = w_arith & (r_ebase[EW+2] | ~(|r_ebase) |
+				   (r_sgl & (r_ebase < $signed({3'b0, 11'd897}))));
    /* FSR.NS: the operands arrive flushed, and a tiny result is a zero of its sign,
     * underflowed and inexact */
    wire        w_ftz = r_ns & w_tiny;
@@ -653,9 +667,14 @@ module uni_divider(clk,
    wire        w_f_inexact = (w_arith & (w_inexact | w_overflow)) | w_ftz;
    wire [4:0]  w_fflags = {r_inv, r_dz, w_arith & w_overflow, (w_arith & w_underflow) | w_ftz, w_f_inexact};
 
+   /* FR: an overflow to infinity is larger than the largest finite (the
+    * truncated result); otherwise the round up */
+   wire        w_fr = w_arith & (w_overflow ? w_ovf_inf : w_round_up);
+
    logic [63:0] r_fp_y;
    logic [4:0] 	r_fp_fflags;
    logic 	r_fp_denorm;
+   logic 	r_fp_fr;
    always_ff@(posedge clk)
      begin
 	if(r_state == FP_ROUND)
@@ -663,9 +682,11 @@ module uni_divider(clk,
 	     r_fp_y <= w_y;
 	     r_fp_fflags <= w_fflags;
 	     r_fp_denorm <= w_denorm;
+	     r_fp_fr <= w_fr;
 	  end
      end // always_ff@ (posedge clk)
    assign fp_y = r_fp_y;
+   assign fp_fr = r_fp_fr;
    /* rsqrt: the square-root pass's flags join the divide's (0 for every other op) */
 `ifdef ENABLE_MIPS4
    assign fp_fflags = r_fp_fflags | r_ph1_flags[4:0];

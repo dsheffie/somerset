@@ -44,13 +44,16 @@ t_fpu:	lfd 1, 0(3)
 1:	CHECK 30, 0x800, 15
 	CHECK 29, t_fpu, 16
 
-	/* 17: with MSR[FP] set the FP load and store run */
+	/* 17: with MSR[FP] set the FP load and store run (not on the RTL
+	 * until it has an FPU: rtl_run.sh builds with NO_FP) */
+#ifndef NO_FP
 	MTMSR MSR_ME | MSR_FP
 	lfd 1, 0(3)
 	stfd 1, 8(3)
 	lwz 4, 12(3)
 	CHECK 4, 0x55667788, 17
 	MTMSR MSR_ME
+#endif
 
 	/* 18-23: rfi into problem state; mftb is allowed there, mfmsr and a
 	 * supervisor SPR are not; the exception clears PR */
