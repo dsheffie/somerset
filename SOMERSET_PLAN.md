@@ -390,11 +390,17 @@ Still to do: the OS co-sim harness's random start points; string ops
 (lswi/stswi, not used by the kernel).
 
 ## FP plan (user, 2026-12-07; not started)
-* FMA: reuse the r9999 MIPS IV madd plumbing somerset still carries (ENABLE_MIPS4:
-  uop fp_srcC / fp_regfile rd4 / scheduler srcC wakeup / exec's 2*FPU_LAT+1 slot
-  reservation / fpu.sv two-pass w_restart), but FUSED: the mul pass hands the
-  unrounded product to a widened add pass that rounds once.  PPC frA*frC + frB:
-  frB rides srcC.  rd2 (mfc1) has no PPC user -> fp_regfile can drop to 4R.
+* FMA (user, 2026-12-09; replaces the two-pass plan): one fused multiply-add
+  pipe, as the 604 (MPR 1994: add/mul 3 cycles, 1/cycle, SP and DP; no slower
+  fmadd).  fadd = a*1.0 + b, fmul = a*c with the addend switched off (not +-0:
+  x*y + -0 gives the wrong zero sign in round-to-minus), fmadd/fmsub/fnmadd/
+  fnmsub = a*c +- b, one rounding.  Every op one latency, 1/cycle; FPU_LAT is
+  whatever timing needs (add pipe flops).  The r9999 two-pass madd (w_restart,
+  the 2*FPU_LAT+1 slot reservation) and fpu_add/fpu_mul go away; fp_srcC and
+  the srcC wakeup stay (PPC frA*frC + frB: frB rides srcC).  rd2 (mfc1) has no
+  PPC user -> fp_regfile can drop to 4R.  Two-pass with an unrounded product
+  was rejected: fmadd at ~2x latency holding the pipe for both passes, and
+  compiled PPC FP code is fmadd-heavy.
 * FP PRF: 32 arch FPRs, banked by producer -> LG_FP_PRF_ENTRIES 7.
 * FPR format: IEEE double, 64 bits (user, 2026-12-09; replaces the earlier
   plan of Hauser's recoded format in the registers).  Denormals in full
@@ -439,6 +445,18 @@ Still to do: the OS co-sim harness's random start points; string ops
   mtfs* restarts only when RN/NI/enables change (libm rewrites the same RN);
   mffs executes at the ROB head without the restart.
 * Exceptions: MSR[FE0,FE1] = 0 (ignore mode) first; enabled traps later.
+
+### FMA status (2026-12-09)
+fpu_fma.sv: fadd, fsub, fmul and fmadd/fmsub/fnmadd/fnmsub (double and
+single) through one fused multiply-add, FPU_LAT 5, 1/cycle.  Exact a*c+b in a
+163-bit window (a, c normalized at unpack; the far-smaller operand folds into a
+sticky bit), full leading-zero normalize, rounding at a variable position so
+tiny results round at denormal precision: denormal operands and results are in
+hardware, no punt.  fpu_add/fpu_mul/fpu_compare are gone.  Validation:
+fma_tb/run.sh (the unit alone vs fp_arith, 40M+ random cases incl. denormal,
+cancellation, overflow), ppc_tests/fma.S in rtl_regress, CFP95 test inputs
+100M insns each under the checker.  Still punting denormals: the divider
+(fdiv, fsqrt, fres) and frsp.  frsqrte is still II.
 
 ### ISS FP status (2026-12-09)
 fp_iss.cc/.hh: pure functions (op, operands, FPSCR) -> (frD, FPSCR, write);

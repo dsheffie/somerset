@@ -129,6 +129,8 @@ localparam logic [2:0] PPC_CLS_MUL  = 3'd2;
 localparam logic [2:0] PPC_CLS_DIV  = 3'd3;
 localparam logic [2:0] PPC_CLS_SQRT = 3'd4;
 localparam logic [2:0] PPC_CLS_UN   = 3'd5;   /* fres, frsp: only the NaN rule */
+localparam logic [2:0] PPC_CLS_FMA  = 3'd6;   /* fmadd, fnmadd: a * b + c */
+localparam logic [2:0] PPC_CLS_FMS  = 3'd7;   /* fmsub, fnmsub: a * b - c */
 localparam logic [63:0] PPC_DNAN = 64'h7ff8000000000000;
 
 function automatic logic ppc_is_nan(input logic [63:0] x);
@@ -153,27 +155,42 @@ function automatic logic ppc_is_zero(input logic [63:0] x);
 endfunction
 
 /* {special, exc (FPF_EXC order), the result}: special = a NaN operand or an
- * invalid operation decided the result (the unit's is ignored) */
+ * invalid operation decided the result (the unit's is ignored).  The
+ * multiply-adds: a = frA, b = frC, c = frB, so the NaN order (frA, frB, frC)
+ * is a, c, b; c is unused by the other classes */
 function automatic logic [76:0] ppc_fp_pre(input logic [2:0] cls, input logic sgl,
-					   input logic [63:0] a, input logic [63:0] b);
-   logic        un;
-   logic        b_nan, any_nan, snan;
+					   input logic [63:0] a, input logic [63:0] b,
+					   input logic [63:0] c);
+   logic        un, fma;
+   logic        b_nan, c_nan, any_nan, snan, imz;
    logic [63:0] nan;
    logic [11:0] exc;
    begin
       un = (cls == PPC_CLS_SQRT) || (cls == PPC_CLS_UN);
+      fma = (cls == PPC_CLS_FMA) || (cls == PPC_CLS_FMS);
       b_nan = !un & ppc_is_nan(b);
-      any_nan = ppc_is_nan(a) | b_nan;
-      snan = ppc_is_snan(a) | (!un & ppc_is_snan(b));
-      nan = (ppc_is_nan(a) ? a : b) | 64'h0008000000000000;
+      c_nan = fma & ppc_is_nan(c);
+      any_nan = ppc_is_nan(a) | b_nan | c_nan;
+      snan = ppc_is_snan(a) | (!un & ppc_is_snan(b)) | (fma & ppc_is_snan(c));
+      nan = (ppc_is_nan(a) ? a : c_nan ? c : b) | 64'h0008000000000000;
+      /* inf * 0 in a multiply-add is invalid even when frB is a NaN */
+      imz = fma & !ppc_is_nan(a) & !ppc_is_nan(b) &
+	    ((ppc_is_inf(a) & ppc_is_zero(b)) | (ppc_is_zero(a) & ppc_is_inf(b)));
       if(sgl)
 	begin
 	   nan[28:0] = 29'd0;   /* a single NaN keeps the top 23 fraction bits */
 	end
-      exc = {4'd0, snan, 7'd0};
+      exc = {4'd0, snan, 3'd0, imz, 3'd0};   /* VXSNAN, VXIMZ */
       if(!any_nan)
 	begin
 	   case(cls)
+	     PPC_CLS_FMA, PPC_CLS_FMS:
+	       begin
+		  /* VXISI: an infinite product meets an infinite addend of the
+		   * other effective sign */
+		  exc[6] = !imz & (ppc_is_inf(a) | ppc_is_inf(b)) & ppc_is_inf(c) &
+			   ((a[63] ^ b[63]) != (c[63] ^ (cls == PPC_CLS_FMS)));
+	       end
 	     PPC_CLS_ADD:
 	       begin
 		  exc[6] = ppc_is_inf(a) & ppc_is_inf(b) & (a[63] != b[63]);   /* VXISI */
@@ -254,8 +271,9 @@ function automatic logic [4:0] ppc_fprf(input logic [63:0] v, input logic sgl);
 endfunction // ppc_fprf
 
 /* an arithmetic op's side table entry from the final result y, the pre-unit
- * decision, and the unit's {V,Z,O,U,I}, FR and denorm (a denormal operand or
- * a tiny result: not modeled yet, so unimpl).  An enabled invalid, zero
+ * decision, and the unit's {V,Z,O,U,I}, FR and denorm (from the divider and
+ * frsp: a denormal operand or a tiny result, not modeled there yet, so unimpl;
+ * fpu_fma handles denormals and never raises it).  An enabled invalid, zero
  * divide, overflow or underflow is unimpl too (the ISS halts on the latter
  * two; the "frD unchanged" rule of the first two is not modeled) */
 function automatic logic [`FPF_W-1:0] ppc_fp_post(input logic [76:0] pre, input logic [63:0] y,
@@ -273,7 +291,7 @@ function automatic logic [`FPF_W-1:0] ppc_fp_post(input logic [76:0] pre, input 
 	end
       else
 	begin
-	   exc = {ff[2], 1'b0, ff[3], ff[0], 8'd0};   /* OX, ZX, XX */
+	   exc = {ff[2], ff[1], ff[3], ff[0], 8'd0};   /* OX, UX, ZX, XX */
 	   fi = ff[0];
 	   f_r = fr;
 	end

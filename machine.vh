@@ -279,7 +279,7 @@
 
 /* FP unit: fixed-latency pipelined add/sub/mul/compare (mirrors mipscore fpu.sv).
  * FP completes on its own ROB port (complete_bundle_2), so no shared wb-bitvec. */
-`define FPU_LAT 4
+`define FPU_LAT 5   /* fpu_fma.sv: fadd, fmul and the multiply-adds */
 `define FP_MAX_LAT `FPU_LAT
 
 /* NO_FPU (off unless defined): a core with no FPU.  PSR.EF is hard-wired 0 (V8: EF

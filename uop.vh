@@ -270,8 +270,14 @@ typedef enum logic [8:0]
    PF_FRSP,     /* round srcA to single (fpu_f2f) */
    PF_FCTIW,    /* imm[0]: toward zero (fctiwz); frD = {0xfff80000, the word} */
    PF_FSEL,     /* srcA >= 0 (not a NaN) ? srcC : srcB */
-   PF_FCMP      /* the CR field fdst (renamed, flags_dst_valid without dst_valid) =
+   PF_FCMP,     /* the CR field fdst (renamed, flags_dst_valid without dst_valid) =
 		 * {LT, GT, EQ, UN}; FPSCR[FPCC] by the side table; imm[0] fcmpo */
+   /* fmadd, fmsub, fnmadd, fnmsub: srcA * srcB +- srcC, one rounding (fpu_fma);
+    * srcA = frA, srcB = frC, srcC = frB.  fnm* negate the rounded result */
+   PF_MADD,
+   PF_MSUB,
+   PF_NMADD,
+   PF_NMSUB
    } opcode_t;
 
 /* P_MFOEA/P_MTOEA register ids (uop.imm[11:0]) */

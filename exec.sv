@@ -2247,11 +2247,7 @@ module exec(clk,
 	.start(r_fp_iss_valid & ~w_iss_is_sc & ~w_iss_is_ds),   /* converts + sign-ops bypass the fpu (single-cycle path); div/sqrt -> d0 */
 	.src_a(w_fp_srcA),
 	.src_b(w_fp_srcB),
-`ifdef ENABLE_MIPS4
-	.src_c(w_fp_srcC),          /* madd fr */
-`else
-	.src_c({`FP_WIDTH{1'b0}}),
-`endif
+	.src_c(w_fp_srcC),          /* the multiply-adds' frB */
 	.src_fcr(8'd0),
 	.rm(w_fsr_rd),   /* FCSR.RM */
 	.ns(w_fsr_ns),
@@ -2437,16 +2433,23 @@ module exec(clk,
 			    (r_fp_iss_uop.op == PF_SUB) ? PPC_CLS_SUB :
 			    (r_fp_iss_uop.op == PF_MUL) ? PPC_CLS_MUL :
 			    (r_fp_iss_uop.op == PF_DIV) ? PPC_CLS_DIV :
-			    (r_fp_iss_uop.op == PF_SQRT) ? PPC_CLS_SQRT : PPC_CLS_UN;
+			    (r_fp_iss_uop.op == PF_SQRT) ? PPC_CLS_SQRT :
+			    ((r_fp_iss_uop.op == PF_MADD) || (r_fp_iss_uop.op == PF_NMADD)) ? PPC_CLS_FMA :
+			    ((r_fp_iss_uop.op == PF_MSUB) || (r_fp_iss_uop.op == PF_NMSUB)) ? PPC_CLS_FMS :
+			    PPC_CLS_UN;
+   wire 	w_iss_fma = (r_fp_iss_uop.op == PF_MADD) || (r_fp_iss_uop.op == PF_MSUB) ||
+			    (r_fp_iss_uop.op == PF_NMADD) || (r_fp_iss_uop.op == PF_NMSUB);
    wire 	w_iss_arith = (r_fp_iss_uop.op == PF_ADD) || (r_fp_iss_uop.op == PF_SUB) ||
-			      (r_fp_iss_uop.op == PF_MUL) || w_iss_is_pds || (r_fp_iss_uop.op == PF_FRSP);
+			      (r_fp_iss_uop.op == PF_MUL) || w_iss_fma || w_iss_is_pds ||
+			      (r_fp_iss_uop.op == PF_FRSP);
    wire [1:0] 	w_iss_kind = w_iss_arith ? PFK_ARITH : (r_fp_iss_uop.op == PF_FCTIW) ? PFK_FCTIW :
 			     (r_fp_iss_uop.op == PF_FCMP) ? PFK_FCMP : PFK_NONE;
    always_ff@(posedge clk)
      begin
 	if(r_fp_iss_valid)
 	  begin
-	     r_fp_pre[r_fp_iss_uop.rob_ptr] <= ppc_fp_pre(w_iss_cls, r_fp_iss_uop.ppc[`PPC_FSGL], w_fp_srcA, w_fp_srcB);
+	     r_fp_pre[r_fp_iss_uop.rob_ptr] <= ppc_fp_pre(w_iss_cls, r_fp_iss_uop.ppc[`PPC_FSGL], w_fp_srcA, w_fp_srcB,
+								      w_fp_srcC);
 	     r_fp_kind[r_fp_iss_uop.rob_ptr] <= w_iss_kind;
 	     r_fp_psgl[r_fp_iss_uop.rob_ptr] <= r_fp_iss_uop.ppc[`PPC_FSGL];
 	     r_fp_prc[r_fp_iss_uop.rob_ptr] <= r_fp_iss_uop.ppc[`PPC_RC] && (w_iss_kind != PFK_NONE);

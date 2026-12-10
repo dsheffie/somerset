@@ -984,6 +984,20 @@ module decode_ppc(
 			   t_dst = w_frd;
 			   t_fp_dst_v = 1'b1;
 			end
+		      5'd28, 5'd29, 5'd30, 5'd31: /* fmsub fmadd fnmsub fnmadd */
+			begin
+			   t_op = (xo5 == 5'd28) ? PF_MSUB : (xo5 == 5'd29) ? PF_MADD :
+				  (xo5 == 5'd30) ? PF_NMSUB : PF_NMADD;
+			   t_fp = 1'b1;
+			   t_srcA = w_fra;
+			   t_fp_srcA_v = 1'b1;
+			   t_srcB = w_frc;
+			   t_fp_srcB_v = 1'b1;
+			   t_srcC = w_frb;
+			   t_fp_srcC_v = 1'b1;
+			   t_dst = w_frd;
+			   t_fp_dst_v = 1'b1;
+			end
 		      5'd22, 5'd24: /* fsqrt, fres (opcode 59 only) */
 			begin
 			   if((xo5 == 5'd22) || (opcd == 6'd59))
