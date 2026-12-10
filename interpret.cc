@@ -14,6 +14,8 @@
 #include "helper.hh"
 #include "globals.hh"
 #include "uart16550.hh"
+#include "mac_board.hh"
+#include "fp_iss.hh"
 
 /* somerset PowerPC user-level ISS (see interpret.hh).  Instruction fields use
  * the PowerPC books' big-endian bit numbering only in comments; the code
@@ -91,6 +93,9 @@ static void halt_unsupported(state_t *s, const char *why, uint32_t addr) {
 
 /* --system: physical accesses above 0xf0000000 go to the board's devices */
 static uint32_t io_ld(state_t *s, uint32_t pa, uint32_t size) {
+  if(s->io_ld_hook) {
+    return s->io_ld_hook(pa, size);
+  }
   if(size == 1 and (pa & ~7u) == UART_PA) {
     return s->uart->read_reg(pa & 7);
   }
@@ -99,7 +104,9 @@ static uint32_t io_ld(state_t *s, uint32_t pa, uint32_t size) {
 }
 static void io_st(state_t *s, uint32_t pa, uint32_t size, uint32_t v) {
   if(size == 1 and (pa & ~7u) == UART_PA) {
-    s->uart->write_reg(pa & 7, static_cast<uint8_t>(v));
+    if(not s->io_ld_hook) {
+      s->uart->write_reg(pa & 7, static_cast<uint8_t>(v));
+    }
     return;
   }
   if(size == 4 and pa == SIMCTL_PA) {
@@ -114,6 +121,13 @@ static inline bool is_io(state_t *s, uint32_t pa) {
 }
 template <typename T>
 static T phys_ld(state_t *s, uint32_t pa) {
+  if(s->mac and pa >= s->mac->ram_size) {
+    if(pa >= 0xff000000u) {
+      /* the ROM, seen four times */
+      return be(s->mem.get<T>(0xffc00000u | (pa & 0x3fffffu)));
+    }
+    return static_cast<T>(s->mac->ld(pa, sizeof(T)));
+  }
   if(is_io(s, pa)) {
     return static_cast<T>(io_ld(s, pa, sizeof(T)));
   }
@@ -121,6 +135,16 @@ static T phys_ld(state_t *s, uint32_t pa) {
 }
 template <typename T>
 static void phys_st(state_t *s, uint32_t pa, T v) {
+  if(((pa ^ s->watch_pa) & ~3u) == 0 or (((pa + sizeof(T) - 1) ^ s->watch_pa) & ~3u) == 0) {
+    std::cerr << std::hex << "WATCH st pa " << pa << " size " << sizeof(T) << " val "
+	      << static_cast<uint64_t>(v) << " pc " << s->pc << std::dec << " icnt " << s->icnt << "\n";
+  }
+  if(s->mac and pa >= s->mac->ram_size) {
+    if(pa < 0xff000000u) {
+      s->mac->st(pa, sizeof(T), static_cast<uint64_t>(v));
+    }
+    return;   /* a ROM store is dropped */
+  }
   if(is_io(s, pa)) {
     io_st(s, pa, sizeof(T), static_cast<uint32_t>(v));
     return;
@@ -259,12 +283,40 @@ static void st_mem(state_t *s, uint32_t ea, T v) {
   }
 }
 
+/* the timebase: --mac's from the time, else one tick per call of execPPC */
+static uint64_t tb_now(state_t *s) {
+  return s->mac ? s->mac->tb_read() : s->tb;
+}
+
 uint32_t get_insn_word(state_t *s) {
   try {
     return phys_ld<uint32_t>(s, xlate(s, s->pc, acc_t::fetch));
   }
   catch(ppc_exc_t &) {
     return 0;
+  }
+}
+
+/* --dumpva: a data address's translation and word, as a load would see them */
+void debug_va(state_t *s, uint32_t va) {
+  try {
+    const uint32_t pa = xlate(s, va, acc_t::load);
+    std::cerr << std::hex << "va " << va << " -> pa " << pa << " = " << phys_ld<uint32_t>(s, pa) << std::dec << "\n";
+  }
+  catch(ppc_exc_t &) {
+    std::cerr << std::hex << "va " << va << " faults" << std::dec << "\n";
+  }
+}
+
+/* the instruction at pc, if its fetch would not fault (an ISI is not an
+ * instruction started, for --bintrace) */
+bool fetch_insn_word(state_t *s, uint32_t &inst) {
+  try {
+    inst = phys_ld<uint32_t>(s, xlate(s, s->pc, acc_t::fetch));
+    return true;
+  }
+  catch(ppc_exc_t &) {
+    return false;
   }
 }
 
@@ -331,7 +383,18 @@ static bool oea_spr(state_t *s, uint32_t spr, bool mt, uint32_t rd) {
     {
     case 18:  reg = &s->dsisr; break;
     case 19:  reg = &s->dar; break;
-    case 22:  reg = &s->dec; break;
+    case 22:
+      if(s->mac) {   /* --mac: from the time */
+	if(mt) {
+	  s->mac->dec_write(v);
+	}
+	else {
+	  s->gpr(rd) = s->mac->dec_read();
+	}
+	return true;
+      }
+      reg = &s->dec;
+      break;
     case 25:  reg = &s->sdr1; break;
     case 26:  reg = &s->srr0; break;
     case 27:  reg = &s->srr1; break;
@@ -343,11 +406,20 @@ static bool oea_spr(state_t *s, uint32_t spr, bool mt, uint32_t rd) {
       if(mt) {
 	throw ppc_exc_t{0x700, PX_ILLEGAL};
       }
-      s->gpr(rd) = static_cast<uint32_t>((spr == 268) ? s->tb : (s->tb >> 32));
+      s->gpr(rd) = static_cast<uint32_t>((spr == 268) ? tb_now(s) : (tb_now(s) >> 32));
       return true;
     case 284: case 285:   /* TBL/TBU: write only */
       if(not mt) {
 	throw ppc_exc_t{0x700, PX_ILLEGAL};
+      }
+      if(s->mac) {
+	if(spr == 284) {
+	  s->mac->tb_write(~0xffffffffull, v);
+	}
+	else {
+	  s->mac->tb_write(0xffffffffull, static_cast<uint64_t>(v) << 32);
+	}
+	return true;
       }
       s->tb = (spr == 284) ? ((s->tb & ~0xffffffffull) | v) :
 	((s->tb & 0xffffffffull) | (static_cast<uint64_t>(v) << 32));
@@ -1015,23 +1087,14 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
       switch(xo)
 	{
 	case 535: case 567: {   /* lfsx lfsux */
-	  const uint32_t w = ld_mem<uint32_t>(s, ea);
-	  float fv;
-	  memcpy(&fv, &w, 4);
-	  const double dv = fv;
-	  memcpy(&s->f[rd], &dv, 8);
+	  s->f[rd] = fp_single_to_double(ld_mem<uint32_t>(s, ea));
 	  break;
 	}
 	case 599: case 631:     /* lfdx lfdux */
 	  s->f[rd] = ld_mem<uint64_t>(s, ea);
 	  break;
 	case 663: case 695: {   /* stfsx stfsux */
-	  double dv;
-	  memcpy(&dv, &s->f[rd], 8);
-	  const float fv = static_cast<float>(dv);
-	  uint32_t w;
-	  memcpy(&w, &fv, 4);
-	  st_mem<uint32_t>(s, ea, w);
+	  st_mem<uint32_t>(s, ea, fp_double_to_single(s->f[rd]));
 	  break;
 	}
 	case 727: case 759:     /* stfdx stfdux */
@@ -1053,7 +1116,10 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
        * still translate: dcbst, dcbf and icbi fault as loads, dcbi as a
        * store; dcbt and dcbtst never fault */
     case 54: case 86: case 982:   /* dcbst dcbf icbi */
-      if(s->oea) {
+      /* --mac: DingusPPC's are no-ops that never translate; match it so the
+       * trace diff stays in lockstep (a real 604 would DSI on an unmapped
+       * page) */
+      if(s->oea and not s->mac) {
 	(void)xlate(s, a0 + vb, acc_t::load);
       }
       return true;
@@ -1095,7 +1161,7 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
 	  if(tbr != 268 and tbr != 269) {
 	    return false;
 	  }
-	  s->gpr(rd) = static_cast<uint32_t>((tbr == 268) ? s->tb : (s->tb >> 32));
+	  s->gpr(rd) = static_cast<uint32_t>((tbr == 268) ? tb_now(s) : (tb_now(s) >> 32));
 	  break;
 	}
 	default: break;
@@ -1203,6 +1269,150 @@ static bool is_fp_insn(uint32_t insn) {
       }
   }
   return false;
+}
+
+/* FP arithmetic, compares, conversions and FPSCR moves (opcodes 59 and 63);
+ * the IEEE and FPSCR rules are in fp_iss.cc.  Rc = 1 copies FPSCR[FX FEX VX OX]
+ * to CR1. */
+static bool exec_fp(state_t *s, uint32_t insn) {
+  const uint32_t opcd = insn >> 26;
+  const uint32_t rd = (insn >> 21) & 31, ra = (insn >> 16) & 31;
+  const uint32_t rb = (insn >> 11) & 31, rc = (insn >> 6) & 31;
+  const uint32_t xo5 = (insn >> 1) & 31, xo10 = (insn >> 1) & 0x3ff;
+  const bool single = (opcd == 59);
+  bool arith = true;
+  fp_op_t op = fp_op_t::add;
+  switch(xo5)
+    {
+    case 18: op = fp_op_t::div; break;
+    case 20: op = fp_op_t::sub; break;
+    case 21: op = fp_op_t::add; break;
+    case 22: op = fp_op_t::sqrt; break;
+    case 24: op = fp_op_t::fres; arith = single; break;
+    case 25: op = fp_op_t::mul; break;
+    case 26: op = fp_op_t::frsqrte; arith = not single; break;
+    case 28: op = fp_op_t::msub; break;
+    case 29: op = fp_op_t::madd; break;
+    case 30: op = fp_op_t::nmsub; break;
+    case 31: op = fp_op_t::nmadd; break;
+    default: arith = false; break;
+    }
+
+  if(arith) {
+    const fp_out_t o = fp_arith(op, single, s->f[ra], s->f[rb], s->f[rc], s->fpscr);
+    if(o.unimpl) {
+      halt_error(s, "FP overflow/underflow with OE/UE enabled (scaled result not modeled)", insn);
+      return true;
+    }
+    if(o.write) {
+      s->f[rd] = o.v;
+    }
+    s->fpscr = o.fpscr;
+  }
+  else if(single) {
+    return false;
+  }
+  else if(xo5 == 23) {   /* fsel: no FPSCR change; a NaN frA picks frB */
+    const uint64_t fa = s->f[ra];
+    const bool nan = ((fa >> 52) & 0x7ff) == 0x7ff and (fa & ((1ull << 52) - 1)) != 0;
+    const bool ge0 = not nan and (not (fa >> 63) or (fa << 1) == 0);
+    s->f[rd] = ge0 ? s->f[rc] : s->f[rb];
+  }
+  else {
+    switch(xo10)
+      {
+      case 0:      /* fcmpu */
+      case 32:     /* fcmpo */
+	set_crf(s, rd >> 2, fp_fcmp(s->f[ra], s->f[rb], xo10 == 32, &s->fpscr));
+	return true;   /* no Rc */
+      case 12: {   /* frsp */
+	const fp_out_t o = fp_arith(fp_op_t::frsp, true, 0, s->f[rb], 0, s->fpscr);
+	if(o.unimpl) {
+	  halt_error(s, "FP overflow/underflow with OE/UE enabled (scaled result not modeled)", insn);
+	  return true;
+	}
+	if(o.write) {
+	  s->f[rd] = o.v;
+	}
+	s->fpscr = o.fpscr;
+	break;
+      }
+      case 14:     /* fctiw */
+      case 15: {   /* fctiwz */
+	const fp_out_t o = fp_fctiw(s->f[rb], xo10 == 15, s->fpscr);
+	if(o.write) {
+	  s->f[rd] = o.v;
+	}
+	s->fpscr = o.fpscr;
+	break;
+      }
+      case 40:     /* fneg */
+	s->f[rd] = s->f[rb] ^ (1ull << 63);
+	break;
+      case 72:     /* fmr */
+	s->f[rd] = s->f[rb];
+	break;
+      case 136:    /* fnabs */
+	s->f[rd] = s->f[rb] | (1ull << 63);
+	break;
+      case 264:    /* fabs */
+	s->f[rd] = s->f[rb] & ~(1ull << 63);
+	break;
+      case 64: {   /* mcrfs: copy a field to the CR, clear its exception bits */
+	const uint32_t sh = 28 - 4 * (ra >> 2);
+	set_crf(s, rd >> 2, (s->fpscr >> sh) & 0xf);
+	s->fpscr = fpscr_summary(s->fpscr & ~((0xfu << sh) & (FPSCR_EXC_ALL | FPSCR_FX)));
+	return true;   /* no Rc */
+      }
+      case 583:    /* mffs */
+	s->f[rd] = FPR_UNDEF_HI | s->fpscr;
+	break;
+      case 711: {  /* mtfsf: FM fields from frB's low word; FEX and VX are computed */
+	const uint32_t fm = (insn >> 17) & 0xff;
+	uint32_t m = 0;
+	for(uint32_t i = 0; i < 8; i++) {
+	  if(fm & (0x80u >> i)) {
+	    m |= 0xf0000000u >> (4 * i);
+	  }
+	}
+	s->fpscr = fpscr_summary(((s->fpscr & ~m) | (static_cast<uint32_t>(s->f[rb]) & m)) & ~FPSCR_RSVD);
+	break;
+      }
+      case 134: {  /* mtfsfi */
+	const uint32_t sh = 28 - 4 * (rd >> 2);
+	const uint32_t imm = (insn >> 12) & 0xf;
+	s->fpscr = fpscr_summary(((s->fpscr & ~(0xfu << sh)) | (imm << sh)) & ~FPSCR_RSVD);
+	break;
+      }
+      case 38:     /* mtfsb1: FEX and VX can't be set; an exception bit 0 -> 1 sets FX */
+      case 70: {   /* mtfsb0 */
+	const uint32_t m = FPSCR_BIT(rd);
+	if(rd != 1 and rd != 2 and rd != 20) {
+	  if(xo10 == 38) {
+	    if((m & FPSCR_EXC_ALL) and not (s->fpscr & m)) {
+	      s->fpscr |= FPSCR_FX;
+	    }
+	    s->fpscr |= m;
+	  }
+	  else {
+	    s->fpscr &= ~m;
+	  }
+	}
+	s->fpscr = fpscr_summary(s->fpscr);
+	break;
+      }
+      default:
+	return false;
+      }
+  }
+  if(s->oea and (s->msr & (MSR_FE0 | MSR_FE1)) and (s->fpscr & FPSCR_FEX)) {
+    halt_error(s, "enabled FP exception (FE0/FE1 set): program interrupt not modeled", insn);
+    return true;
+  }
+  if(insn & 1) {
+    set_crf(s, 1, s->fpscr >> 28);
+  }
+  return true;
 }
 
 static void exec_one(state_t *s) {
@@ -1382,6 +1592,9 @@ static void exec_one(state_t *s) {
       break;
     }
 
+    case 59: case 63:
+      ok = exec_fp(s, insn);
+      break;
       /* FP loads/stores, D-form */
     case 48: case 49: case 50: case 51:
     case 52: case 53: case 54: case 55: {
@@ -1394,23 +1607,14 @@ static void exec_one(state_t *s) {
       switch(opcd & ~1u)
 	{
 	case 48: {   /* lfs */
-	  const uint32_t w = ld_mem<uint32_t>(s, ea);
-	  float fv;
-	  memcpy(&fv, &w, 4);
-	  const double dv = fv;
-	  memcpy(&s->f[rd], &dv, 8);
+	  s->f[rd] = fp_single_to_double(ld_mem<uint32_t>(s, ea));
 	  break;
 	}
 	case 50:     /* lfd */
 	  s->f[rd] = ld_mem<uint64_t>(s, ea);
 	  break;
 	case 52: {   /* stfs */
-	  double dv;
-	  memcpy(&dv, &s->f[rd], 8);
-	  const float fv = static_cast<float>(dv);
-	  uint32_t w;
-	  memcpy(&w, &fv, 4);
-	  st_mem<uint32_t>(s, ea, w);
+	  st_mem<uint32_t>(s, ea, fp_double_to_single(s->f[rd]));
 	  break;
 	}
 	case 54:     /* stfd */
@@ -1447,13 +1651,29 @@ static void exec_one(state_t *s) {
  * 1, held until MSR[EE], and cleared when taken.  An exception does not count
  * as an instruction: SRR0 = the faulting instruction, or the next one for sc
  * (and for an interrupt, the one not yet executed). */
-void execPPC(state_t *s) {
-  s->tb++;
-  const uint32_t odec = s->dec--;
-  if(not (odec >> 31) and (s->dec >> 31)) {
-    s->dec_pending = true;
+/* execPPC's next step takes an interrupt instead of an instruction */
+bool irq_next(const state_t *s) {
+  if(not s->oea or not (s->msr & MSR_EE)) {
+    return false;
   }
-  if(s->oea and s->dec_pending and (s->msr & MSR_EE)) {
+  return s->ext_int or (s->dec_pending and (not s->irq_ext or s->take_irq));
+}
+
+void execPPC(state_t *s) {
+  s->sync_exc = false;
+  /* --mac: the board keeps the time (mac_board_t::after_insn) */
+  if(not s->mac) {
+    s->tb++;
+    const uint32_t odec = s->dec--;
+    if(not (odec >> 31) and (s->dec >> 31)) {
+      s->dec_pending = true;
+    }
+  }
+  if(s->oea and s->ext_int and (s->msr & MSR_EE)) {
+    take_exc(s, 0x500, s->pc, 0);
+    return;
+  }
+  if(s->oea and s->dec_pending and (s->msr & MSR_EE) and (not s->irq_ext or s->take_irq)) {
     s->dec_pending = false;
     take_exc(s, 0x900, s->pc, 0);
     return;
@@ -1469,6 +1689,7 @@ void execPPC(state_t *s) {
       halt_error(s, "exception without --system", get_insn_word(s));
       return;
     }
+    s->sync_exc = true;
     take_exc(s, e.vec, (e.vec == 0xc00) ? (s->pc + 4) : s->pc, e.cause);
   }
 }

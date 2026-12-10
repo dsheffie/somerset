@@ -1,0 +1,403 @@
+#ifndef __MAC_BOARD_HH__
+#define __MAC_BOARD_HH__
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+#include <deque>
+
+class state_t;
+class mac_board_t;
+class mac_dma_dev_t;
+class scsi_bus_t;
+class scsi_disk_t;
+class sc53c94_t;
+class mesh_t;
+class mac_swim3_t;
+class mac_escc_t;
+
+/* ppc_iss --mac: an Old World Power Macintosh 8600 (the TNT family: Hammerhead
+ * memory controller, Bandit PCI, Grand Central I/O, Chaos/control video) booting
+ * Apple's own ROM.  Devices are brought up one by one as the ROM touches them,
+ * against DingusPPC's pm8600 as the reference (an instruction trace diff).
+ *
+ * Physical map (Hammerhead):
+ *   0 .. ram_size-1         RAM
+ *   0xff000000..0xffffffff  the 4MB ROM, seen four times (0xffc00000 is the copy
+ *                           the reset vector runs from)
+ *   0xf8000000..0xf80004ff  Hammerhead's registers
+ *   0xf3000000..0xf301ffff  Grand Central (so far: the VIA and Cuda)
+ *   anything else           unmapped: loads read all ones, stores are dropped
+ *                           (as DingusPPC); each new one is logged
+ *
+ * Time is DingusPPC's deterministic time: 16 ns per instruction, so the trace
+ * diff holds through polling loops.  The timebase runs at 12.5 MHz from it.
+ * Device timers fire between instructions exactly when DingusPPC's would
+ * (mac_board_t::after_insn). */
+
+/* a device timer (DingusPPC's TimerInfo) */
+struct mac_timer_t {
+  uint64_t timeout = 0;
+  uint64_t interval = 0;   /* 0: one-shot */
+  bool active = false;
+  std::function<void()> cb;
+};
+
+/* the VIA (a 6522 cell in Grand Central) and Cuda, the 68HC05 behind its shift
+ * register: ADB, PRAM, the real-time clock, power.  The VIA's timers count at
+ * 783.36 kHz */
+class mac_cuda_t {
+public:
+  explicit mac_cuda_t(mac_board_t *b) : board(b) {}
+  uint8_t read(int reg);
+  void write(int reg, uint8_t v);
+  void autopoll();   /* the 11ms host event poll's post handler */
+  /* host input (iss --input): the mouse is steered to an absolute screen
+   * point by relative moves, closed loop on the guest's RawMouse low-memory
+   * global (0x82c, {v, h}); keys are ADB key codes, bit 7 = released */
+  void mouse_target(int x, int y);
+  bool mouse_at_target();
+  void mouse_button(bool down);
+  void key_event(uint8_t code, bool up);
+  void mouse_pos(int &x, int &y);
+
+private:
+  mac_board_t *board;
+  /* VIA */
+  uint8_t portb = 0, porta = 0, ddrb = 0, ddra = 0, sr = 0, acr = 0, pcr = 0;
+  uint8_t ifr = 0, ier = 0;
+  uint8_t t1ll = 0xff, t1lh = 0xff, t2ll = 0;
+  uint16_t t1_counter = 0xffff, t2_counter = 0xffff;
+  uint64_t t1_start = 0, t2_start = 0;
+  mac_timer_t t1_timer, t2_timer, sr_timer, treq_timer;
+  uint16_t counter_val(uint16_t last, uint64_t start);
+  void activate_t1(uint64_t start);
+  void activate_t2(uint64_t start);
+  void check_t2();
+  void set_ifr(uint8_t bits);
+  void update_irq();
+  void schedule_sr_int(uint64_t delay_ns);
+
+  /* Cuda */
+  bool old_tip = true, old_byteack = true, treq = true;
+  bool sync_state = false;
+  uint8_t in_buf[259] = {0};
+  int in_count = 0;
+  uint8_t out_buf[16] = {0};
+  int out_count = 0, out_pos = 0;
+  bool open_ended = false;
+  enum class out_t { null, buf, pram, i2c };
+  out_t out_handler = out_t::null, next_out_handler = out_t::null;
+  uint8_t pram[256] = {0};
+  uint32_t cur_pram_addr = 0;
+  bool autopoll_enabled = false;
+  uint8_t poll_rate = 11;
+  uint16_t device_mask = 0;
+  uint8_t one_sec_mode = 0;
+  bool one_sec_first_pkt = true, one_sec_missed = false;
+  uint32_t last_time = 0, time_offset = 0;
+  bool file_server = false, power_messages = false, mono_stable = false;
+  uint8_t tickle = 0;
+  /* the ADB bus: a mouse (300 dpi, 3 buttons), then an extended keyboard.
+   * Without --input neither ever has data and autopoll stays quiet, as
+   * DingusPPC --deterministic */
+  struct adb_dev_t {
+    bool kbd;
+    uint8_t addr, handler, exc, srq;
+  };
+  adb_dev_t adb[2] = {{false, 3, 1, 1, 1}, {true, 2, 2, 1, 0}};
+  uint8_t kbd_led = 7;
+  uint8_t adb_out[8] = {0};
+  int adb_out_count = 0;
+  bool mouse_steer = false, mouse_changed = false;
+  int mouse_tx = 0, mouse_ty = 0;
+  uint8_t mouse_buttons = 0;
+  std::deque<uint8_t> kbd_events;
+  bool mouse_reg0(const adb_dev_t &d);
+  bool kbd_reg0(adb_dev_t &d);
+  uint8_t adb_command(const uint8_t *in, int n);
+  bool adb_talk(adb_dev_t &d, uint8_t reg);
+  void adb_listen(adb_dev_t &d, uint8_t reg, const uint8_t *in, int n);
+  /* the I2C bus behind Cuda: the Athens clock generator (0x28, Control's) and
+   * the SAA7187 video encoder (0x44, Sixty6's) */
+public:
+  uint8_t athens_regs[8] = {0, 2, 2, 0x62, 0, 0, 0, 0};   /* Control's dot clock reads them */
+private:
+  uint8_t saa_regs[0x80] = {0};
+  uint8_t i2c_reg = 0, i2c_cur = 0;
+  int i2c_pos = 0;
+  bool i2c_start(uint8_t dev);
+  bool i2c_send(uint8_t dev, uint8_t v);
+  uint8_t i2c_receive(uint8_t dev);
+  void i2c_simple(uint8_t dev, const uint8_t *buf, int n);
+  void i2c_comb(uint8_t dev, uint8_t sub, uint8_t dev1, const uint8_t *buf, int n);
+  void handshake(uint8_t new_state);
+  void out_byte();
+  void response_header(uint8_t type, uint8_t flag);
+  void error_response(uint8_t err);
+  void append(uint8_t v) {
+    out_buf[out_count++] = v;
+  }
+  void disable_async();
+  void process_packet();
+  void pseudo_command();
+  uint32_t real_time();
+};
+
+/* a config register's byte lanes for a load (DingusPPC's pci_conv_rd_data) */
+uint32_t pci_conv_rd(uint32_t v, uint32_t size, uint32_t off);
+
+/* a PCI device's type 0 configuration header (DingusPPC's PCIBase/PCIDevice):
+ * IDs, command/status, BARs (a write of all ones sizes, another value maps;
+ * on_bar is told of the latter) */
+struct mac_pci_dev_t {
+  uint16_t vendor = 0x106b, device = 0;
+  uint32_t class_rev = 0;
+  uint16_t command = 0, status = 0;
+  uint16_t command_cfg = 0xffff - (1 << 3) - (1 << 7);
+  uint8_t cache_ln = 0, lat_timer = 0, irq_line = 0;
+  uint32_t bars_cfg[6] = {0};
+  uint32_t bars[6] = {0};
+  /* Bandit's own: the bridge registers above 64 */
+  bool bandit = false;
+  uint32_t addr_mask = 0, mode_ctrl = 0, rd_hold_off = 0;
+  std::function<void(int)> on_bar;
+  uint32_t cfg_read(uint32_t reg);
+  void cfg_write(uint32_t reg, uint32_t v);
+};
+
+/* a DBDMA channel (DingusPPC's DMAChannel, ported as is): the registers, the
+ * command interpreter.  No device on the other end yet: an OUTPUT command's
+ * data waits for pull() (the sound drain), an INPUT's for nothing */
+class mac_dbdma_t {
+public:
+  mac_dbdma_t(mac_board_t *b, uint32_t irq_bit) : board(b), irq_bit(irq_bit) {}
+  std::function<void()> start_cb, stop_cb;
+  uint32_t reg_read(uint32_t off, uint32_t size);
+  void reg_write(uint32_t off, uint32_t size, uint32_t v);
+  bool is_active() const {
+    return (ch_stat & 0x0800u) == 0 and (ch_stat & 0x0400u) != 0;
+  }
+  /* takes up to len bytes of an OUTPUT command's data; false: none left */
+  bool pull(uint32_t len);
+  /* the device on the other end (DingusPPC's DmaDevice), if any */
+  mac_dma_dev_t *dev = nullptr;
+  bool dma_is_ready() const {
+    return is_active() and xfer_dir != 0 and cur_cmd < 6;
+  }
+  void xfer_retry();
+  void set_stat(uint8_t v) {
+    ch_stat = static_cast<uint16_t>((ch_stat & 0xff00u) | v);
+  }
+
+private:
+  mac_board_t *board;
+  uint32_t irq_bit;
+  uint16_t ch_stat = 0;
+  uint32_t cmd_ptr = 0, int_select = 0, branch_select = 0, wait_select = 0;
+  /* the command in progress */
+  uint32_t cur_addr = 0;   /* its descriptor */
+  bool cur_writable = false;
+  uint8_t cur_cmd = 0;
+  bool cmd_in_progress = false;
+  uint32_t queue_addr = 0, queue_len = 0;
+  uint16_t res_count = 0;
+  int xfer_dir = 0;   /* 1: to the device, 2: from it */
+  bool is_paused = false;
+  mac_timer_t interrupt_timer;
+  void xfer_from_device();
+  void xfer_to_device();
+  void interpret_cmd();
+  void interpret_until_blocked();
+  void update_cmd();
+  void finish_cmd();
+  void xfer_quad(bool store);
+  void update_irq(uint8_t cmd_bits);
+  void start();
+};
+
+class mac_board_t {
+public:
+  static const uint32_t RESET_PC = 0xfff00100u;
+  uint32_t ram_size = 64u << 20;
+
+  explicit mac_board_t(state_t *s);
+  ~mac_board_t();
+  /* loads the ROM image into the guest's memory at 0xffc00000 */
+  bool load_rom(const std::string &path);
+  /* a physical access outside RAM and ROM */
+  uint64_t ld(uint32_t pa, uint32_t size);
+  void st(uint32_t pa, uint32_t size, uint64_t v);
+  void report() const;
+  bool fb_dump(const char *path) const;   /* mac_control.cc */
+  /* a CD-ROM image on the external bus, SCSI ID 3 */
+  bool attach_cdrom(const std::string &path);
+  bool attach_hd(const std::string &path);
+
+  /* after each execPPC: run the device events due (DingusPPC's
+   * ppc_exec_inner / process_events).  insn = an instruction completed;
+   * sync_exc = it took a synchronous exception instead */
+  void after_insn(bool insn, bool sync_exc);
+  /* --input: a script of host input, run between instructions (mac_board.cc,
+   * input_step).  input_wake is the instruction count of the next step */
+  bool input_open(const std::string &path);
+  void input_step();
+  uint64_t input_wake = ~0ull;
+
+  /* the timebase and the decrementer (DingusPPC's calc_tbr_value etc) */
+  uint64_t tb_read();
+  void tb_write(uint64_t mask, uint64_t v);
+  uint32_t dec_read();
+  void dec_write(uint32_t v);
+
+  /* guest physical memory for DMA (RAM, the ROM and its mirrors) */
+  uint8_t dma_rd8(uint32_t a);
+  void dma_wr8(uint32_t a, uint8_t v);
+  bool dma_writable(uint32_t a) const {
+    return a < ram_size;
+  }
+  /* Grand Central's interrupt inputs (DingusPPC's ack_int_common) */
+  void gc_irq(uint32_t bit, bool level);
+
+  /* the timers */
+  uint64_t now() const;
+  void add_timer(mac_timer_t &t, uint64_t timeout, uint64_t interval, std::function<void()> cb);
+  void add_oneshot(mac_timer_t &t, uint64_t delay, std::function<void()> cb) {
+    add_timer(t, now() + delay, 0, cb);
+  }
+  void cancel_timer(mac_timer_t &t);
+
+private:
+  state_t *s;
+  mac_cuda_t *cuda;
+  FILE *input_fp = nullptr;
+  std::deque<std::string> input_pending;   /* click/dclick expansions */
+  bool input_moving = false;
+  uint64_t input_move_deadline = 0;
+
+  /* the event scheduler */
+  std::vector<mac_timer_t *> queue;
+  bool cb_active = false;
+  bool exec_timer = false;
+  uint64_t max_cycles = 0;
+  mac_timer_t event_timer;   /* the 11ms host event poll */
+  mac_timer_t *top() const;
+  uint64_t process_timers();
+  uint64_t process_events();
+
+  /* TB / DEC */
+  uint64_t tb_wr_value = 0, tb_wr_ts = 0;
+  uint32_t dec_wr_value = 0, dec_spr = 0xffffffffu;
+  uint64_t dec_wr_ts = 0;
+  mac_timer_t dec_timer;
+  void update_dec(bool stamp, uint32_t oldv, uint32_t newv);
+  void dec_fire();
+
+  /* Hammerhead */
+  uint8_t hh_arb_config = 0;
+  uint16_t hh_bank_base[26] = {0};
+  uint64_t hh_ld(uint32_t off, uint32_t size);
+  void hh_st(uint32_t off, uint32_t size, uint64_t v);
+
+  /* a Bandit-style host bridge (DingusPPC's BanditHost): CONFIG_ADDR /
+   * CONFIG_DATA in a 16MB window.  Bandit (PCI bus 1, 0xf2000000) has itself
+   * (device 11) and Grand Central (16); Chaos (the video bus, 0xf0000000)
+   * has Control (11) */
+  struct pci_host_t {
+    uint32_t base;
+    uint32_t config_addr = 0;
+    mac_pci_dev_t *dev[32] = {nullptr};
+  };
+  pci_host_t bandit{0xf2000000u}, chaos{0xf0000000u};
+  uint32_t gc_base = 0;   /* Grand Central's BAR 0: 0 until the ROM maps it */
+  uint8_t s66_clut[256][3] = {{0}};
+  mac_pci_dev_t bandit_dev, gc_dev, control_dev;
+  /* Control (mac_control.cc, DingusPPC's ControlVideo): 4MB of VRAM in both
+   * banks, an AppleVision 1710 (sense 6 / 0x2b), the RaDACal DAC on IOBus 1 */
+  uint8_t *ctl_vram = nullptr;
+  uint32_t ctl_io_base = 0, ctl_regs_base = 0, ctl_vram_base = 0;
+  uint32_t ctl_swatch_ctrl = 0, ctl_clock_divider = 0, ctl_row_words = 0, ctl_fb_base = 0;
+  bool ctl_display_enabled = false;
+  uint16_t ctl_swatch[16] = {0};
+  uint16_t ctl_cnt_tst = 0;
+  int ctl_strobe = 0;
+  uint8_t ctl_cur_mon_id = 0, ctl_mon_sense = 0;
+  uint16_t ctl_enables = 0;
+  uint8_t ctl_int_enable = 0, ctl_int_status = 0;
+  mac_timer_t ctl_refresh_timer, ctl_vbl_end_timer;
+  uint32_t ctl_palette[256] = {0};
+  uint8_t dac_addr = 0, dac_cr = 0, dac_dbl_buf_cr = 0, dac_tst_cr = 0, dac_pll_cr = 0;
+  uint8_t dac_comp = 0, dac_clut_color[3] = {0};
+  uint8_t dac_clk_m[2] = {0}, dac_clk_pn[2] = {0};
+  uint16_t dac_cursor_xpos = 0;
+  uint32_t dac_cursor_clut[8] = {0};
+  void ctl_bar(int n);
+  uint32_t ctl_ld(uint32_t pa, uint32_t size);
+  void ctl_st(uint32_t pa, uint32_t size, uint32_t v);
+  uint32_t ctl_vram_ld(uint32_t off, uint32_t size);
+  void ctl_vram_st(uint32_t off, uint32_t size, uint32_t v);
+  void ctl_enable_display();
+  void ctl_stop_refresh();
+  void ctl_vbl(bool level);
+  /* the mode as enable_display last set it, for fb_dump */
+  int ctl_width = 0, ctl_height = 0, ctl_pitch = 0, ctl_depth = 0;
+  uint16_t dac_ld(uint32_t a);
+  void dac_st(uint32_t a, uint16_t v);
+  int dac_pix_width() const {
+    return 1 << (((dac_cr >> 2) & 3) + 3);
+  }
+  int dac_clock_div() const {
+    return 1 << (((dac_cr >> 6) + 1) & 3);
+  }
+  uint64_t pci_host_ld(pci_host_t &h, uint32_t off, uint32_t size);
+  void pci_host_st(pci_host_t &h, uint32_t off, uint32_t size, uint64_t v);
+  mac_pci_dev_t *pci_cfg_dev(pci_host_t &h, uint32_t &reg);
+  /* Sixty6 (IOBus 2): only its registers' values */
+  uint8_t s66_clut_addr = 0, s66_comp = 0, s66_control_addr = 0;
+  uint8_t s66_regs[256] = {0};
+  uint16_t s66_ld(uint32_t a);
+  void s66_st(uint32_t a, uint16_t v);
+  /* Grand Central: the interrupt controller (not yet wired to the CPU), the
+   * NVRAM (8KB, 32 bytes per page of its high address register) */
+  uint32_t gc_int_events = 0, gc_int_mask = 0, gc_int_levels = 0;
+  bool gc_cpu_int_latch = false;
+  void gc_signal_cpu_int();
+  void gc_clear_cpu_int();
+  /* sound out: DMA channel 8 into AWACS (the Screamer's registers), drained
+   * every 10ms while it runs (DingusPPC's deterministic sound server) */
+  mac_dbdma_t *snd_out_dma;
+  uint32_t awacs_snd_ctrl = 0, awacs_codec_ctrl = 0, awacs_clip = 0, awacs_byte_swap = 0;
+  uint32_t awacs_frame_count = 0;
+  uint16_t awacs_shadow[8] = {0};
+  uint32_t snd_cur_rate = 0, snd_out_rate = 0;
+  bool snd_out_ready = false;
+  mac_timer_t snd_poll_timer;
+  uint32_t awacs_ld(uint32_t off);
+  void awacs_st(uint32_t off, uint32_t v);
+  void snd_out_start();
+  void snd_out_stop();
+  uint16_t nvram_addr_hi = 0;
+  uint8_t nvram[8192] = {0};
+  uint64_t gc_ld(uint32_t off, uint32_t size);
+  void gc_st(uint32_t off, uint32_t size, uint64_t v);
+
+  /* SCSI: Curio's 53C94 on the external bus (DMA channel 0), MESH on the
+   * empty internal one (channel 10) */
+  scsi_bus_t *scsi_curio_bus, *scsi_mesh_bus;
+  sc53c94_t *curio;
+  mesh_t *mesh;
+  mac_dbdma_t *curio_dma, *mesh_dma;
+  scsi_disk_t *cdrom = nullptr;
+  scsi_disk_t *hd = nullptr;
+  /* SWIM3 (subdevice 5, DMA channel 1): no floppy */
+  mac_swim3_t *swim3;
+  mac_escc_t *escc;
+  mac_dbdma_t *floppy_dma;
+
+  /* unmapped / not yet modeled accesses */
+  uint64_t n_unknown = 0;
+  void unknown(const char *what, uint32_t pa, uint32_t size, uint64_t v);
+};
+
+#endif

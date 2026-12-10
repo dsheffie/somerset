@@ -11,6 +11,7 @@
 #include "helper.hh"
 #include "globals.hh"
 #include "uart16550.hh"
+#include "mac_board.hh"
 
 /* Standalone somerset (32-bit PowerPC) ISS driver: run a static ELF, optionally
  * under Linux ppc32 user-mode syscall emulation (--user) so the same binary
@@ -26,8 +27,9 @@ namespace globals {
 
 int main(int argc, char *argv[]) {
   namespace po = boost::program_options;
-  std::string filename, pctrace;
+  std::string filename, pctrace, mac_rom, bintrace, dumpva, watchpa, cdr, hd, input, fbdump;
   uint64_t max_icnt = ~0ULL;
+  uint64_t stop_rec = ~0ULL, n_rec = 0;
   bool user = false, sys = false, trace = false, dump = false;
   std::vector<std::string> args;
   try {
@@ -36,12 +38,21 @@ int main(int argc, char *argv[]) {
       ("help", "print help")
       ("file,f", po::value<std::string>(&filename), "ppc32 elf binary")
       ("pctrace", po::value<std::string>(&pctrace), "write every executed pc (hex, one per line) to this file")
+      ("bintrace", po::value<std::string>(&bintrace), "write {pc, insn} (two big-endian words) per instruction started, as DingusPPC's DPPC_TRACE")
+      ("mac", po::value<std::string>(&mac_rom), "boot a Power Macintosh 8600 from this 4MB Old World ROM (no ELF)")
+      ("cdr", po::value<std::string>(&cdr), "--mac: a CD-ROM image on the external SCSI bus (ID 3)")
+      ("hd", po::value<std::string>(&hd), "--mac: a hard disk image (written in place) on the external SCSI bus (ID 0)")
+      ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input (mac_board.cc input_step; may be a FIFO)")
       ("maxicnt,m", po::value<uint64_t>(&max_icnt), "max instructions to execute")
       ("user,u", po::bool_switch(&user), "linux ppc32 user-mode syscall emulation")
       ("system,s", po::bool_switch(&sys), "full system: OEA state, exceptions, MMU, the minimal board's UART and sim-control devices")
       ("args,a", po::value<std::vector<std::string>>(&args)->multitoken(), "--user: the guest's arguments (argv[1..])")
       ("trace,t", po::bool_switch(&trace), "print every executed instruction")
-      ("dump,d", po::bool_switch(&dump), "dump register state at exit");
+      ("dump,d", po::bool_switch(&dump), "dump register state at exit")
+      ("watchpa", po::value<std::string>(&watchpa), "report every store to this physical word (hex)")
+      ("stoprec", po::value<uint64_t>(&stop_rec), "stop before --bintrace record N (the trace-diff index)")
+      ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
+      ("dumpva", po::value<std::string>(&dumpva), "at exit, translate these data addresses (hex, comma separated) and print the words");
     po::variables_map vm;
     /* the guest's arguments may also follow the options (after --, for ones
      * that start with a dash) */
@@ -49,7 +60,7 @@ int main(int argc, char *argv[]) {
     pos.add("args", -1);
     po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
     po::notify(vm);
-    if(vm.count("help") or filename.empty()) {
+    if(vm.count("help") or (filename.empty() and mac_rom.empty())) {
       std::cout << desc << "\n";
       return 1;
     }
@@ -71,30 +82,98 @@ int main(int argc, char *argv[]) {
     s->dec = 0x7fffffffu;
     s->uart = new uart16550_t();
   }
+  /* --mac: hard reset -- real mode, vectors at 0xfff00000, the ROM's reset
+   * vector; DEC all ones (as DingusPPC) */
+  if(not mac_rom.empty()) {
+    s->oea = true;
+    s->msr = MSR_IP;
+    s->dec = 0xffffffffu;
+    s->mac = new mac_board_t(s);
+    if(not s->mac->load_rom(mac_rom)) {
+      std::cerr << "ISS: " << mac_rom << " is not a 4MB ROM image\n";
+      return 1;
+    }
+    if(not s->mac->attach_cdrom(cdr)) {
+      std::cerr << "ISS: cannot open CD-ROM image " << cdr << "\n";
+      return 1;
+    }
+    if(not hd.empty() and not s->mac->attach_hd(hd)) {
+      std::cerr << "ISS: cannot open hard disk image " << hd << "\n";
+      return 1;
+    }
+    if(not input.empty() and not s->mac->input_open(input)) {
+      std::cerr << "ISS: cannot open input script " << input << "\n";
+      return 1;
+    }
+    s->pc = mac_board_t::RESET_PC;
+  }
+  if(not watchpa.empty()) {
+    s->watch_pa = static_cast<uint32_t>(std::stoul(watchpa, nullptr, 16));
+  }
   s->args = args;
-  load_elf(filename.c_str(), s);
+  if(not filename.empty()) {
+    load_elf(filename.c_str(), s);
+  }
   FILE *pcfp = pctrace.empty() ? nullptr : fopen(pctrace.c_str(), "w");
+  FILE *btfp = bintrace.empty() ? nullptr : fopen(bintrace.c_str(), "wb");
   initCapstone();
 
   while(not s->brk and s->icnt < max_icnt) {
     if(pcfp) {
       fprintf(pcfp, "%08x\n", s->pc);
     }
+    /* an interrupt is not an instruction started (DingusPPC takes it the
+     * moment it is raised) */
+    if(btfp and not irq_next(s)) {
+      uint32_t inst;
+      if(fetch_insn_word(s, inst)) {
+	if(n_rec++ == stop_rec) {
+	  break;
+	}
+	const uint32_t rec[2] = {__builtin_bswap32(s->pc), __builtin_bswap32(inst)};
+	fwrite(rec, sizeof(rec), 1, btfp);
+      }
+    }
     if(trace) {
       const uint32_t inst = get_insn_word(s);
       fprintf(stderr, "%08x %08x : %s\n", s->pc, inst, getAsmString(inst, s->pc).c_str());
     }
+    const uint64_t ic = s->icnt;
     execPPC(s);
+    if(s->mac) {
+      s->mac->after_insn(s->icnt != ic, s->sync_exc);
+      if(s->icnt >= s->mac->input_wake) {
+	s->mac->input_step();
+      }
+    }
   }
 
   if(dump) {
     std::cerr << *s;
+  }
+  for(size_t p = 0; p < dumpva.size(); ) {
+    size_t e = dumpva.find(',', p);
+    if(e == std::string::npos) {
+      e = dumpva.size();
+    }
+    debug_va(s, static_cast<uint32_t>(std::stoul(dumpva.substr(p, e - p), nullptr, 16)));
+    p = e + 1;
   }
   std::cerr << "ISS: " << s->icnt << " insns, exit code " << s->exit_code
 	    << (s->error_mode ? " (error mode)" : "") << "\n";
   stopCapstone();
   if(pcfp) {
     fclose(pcfp);
+  }
+  if(btfp) {
+    fclose(btfp);
+  }
+  if(s->mac) {
+    s->mac->report();
+    if(not fbdump.empty()) {
+      s->mac->fb_dump(fbdump.c_str());
+    }
+    delete s->mac;
   }
   const int rc = s->error_mode ? 125 : s->exit_code;
   delete s->uart;

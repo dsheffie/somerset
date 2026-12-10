@@ -83,6 +83,7 @@ enum arch_reg : uint32_t {
 #define SIMCTL_PA 0xf0001000u
 
 class uart16550_t;
+class mac_board_t;
 
 class state_t {
 public:
@@ -136,6 +137,22 @@ public:
   uint32_t dec = 0;
   bool dec_pending = false;
   uart16550_t *uart = nullptr;
+  /* --mac: the Power Macintosh board (mac_board.hh) owns everything outside RAM */
+  mac_board_t *mac = nullptr;
+  /* --mac: the CPU's external interrupt pin (Grand Central's) */
+  bool ext_int = false;
+  /* --watchpa: report each store that writes this physical word */
+  uint32_t watch_pa = ~0u;
+  /* the last execPPC took a synchronous exception (not an interrupt) */
+  bool sync_exc = false;
+  /* the RTL checker (top.cc): the devices are the RTL's.  A device load
+   * returns the value the RTL's load read (io_ld_hook); a device store is
+   * dropped, but for the sim-control exit */
+  uint32_t (*io_ld_hook)(uint32_t pa, uint32_t size) = nullptr;
+  /* the RTL checker (top.cc) decides when the decrementer interrupt is
+   * taken (irq_ext): only on a call with take_irq set */
+  bool irq_ext = false;
+  bool take_irq = false;
   /* exceptions taken, by vector offset >> 8 (0x100-0x1f00) */
   uint64_t exc_count[32] = {0};
 
@@ -187,7 +204,10 @@ std::ostream &operator<<(std::ostream &out, const state_t &s);
 
 void initState(state_t *s);
 void execPPC(state_t *s);
+bool irq_next(const state_t *s);
 /* the instruction at s->pc (translated when MSR[IR]); 0 when its fetch faults */
+bool fetch_insn_word(state_t *s, uint32_t &inst);
+void debug_va(state_t *s, uint32_t va);
 uint32_t get_insn_word(state_t *s);
 /* --user: one Linux ppc32 syscall (sc at s->pc; the caller advances pc) */
 void emu_syscall(state_t *s);

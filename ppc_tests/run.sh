@@ -26,4 +26,9 @@ if cmp -s $B/isa.iss $B/isa.qemu; then
 else
   echo "FAIL isa"; diff $B/isa.iss $B/isa.qemu | head -20; tail -3 $B/isa.iss_err; rc=1
 fi
+# FP semantics sweep: ISS vs qemu, with qemu's known departures named in fp_cmp.py
+clang $CF fp.c -o $B/fp.elf || { echo "BUILD FAIL fp"; exit 1; }
+../ppc_iss -u -f $B/fp.elf > $B/fp.iss 2> $B/fp.iss_err
+qemu-ppc $B/fp.elf > $B/fp.qemu
+python3 fp_cmp.py $B/fp.iss $B/fp.qemu || rc=1
 exit $rc

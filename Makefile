@@ -1,8 +1,8 @@
 UNAME_S = $(shell uname -s)
 
-OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o disassemble.o helper.o sparse_mem.o
+OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_control.o mac_swim3.o mac_escc.o fp_iss.o disassemble.o helper.o sparse_mem.o
 
-SV_SRC = core_l1d_l1i.sv core.sv free_fifo.sv mmu.sv tlb.sv exec.sv decode_ppc.sv mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv predecode.sv
+SV_SRC = core_l1d_l1i.sv core.sv free_fifo.sv mmu_ppc.sv tlb.sv exec.sv decode_ppc.sv mul.sv fpu.sv fpu_add.sv fpu_mul.sv fpu_compare.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_compare.vh fp_ppc.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv predecode.sv
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-16 -flto
@@ -39,6 +39,13 @@ OPT = -O3 -g -std=c++14 #-fomit-frame-pointer
 CXXFLAGS = -std=c++11 -g  $(OPT) -I$(VERILATOR_INC) -I$(VERILATOR_DPI_INC) #-DLINUX_SYSCALL_EMULATION=1
 LIBS =  $(EXTRA_LD) -lpthread
 
+# Berkeley SoftFloat-3 (git submodule ./softfloat, the interp_mips/ss10sim pin):
+# bit-exact IEEE-754 for the ISS's FP.  Built by its own Makefile; its 8086 NaN
+# rules don't matter, interpret.cc applies PowerPC's NaN propagation itself.
+SF_BUILD = softfloat/build/Linux-x86_64-GCC
+SF_LIB   = $(SF_BUILD)/softfloat.a
+CXXFLAGS += -Isoftfloat/source/include
+
 # keep the C++ ISS/checker in step with machine.vh's CPU-model and MIPS IV knobs
 # (ENABLE_R10000 implies ENABLE_MIPS4; interpret.hh derives N_TLB_ENTRIES from it)
 ifneq ($(shell grep -c '^`define ENABLE_R10000' machine.vh),0)
@@ -71,8 +78,11 @@ EXE = ooo_core
 
 all: $(EXE)
 
-$(EXE) : $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a
-	$(CXX) $(CXXFLAGS) $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a $(LIBS) -o $(EXE)
+$(SF_LIB):
+	$(MAKE) -C $(SF_BUILD)
+
+$(EXE) : $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a $(SF_LIB)
+	$(CXX) $(CXXFLAGS) $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a $(SF_LIB) $(LIBS) -o $(EXE)
 
 top.o: top.cc obj_dir/Vcore_l1d_l1i__ALL.a
 	$(CXX) -MMD $(CXXFLAGS) -Iobj_dir -c $< 
@@ -101,6 +111,6 @@ clean:
 	rm -rf $(EXE) $(OBJ) $(DEP) obj_dir
 
 # standalone somerset (32-bit PowerPC) ISS: no verilator, no devices
-PPC_ISS_OBJ = iss_main.o interpret.o disassemble.o loadelf.o helper.o sparse_mem.o
-ppc_iss : $(PPC_ISS_OBJ)
-	$(CXX) -o $@ $(PPC_ISS_OBJ) $(LIBS)
+PPC_ISS_OBJ = iss_main.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_control.o mac_swim3.o mac_escc.o fp_iss.o disassemble.o loadelf.o helper.o sparse_mem.o
+ppc_iss : $(PPC_ISS_OBJ) $(SF_LIB)
+	$(CXX) -o $@ $(PPC_ISS_OBJ) $(SF_LIB) $(LIBS)
