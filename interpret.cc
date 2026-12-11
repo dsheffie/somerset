@@ -45,7 +45,7 @@ std::ostream &operator<<(std::ostream &out, const state_t &s) {
     out << "r" << std::dec << i << std::hex << " " << s.gpr(i) << ((i % 4 == 3) ? "\n" : "  ");
   }
   out << "cr " << s.get_cr() << "  lr " << s.r[AR_LR] << "  ctr " << s.r[AR_CTR]
-      << "  xer " << s.get_xer() << "\n";
+      << "  xer " << s.get_xer() << "  fpscr " << s.fpscr << "\n";
   if(s.oea) {
     out << "msr " << s.msr << "  srr0 " << s.srr0 << "  srr1 " << s.srr1 << "  dec " << s.dec
 	<< "  dec_pending " << s.dec_pending << "  tb " << s.tb << "\n";
@@ -112,6 +112,14 @@ static void io_st(state_t *s, uint32_t pa, uint32_t size, uint32_t v) {
   if(size == 4 and pa == SIMCTL_PA) {
     s->exit_code = static_cast<int32_t>(v);
     s->brk = true;
+    return;
+  }
+  if(size == 4 and pa == IRQTMR_PA) {
+    /* under the checker the RTL's side owns the line (top.cc) */
+    if(not s->io_ld_hook) {
+      s->ext_int = false;
+      s->irq_deadline = (v == 0) ? ~0ull : s->icnt + v;
+    }
     return;
   }
   halt_unsupported(s, "bus error (store)", pa);
@@ -1656,7 +1664,10 @@ bool irq_next(const state_t *s) {
   if(not s->oea or not (s->msr & MSR_EE)) {
     return false;
   }
-  return s->ext_int or (s->dec_pending and (not s->irq_ext or s->take_irq));
+  if(s->irq_ext) {
+    return s->take_irq != 0;
+  }
+  return s->ext_int or s->dec_pending;
 }
 
 void execPPC(state_t *s) {
@@ -1668,12 +1679,17 @@ void execPPC(state_t *s) {
     if(not (odec >> 31) and (s->dec >> 31)) {
       s->dec_pending = true;
     }
+    if(s->icnt >= s->irq_deadline) {
+      s->ext_int = true;
+      s->irq_deadline = ~0ull;
+    }
   }
-  if(s->oea and s->ext_int and (s->msr & MSR_EE)) {
+  /* the external interrupt outranks the decrementer (604e) */
+  if(s->oea and s->ext_int and (s->msr & MSR_EE) and (not s->irq_ext or s->take_irq == 0x500)) {
     take_exc(s, 0x500, s->pc, 0);
     return;
   }
-  if(s->oea and s->dec_pending and (s->msr & MSR_EE) and (not s->irq_ext or s->take_irq)) {
+  if(s->oea and s->dec_pending and (s->msr & MSR_EE) and (not s->irq_ext or s->take_irq == 0x900)) {
     s->dec_pending = false;
     take_exc(s, 0x900, s->pc, 0);
     return;

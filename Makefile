@@ -70,7 +70,7 @@ CXXFLAGS += -DSTORE_CHECK
 VFLAGS_EXTRA += +define+ENABLE_STORE_CHECK
 endif
 
-DEP = $(OBJ:.o=.d)
+DEP = $(OBJ:.o=.d) iss_main.d   # iss_main.o is ppc_iss-only (PPC_ISS_OBJ)
 
 EXE = ooo_core
 

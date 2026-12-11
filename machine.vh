@@ -553,6 +553,19 @@ typedef struct packed {
  * speculatively; a wrong-path line fill from a device would have side effects.) */
 `define SUN4M_RAM_PA(pa) ((pa) < `PA_WIDTH'(36'h20000000))
 
+/* somerset's physical map (OEA, ooo_core -s and the Power Mac): memory is the
+ * board's RAM from 0 and the Power Mac ROM, seen four times from 0xff000000
+ * (reads have no side effects).  Everything else is a device: uncached, so it is
+ * reached only from the ROB head, and never fetched from (l1i.sv).  RAM must end
+ * where the board's does: the Mac ROM sizes RAM by probing past it and expects
+ * all ones.  PPC_RAM_TOP is the Linux board's 128MB (somerset.dts); the Mac model
+ * has 64MB (mac_board.hh ram_size).  Without OEA (-u) everything is memory. */
+`ifndef PPC_RAM_TOP
+`define PPC_RAM_TOP 36'h08000000   /* the Mac SoC build: +define+PPC_RAM_TOP=36'h04000000 */
+`endif
+`define PPC_MEM_PA(pa) (((pa) < `PA_WIDTH'(`PPC_RAM_TOP)) || \
+			(((pa) >= `PA_WIDTH'(36'hff000000)) && ((pa) < `PA_WIDTH'(36'h100000000))))
+
 `ifdef ENABLE_R10000
 /* IP28: an R10000 rev 2.5 (0x0925, as IRIS and indysim report; the IP28 kernel
  * panics in r1nk_perf_architecture on an R4400 PRId), its FPU (FIR imp 0x09), and

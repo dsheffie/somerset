@@ -904,12 +904,42 @@ void mac_board_t::unknown(const char *what, uint32_t pa, uint32_t size, uint64_t
   }
 }
 
+int mac_board_t::acc_region(uint32_t pa) const {
+  if(ctl_vram_base and pa - ctl_vram_base < 0x4000000u) {
+    /* the big-endian aperture (mac_control.cc VRAM_BE_APERTURE) or the
+     * little-endian one, which swaps bytes within a pixel */
+    return ((pa - ctl_vram_base) & 0x800000u) ? ACC_VRAM : ACC_VRAM_LE;
+  }
+  if((ctl_regs_base and pa - ctl_regs_base < 0x1000u) or (ctl_io_base and pa - ctl_io_base < 4u)) {
+    return ACC_CTL;
+  }
+  if(pa - HH_PA < HH_SIZE) {
+    return ACC_HH;
+  }
+  if(gc_base and pa - gc_base < GC_SIZE) {
+    const uint32_t off = pa - gc_base;
+    if(off & 0x10000u) {
+      return ACC_GC_DEV + ((off >> 12) & 0xf);
+    }
+    return (off & 0x8000u) ? ACC_DBDMA : ACC_GC_INT;
+  }
+  if(pa - bandit.base < 0x1000000u) {
+    return ACC_BANDIT;
+  }
+  if(pa - chaos.base < 0x1000000u) {
+    return ACC_CHAOS;
+  }
+  return ACC_UNMAPPED;
+}
+
 uint64_t mac_board_t::ld(uint32_t pa, uint32_t size) {
   /* DingusPPC splits a doubleword device access into two words */
   if(size == 8) {
+    n_acc[acc_region(pa)][0]--;   /* counted once, below */
     const uint64_t hi = ld(pa, 4);
     return (hi << 32) | ld(pa + 4, 4);
   }
+  n_acc[acc_region(pa)][0]++;
   if((ctl_regs_base and pa - ctl_regs_base < 0x1000u) or
      (ctl_vram_base and pa - ctl_vram_base < 0x4000000u) or
      (ctl_io_base and pa - ctl_io_base < 4u)) {
@@ -934,10 +964,12 @@ uint64_t mac_board_t::ld(uint32_t pa, uint32_t size) {
 
 void mac_board_t::st(uint32_t pa, uint32_t size, uint64_t v) {
   if(size == 8) {
+    n_acc[acc_region(pa)][1]--;   /* counted once, below */
     st(pa, 4, v >> 32);
     st(pa + 4, 4, v & 0xffffffffu);
     return;
   }
+  n_acc[acc_region(pa)][1]++;
   if((ctl_regs_base and pa - ctl_regs_base < 0x1000u) or
      (ctl_vram_base and pa - ctl_vram_base < 0x4000000u) or
      (ctl_io_base and pa - ctl_io_base < 4u)) {
@@ -965,6 +997,21 @@ void mac_board_t::st(uint32_t pa, uint32_t size, uint64_t v) {
 
 void mac_board_t::report() const {
   fprintf(stderr, "MAC: %llu unmapped accesses\n", static_cast<unsigned long long>(n_unknown));
+  static const char *GC_DEV[16] = {
+    "53c94", "mace", "escc", "escc-macrisc", "awacs", "swim3", "via/cuda", "via/cuda",
+    "mesh", "enet-rom", "board-reg1", "radacal", "sixty6", "nvram-addr", "board-reg66", "nvram"
+  };
+  for(int r = 0; r < ACC_N; r++) {
+    if(n_acc[r][0] == 0 and n_acc[r][1] == 0) {
+      continue;
+    }
+    const char *name = (r == ACC_VRAM) ? "vram (BE)" : (r == ACC_VRAM_LE) ? "vram (LE)" : (r == ACC_CTL) ? "control regs" :
+      (r == ACC_HH) ? "hammerhead" : (r == ACC_GC_INT) ? "gc intc" : (r == ACC_DBDMA) ? "dbdma" :
+      (r == ACC_BANDIT) ? "bandit" : (r == ACC_CHAOS) ? "chaos" : (r == ACC_UNMAPPED) ? "unmapped" :
+      GC_DEV[r - ACC_GC_DEV];
+    fprintf(stderr, "MAC: acc %-14s ld %12llu st %12llu\n", name,
+	    static_cast<unsigned long long>(n_acc[r][0]), static_cast<unsigned long long>(n_acc[r][1]));
+  }
 }
 
 /* ---- --input: scripted host input ----

@@ -14,6 +14,7 @@
 
 	.set SIMCTL_HI, 0xf000
 	.set SIMCTL_LO, 0x1000
+	.set IRQTMR_LO, 0x1004	/* interrupt timer: N > 0 raises the line in N, 0 drops it */
 
 	/* SPR numbers the assembler may not know by name */
 	.set DSISR, 18
@@ -106,7 +107,12 @@
 	VEC 0x200
 	VEC 0x300
 	VEC 0x400
+#ifdef EXT_HANDLER
+	.org 0x500
+	b EXT_HANDLER		/* the test's own, returning, external interrupt handler */
+#else
 	VEC 0x500
+#endif
 	VEC 0x600
 	VEC 0x700
 	VEC 0x800

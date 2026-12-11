@@ -70,6 +70,7 @@ module core(clk,
 	    resume_pc,
 	    halt_no_flush,
 	    oea,
+	    ext_irq,
 	    oea_msr,
 	    oea_sr,
 	    oea_bat,
@@ -201,6 +202,9 @@ module core(clk,
    /* --system: the OEA (exceptions vector instead of halting; the supervisor
     * ops, sc and FP unavailable decode; the decrementer interrupts) */
    input logic oea;
+   /* the external interrupt line: level, sampled into r_ext_irq, taken (0x500)
+    * while MSR[EE]; the board drops it when the handler acknowledges */
+   input logic ext_irq;
    /* the committed translation state, for the walker and the L1s (mmu_ppc.sv),
     * and the TLB flush after an SR, BAT or SDR1 write or a tlbie */
    output logic [31:0] oea_msr;
@@ -2164,8 +2168,25 @@ module core(clk,
      end
 
    /* the decrementer interrupt: requested when DEC[0] goes 0 -> 1, taken
-    * (decode turns the next instruction into it) while MSR[EE] */
+    * (decode turns the next instruction into it) while MSR[EE].  The
+    * external interrupt is taken the same way, and outranks it (604e). */
    wire w_dec_irq = oea & r_dec_pending & r_msr[MSR_EE];
+   logic r_ext_irq;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_ext_irq <= 1'b0;
+	  end
+	else
+	  begin
+	     r_ext_irq <= ext_irq;
+	  end
+     end // always_ff
+   wire w_ext_irq = oea & r_ext_irq & r_msr[MSR_EE];
+   /* only at an instruction boundary: never into an lmw/stmw/string step
+    * sequence under way (r_seq_k != 0), whose earlier steps may have retired */
+   wire w_irq = (w_ext_irq | w_dec_irq) & (r_seq_k == 6'd0);
 
    /* P_MFOEA's value */
    logic [31:0] w_oea_rdata;
@@ -2254,6 +2275,7 @@ module core(clk,
 		    w_exc_srr0 = t_rob_head.pc[31:0] + 32'd4;
 		 end
 	       `EXC_DEC: w_exc_vec = 12'h900;
+	       `EXC_EXT: w_exc_vec = 12'h500;
 	       default: w_exc_cause = 32'h00080000;
 	     endcase
 	  end
@@ -4705,7 +4727,8 @@ module core(clk,
 		    .oea(oea),
 		    .msr_pr(r_msr[MSR_PR]),
 		    .msr_fp(r_msr[MSR_FP]),
-		    .irq(w_dec_irq),
+		    .irq(w_irq),
+		    .irq_ext(w_ext_irq),
 		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
 		    .xflush_op(w_xflush_op),
 		    .iacc_exc(insn.tlb_miss | insn.bad_va),
@@ -4733,7 +4756,8 @@ module core(clk,
 		    .oea(oea),
 		    .msr_pr(r_msr[MSR_PR]),
 		    .msr_fp(r_msr[MSR_FP]),
-		    .irq(w_dec_irq),
+		    .irq(w_irq),
+		    .irq_ext(w_ext_irq),
 		    .xflush(r_xflush_pend),   /* somerset: no delay slots (and no loop through the crack) */
 		    .xflush_op(w_xflush_op),
 		    .iacc_exc(insn_two.tlb_miss | insn_two.bad_va),

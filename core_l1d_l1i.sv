@@ -23,6 +23,7 @@ module core_l1d_l1i(clk,
 		    resume_pc,
 		    halt_no_flush,
 		    oea,
+		    ext_irq,
 		    ready_for_resume,
 		    
 		    mem_req_valid, 
@@ -148,6 +149,7 @@ module core_l1d_l1i(clk,
    input logic 			halt_no_flush;
    /* --system: the OEA (core.sv) */
    input logic 			oea;
+   input logic 			ext_irq;   /* the external interrupt line (level; 0x500 under MSR[EE]) */
    output logic 		in_flush_mode;
    output logic 		ready_for_resume;
    
@@ -1144,6 +1146,7 @@ module core_l1d_l1i(clk,
 	       .mmu_ctrl_nf(w_mmu_ctrl_nf),
 	       .mmu_ctrl_de(w_mmureg_ctrl[8]),
 	       .mmu_ctrl_ac(w_mmureg_ctrl[15]),
+	       .oea(oea),
 	       .buserr_valid(w_buserr_valid),
 	       .buserr_at(w_buserr_at),
 	       .buserr_asi(w_buserr_asi),
@@ -1290,6 +1293,7 @@ module core_l1d_l1i(clk,
 	     .resume_pc(resume_pc),
 	     .halt_no_flush(halt_no_flush),
 	     .oea(oea),
+	     .ext_irq(ext_irq),
 	     .oea_msr(w_oea_msr),
 	     .oea_sr(w_oea_sr),
 	     .oea_bat(w_oea_bat),

@@ -133,6 +133,7 @@ module l1d(clk,
 	   mmu_ctrl_de,
 	   mmu_ctrl_ac,
 	   mmu_ctrl_bm,
+	   oea,
 	   mmu_ctx,
 	   buserr_valid,
 	   buserr_at,
@@ -172,6 +173,7 @@ module l1d(clk,
    input logic mmu_ctrl_de;   /* MCR bit 8: the data cache is enabled */
    input logic mmu_ctrl_ac;   /* MCR bit 15: MMU-off memory accesses are cacheable */
    input logic mmu_ctrl_bm;   /* Viking boot mode: MMU-off ASI 8/9 loads read the PROM */
+   input logic oea;           /* system mode: the board has devices (machine.vh PPC_MEM_PA) */
    /* an uncached load (or ldstub/swap) answered with a bus error: recorded in
     * the SRMMU fault status/address registers here, at the response (it is
     * non-speculative: an uncached load reaches memory only from the ROB head),
@@ -1115,10 +1117,10 @@ endfunction
 	 * synonym (same PA, other colour) misses here and the L2 probes the old copy. */
 	t_req2_idx = r_req2.addr[IDX_STOP-1:IDX_START];
 `endif
-	/* Viking cacheability: only RAM (machine.vh SUN4M_RAM_PA), only with the
-	 * data cache enabled (MCR.DE), and then for a memory-ASI access the page's C
-	 * with the MMU on, MCR.AC with it off; the bypass ASIs are uncached
-	 * (r_req2.cached).  w_tlb_c and r_xlate2 are registered in lockstep with
+	/* cacheability: with OEA only memory (machine.vh PPC_MEM_PA; without it,
+	 * everything), and then the page's C (WIMG I clear, mmu_ppc.sv) when
+	 * translated.  DE and AC are tied on (core_l1d_l1i.sv); the bypass ASIs are
+	 * uncached (r_req2.cached).  w_tlb_c and r_xlate2 are registered in lockstep with
 	 * w_mapped_addr, so they line up with r_req2 here. */
 `ifdef FORCE_UNCACHED
 	t_remapped_req2.cached = 1'b0;   /* SCIENCE: force ALL data traffic uncached */
@@ -2741,7 +2743,7 @@ endfunction
 	r_bmode2 <= !mmu_ctrl_e & mmu_ctrl_bm & !core_mem_req.is_store &
 		    ((core_mem_req.asi == 8'h08) | (core_mem_req.asi == 8'h09));
      end
-   assign w_req2_cached = `SUN4M_RAM_PA(w_mapped_addr) & mmu_ctrl_de &
+   assign w_req2_cached = (!oea | `PPC_MEM_PA(w_mapped_addr)) & mmu_ctrl_de &
 			  (r_req2.mapped ? (r_xlate2 ? `CCA_CACHED(w_tlb_c) : mmu_ctrl_ac) : r_req2.cached);
    always_comb
      begin

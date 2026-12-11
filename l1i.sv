@@ -833,8 +833,8 @@ endfunction
    wire 		w_ipriv_v = psr_s ? w_itlb_acc[5] : w_itlb_acc[4];
    wire 		w_itlb_miss1 = r_xlate & !(w_itlb_hit & w_ipriv_v);
    wire 		w_iperm_fault = r_xlate & w_itlb_hit & w_ipriv_v & !w_ix;
-   /* no fetch from device space but the PROM (machine.vh SUN4M_IFETCH_PA) */
-   wire 		w_idev_fault = r_xlate & w_itlb_hit & w_ix & !`SUN4M_IFETCH_PA(w_tlb_pc);
+   /* no translated fetch from device space (machine.vh PPC_MEM_PA) */
+   wire 		w_idev_fault = r_xlate & w_itlb_hit & w_ix & !`PPC_MEM_PA(w_tlb_pc);
 
    /* the walk, one at a time; a faulting walk leaves its verdict in a one-entry
     * fault cache the refetch consumes (single use, as in the l1d) */

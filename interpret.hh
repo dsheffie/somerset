@@ -78,9 +78,12 @@ enum arch_reg : uint32_t {
 
 /* --system platform: the minimal board (SOMERSET_PLAN.md).  RAM from PA 0;
  * a 16550 UART (byte registers, no shift); a sim-control register whose
- * write ends the run with the written value as the exit code. */
+ * write ends the run with the written value as the exit code; and an
+ * interrupt timer: a word written N > 0 raises the external interrupt line
+ * after N instructions (ooo_core: N cycles), 0 drops it (the acknowledge). */
 #define UART_PA   0xf0000000u
 #define SIMCTL_PA 0xf0001000u
+#define IRQTMR_PA 0xf0001004u
 
 class uart16550_t;
 class mac_board_t;
@@ -139,8 +142,11 @@ public:
   uart16550_t *uart = nullptr;
   /* --mac: the Power Macintosh board (mac_board.hh) owns everything outside RAM */
   mac_board_t *mac = nullptr;
-  /* --mac: the CPU's external interrupt pin (Grand Central's) */
+  /* the CPU's external interrupt pin: --mac, Grand Central's; -s, the
+   * minimal board's interrupt timer (IRQTMR_PA), which raises it at
+   * icnt == irq_deadline */
   bool ext_int = false;
+  uint64_t irq_deadline = ~0ull;
   /* --watchpa: report each store that writes this physical word */
   uint32_t watch_pa = ~0u;
   /* the last execPPC took a synchronous exception (not an interrupt) */
@@ -149,10 +155,10 @@ public:
    * returns the value the RTL's load read (io_ld_hook); a device store is
    * dropped, but for the sim-control exit */
   uint32_t (*io_ld_hook)(uint32_t pa, uint32_t size) = nullptr;
-  /* the RTL checker (top.cc) decides when the decrementer interrupt is
-   * taken (irq_ext): only on a call with take_irq set */
+  /* the RTL checker (top.cc) decides when an interrupt is taken (irq_ext):
+   * only on a call with take_irq set to its vector (0x500, 0x900) */
   bool irq_ext = false;
-  bool take_irq = false;
+  uint32_t take_irq = 0;
   /* exceptions taken, by vector offset >> 8 (0x100-0x1f00) */
   uint64_t exc_count[32] = {0};
 

@@ -538,6 +538,60 @@ the fault are written in both), but a store word that crosses into the
 faulting page writes nothing in the RTL, while the ISS has already written its
 first-page bytes.  The OS restarts the instruction, so memory converges.
 
+## Mac SoC plan (user, 2026-12-10; not started)
+
+The direction is the ES40 way (`~/code/electric-vlasic`), the lightest SoC we have:
+- **PL:** the core and its caches.
+- **ARM:** every Mac device stays C++, as `mac_board_t`, the same code the ISS runs.
+- **Uncached accesses:** one at a time through the ARM window (`arm_window.sv`).
+- **DMA:** only through a PL mover under the L2 snoop port. The ARM never touches guest memory after boot.
+- **VRAM:** decoded in the PL straight to DDR.
+
+ES40's docs: `README.md`, `docs/common/arm-window.md`, `docs/es40/fpga-regs.md`, `docs/es40/plan.md`, `docs/es40/scsi-53c810.md`.
+
+### Device traffic (ISS, `mac_board_t` access counters, 2026-12-10)
+
+Uncached accesses, not counting VRAM:
+
+| Phase | Window loads | Window stores | Top loads |
+|---|---|---|---|
+| Boot from HD to the Finder (0–8G insns) | 2.17M (1 per 3.7K insns) | 0.57M (1 per 14K insns) | 53C94 645K, ESCC 500K, VIA/Cuda 465K, GC intc 357K, Control regs 158K |
+| Graphing Calculator demo (8–20G insns) | 1.35M (1 per 8.9K insns) | 0.28M (1 per 43K insns) | VIA/Cuda 1.02M, GC intc 301K |
+
+Cost: at an assumed ~2 us per ARM round trip, the boot's window loads cost about 4 s, roughly 2-3% of the boot on silicon. The window is fine for registers.
+
+VRAM is different: in the demo it takes 78.5M stores (1 per 153 insns) and 1.5M loads, which would swamp the window. VRAM must be decoded in the PL (ES40's `fb_decode`).
+
+### Core-side starting points
+
+- **Core bus:** somerset's memory bus is Kodiak's: untagged, one access outstanding, with `mem_req_uncached` and the retry and bus-error answers. ES40's bus is tagged. So `kodiak_soc.sv` is the closer template for the core side; ES40 supplies the record format, the DMA rule and the framebuffer decode.
+- **Snoop port:** the L2 has henry's snoop port (`snoop_req_*`, write back + invalidate, `snoop_done`), the same one ES40 drives. The D3 snoop-race fix is in.
+- **L1I coherence:** the L2 keeps the L1I inclusive (pi), so a DMA snoop also drops the line from the L1I. That covers DMA-loaded code (QEMU's Mac OS 9 bug), and is more than ES40 does: its L1I isn't snooped.
+- **External interrupt:** missing. The core only takes the decrementer interrupt (`w_dec_irq`). It needs an `ext_int` pin, a level-sensitive 0x500 taken under MSR[EE], driven by the Grand Central interrupt controller in the ARM model.
+
+### Steps
+
+1. **PPC cacheability.** Done 2026-12-10: `PPC_MEM_PA` and `PPC_RAM_TOP` in `machine.vh`, l1d.sv's `oea` port, l1i.sv's device-fetch check. See "Step 1 status" below. Original plan: `l1d.sv` still uses `SUN4M_RAM_PA` and the Viking cache-enable rule. Replace it with: guest RAM and ROM cached, everything else uncached. The WIMG I bit (from the BAT or page table entry) makes a page uncached.
+2. **External interrupt pin.** 0x500, level-sensitive, gated by MSR[EE]. Add it to the ISS (the board's level), the RTL and the checker.
+3. **`mac_soc.sv`.** The core, plus a PA split: RAM and ROM cached to DDR, VRAM decoded to DDR, the rest to the window. Also `arm_window.sv` with the record carrying pa[31:3], `mem_arbiter`, `dma_snoop_shim` and `dma_mover` from ES40.
+   - ROM: the 4MB image at 0xffc00000 sits in DDR as cached and read-only.
+4. **Co-sim (`sim/mac`).** Serve the window from `mac_board_t` in Verilator through the same `win_service.h`, in lockstep with the ISS. Board time is the RTL cycle count.
+5. **DMA.** DBDMA command lists and data go through the mover, so the ARM never touches guest memory. First write a directed coherence test with a negative control (snoops off must fail).
+6. **ARM program (`arm/mac`).** `mac_board_t` behind `win_service_one()`, with time from the PL cycle counter. Input comes from VNC or a keyboard and mouse instead of the `--input` script. The interrupt line is written on every change.
+7. **FPGA.** A clone of Kodiak's project. Boot to the Finder on silicon.
+
+Open questions:
+- Cuda/ADB timing comes from the board clock (the cycle counter), not from ARM speed, so DingusPPC's devices port as they are.
+- The DBDMA command-list fetch through the mover: what does each round trip cost?
+
+### Step 1 status (2026-12-10)
+
+- **The rule.** Without OEA (`-u`) every access is cacheable. With OEA, an access is cacheable only if its PA is memory (`PPC_MEM_PA`: RAM below `PPC_RAM_TOP`, or the ROM mirrors from 0xff000000) and, when translated, its page has the WIMG I bit clear. `mmu_ppc.sv` already set the TLB's C bit to !I, for both BATs and page table entries.
+- **Fetches.** l1i.sv refuses a translated fetch from any non-memory PA. The SPARC check it replaced let a PPC fetch reach any 32-bit PA, devices included.
+- **Bug this fixed.** The old SPARC rule (PA < 0x20000000) put the `-u` process stack (0xbf000000, loadelf.cc) and everything else above 512MB uncached. `swim`'s first 3M instructions made 637K uncached requests; IPC went from 0.194 to 0.384 with the fix. Every user-mode RTL performance number before 2026-12-10 (CINT95/CFP95 IPC) is pessimistic.
+- **Mac caveat.** The Mac model has 64MB of RAM and `PPC_RAM_TOP` is the Linux board's 128MB, so Mac on the RTL needs the two to agree.
+- **Checks.** rtl_regress passes 20/20, the OEA directed tests (exc, mmu) pass on the RTL, and Linux boots on the RTL under the checker through `42 DONE` and `poweroff` (PASS, 0 cache-check mismatches; 279M insns, IPC 0.43, was 0.40).
+
 ## Future perf fixes (found 2026-12-09, not started)
 In rough order of payoff per unit of work:
 * Split-store load block (l1d.sv, the `t_sb_older & r_sb_split` case): an

@@ -107,6 +107,8 @@ static const uint32_t OEA_CMP_WORDS = 52;   /* the PMU registers (52-59) are not
 static uint32_t g_rtl_oea[OEA_WORDS] = {0};
 static bool g_rtl_oea_valid = false;
 static std::vector<std::pair<uint32_t, uint32_t>> g_rtl_exc;
+/* -s: the minimal board's interrupt timer: the cycle ext_irq rises (~0: off) */
+static uint64_t g_irq_deadline = ~0ull;
 
 static void oea_vec(const state_t *st, uint32_t v[OEA_WORDS]) {
   v[0] = st->msr;
@@ -469,6 +471,7 @@ int main(int argc, char **argv) {
   tb->retire_allowed = 1;
   tb->mem_rsp_bad = 0;
   tb->oea = sys;
+  tb->ext_irq = 0;
   for(globals::cycle = 0; globals::cycle < 256; ++globals::cycle) {
     contextp->timeInc(1);
     tb->mem_rsp_valid = 0;
@@ -594,10 +597,26 @@ int main(int argc, char **argv) {
 	  incorrect = true;
 	  break;
 	}
-	ss->take_irq = true;
+	ss->take_irq = 0x900;
+      }
+      /* the external interrupt: the RTL sampled the line at decode, so it
+       * may be low again by now; the ISS takes it on the RTL's word, with EE */
+      const bool ext = (e.second == 0x500);
+      if(ext) {
+	if(not (ss->msr & MSR_EE)) {
+	  std::cout << "FAIL: the RTL took the external interrupt at pc " << std::hex << e.first
+		    << std::dec << " with the ISS's MSR[EE] clear\n";
+	  incorrect = true;
+	  break;
+	}
+	ss->ext_int = true;
+	ss->take_irq = 0x500;
       }
       execPPC(ss);
-      ss->take_irq = false;
+      ss->take_irq = 0;
+      if(ext) {
+	ss->ext_int = false;
+      }
       ++n_exceptions;
       if(globals::trace_retirement) {
 	std::cout << "exception " << std::hex << e.second << " at pc " << e.first << std::dec << "\n";
@@ -782,6 +801,10 @@ int main(int argc, char **argv) {
       break;
     }
 
+    if(globals::cycle >= g_irq_deadline) {
+      tb->ext_irq = 1;
+      g_irq_deadline = ~0ull;
+    }
     /* negedge: the memory port (16-byte lines) */
     tb->mem_rsp_valid = 0;
     tb->mem_rsp_retry = 0;
@@ -827,6 +850,13 @@ int main(int argc, char **argv) {
 	  rec.mask = m;
 	  memcpy(rec.by, by, 16);
 	  g_dev_ld.push_back(rec);
+	}
+	/* the minimal board's interrupt timer (interpret.hh IRQTMR_PA): N > 0
+	 * raises ext_irq after N cycles, 0 drops it */
+	if((tb->mem_req_opcode == 7) and (la == SIMCTL_PA) and ((m & 0xf0) == 0xf0)) {
+	  const uint32_t n = (by[4] << 24) | (by[5] << 16) | (by[6] << 8) | by[7];
+	  tb->ext_irq = 0;
+	  g_irq_deadline = (n == 0) ? ~0ull : globals::cycle + n;
 	}
 	if((tb->mem_req_opcode == 7) and (la == SIMCTL_PA) and ((m & 0xf) == 0xf) and not enable_checker) {
 	  const int code = static_cast<int32_t>((by[0] << 24) | (by[1] << 16) | (by[2] << 8) | by[3]);

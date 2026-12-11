@@ -27,6 +27,7 @@ module decode_ppc(
 		  msr_pr,
 		  msr_fp,
 		  irq,
+		  irq_ext,
 		  xflush,
 		  xflush_op,
 		  iacc_exc,
@@ -56,6 +57,7 @@ module decode_ppc(
    input logic			msr_pr;
    input logic			msr_fp;
    input logic			irq;
+   input logic			irq_ext;   /* the interrupt is the external one (else the decrementer) */
    input logic			xflush;
    input opcode_t		xflush_op;
    input logic			iacc_exc;
@@ -258,7 +260,7 @@ module decode_ppc(
 
 	if(irq)
 	  begin
-	     t_imm32 = {24'd0, `EXC_DEC};   /* the interrupt replaces the instruction */
+	     t_imm32 = {24'd0, irq_ext ? `EXC_EXT : `EXC_DEC};   /* the interrupt replaces the instruction */
 	  end
 	else if(xflush)
 	  begin

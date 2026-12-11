@@ -293,6 +293,7 @@ typedef enum logic [8:0]
 `define EXC_FPU      8'h08   /* 0x800 */
 `define EXC_SC       8'h0c   /* 0xc00, SRR0 = pc + 4 */
 `define EXC_DEC      8'h11   /* 0x900: the interrupt replaces the instruction */
+`define EXC_EXT      8'h12   /* 0x500: likewise */
 
 /* uop.ppc bits */
 /* lwarx / stwcx. (stwcx. is the serializing one): core.sv r_resv */

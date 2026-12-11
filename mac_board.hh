@@ -395,6 +395,15 @@ private:
   mac_escc_t *escc;
   mac_dbdma_t *floppy_dma;
 
+  /* device accesses by region, [region][0 load, 1 store], for sizing the
+   * SoC's ARM window (report()); a doubleword counts once */
+  enum {
+    ACC_VRAM, ACC_VRAM_LE, ACC_CTL, ACC_HH, ACC_GC_INT, ACC_DBDMA, ACC_GC_DEV,
+    ACC_BANDIT = ACC_GC_DEV + 16, ACC_CHAOS, ACC_UNMAPPED, ACC_N
+  };
+  uint64_t n_acc[ACC_N][2] = {};
+  int acc_region(uint32_t pa) const;
+
   /* unmapped / not yet modeled accesses */
   uint64_t n_unknown = 0;
   void unknown(const char *what, uint32_t pa, uint32_t size, uint64_t v);
