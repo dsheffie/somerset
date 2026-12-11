@@ -573,7 +573,7 @@ VRAM is different: in the demo it takes 78.5M stores (1 per 153 insns) and 1.5M 
 
 1. **PPC cacheability.** Done 2026-12-10: `PPC_MEM_PA` and `PPC_RAM_TOP` in `machine.vh`, l1d.sv's `oea` port, l1i.sv's device-fetch check. See "Step 1 status" below. Original plan: `l1d.sv` still uses `SUN4M_RAM_PA` and the Viking cache-enable rule. Replace it with: guest RAM and ROM cached, everything else uncached. The WIMG I bit (from the BAT or page table entry) makes a page uncached.
 2. **External interrupt pin.** 0x500, level-sensitive, gated by MSR[EE]. Add it to the ISS (the board's level), the RTL and the checker.
-3. **`mac_soc.sv`.** The core, plus a PA split: RAM and ROM cached to DDR, VRAM decoded to DDR, the rest to the window. Also `arm_window.sv` with the record carrying pa[31:3], `mem_arbiter`, `dma_snoop_shim` and `dma_mover` from ES40.
+3. **`kansas_soc.sv`.** The core, plus a PA split: RAM and ROM cached to DDR, VRAM decoded to DDR, the rest to the window. Also `arm_window.sv` with the record carrying pa[31:3], `mem_arbiter`, `dma_snoop_shim` and `dma_mover` from ES40.
    - ROM: the 4MB image at 0xffc00000 sits in DDR as cached and read-only.
 4. **Co-sim (`sim/mac`).** Serve the window from `mac_board_t` in Verilator through the same `win_service.h`, in lockstep with the ISS. Board time is the RTL cycle count.
 5. **DMA.** DBDMA command lists and data go through the mover, so the ARM never touches guest memory. First write a directed coherence test with a negative control (snoops off must fail).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit mac_soc.sv: core_l1d_l1i's ports passed through under their own names
+"""Emit kansas_soc.sv: core_l1d_l1i's ports passed through under their own names
 (but its memory bus), plus the Mac SoC's memory lanes and ARM window."""
 import re, sys
 src = open(sys.argv[1]).read()

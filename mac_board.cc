@@ -132,6 +132,9 @@ void mac_board_t::dma_wr8(uint32_t a, uint8_t v) {
   }
   if(a < ram_size) {
     s->mem.set<uint8_t>(a, v);
+    if(dma_mirror) {
+      dma_mirror->mem.set<uint8_t>(a, v);
+    }
   }
 }
 

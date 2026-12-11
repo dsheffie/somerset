@@ -135,13 +135,20 @@ public:
   uint32_t ibat[4][2] = {{0}};   /* [n][0] = upper, [n][1] = lower */
   uint32_t dbat[4][2] = {{0}};
   uint32_t hid0 = 0, hid1 = 0, pir = 0, ear = 0, iabr = 0, dabr = 0;
-  /* timebase and decrementer: one tick per instruction */
+  /* timebase and decrementer: one tick per instruction (and exception), or
+   * one per tb_div of them (the Mac SoC checker: machine.vh TB_DIV) */
   uint64_t tb = 0;
   uint32_t dec = 0;
+  uint32_t tb_div = 1, tb_pre = 0;
   bool dec_pending = false;
   uart16550_t *uart = nullptr;
   /* --mac: the Power Macintosh board (mac_board.hh) owns everything outside RAM */
   mac_board_t *mac = nullptr;
+  /* the Mac SoC checker (top.cc KANSAS_SOC): the Mac's map without its board --
+   * RAM below ram_top, the ROM from 0xff000000 (four copies of 0xffc00000);
+   * everything else is a device: loads replay the RTL's (io_ld_hook), stores
+   * are dropped (the RTL's board performs them) */
+  uint32_t ram_top = 0;
   /* the CPU's external interrupt pin: --mac, Grand Central's; -s, the
    * minimal board's interrupt timer (IRQTMR_PA), which raises it at
    * icnt == irq_deadline */
@@ -154,7 +161,7 @@ public:
   /* the RTL checker (top.cc): the devices are the RTL's.  A device load
    * returns the value the RTL's load read (io_ld_hook); a device store is
    * dropped, but for the sim-control exit */
-  uint32_t (*io_ld_hook)(uint32_t pa, uint32_t size) = nullptr;
+  uint64_t (*io_ld_hook)(uint32_t pa, uint32_t size) = nullptr;
   /* the RTL checker (top.cc) decides when an interrupt is taken (irq_ext):
    * only on a call with take_irq set to its vector (0x500, 0x900) */
   bool irq_ext = false;

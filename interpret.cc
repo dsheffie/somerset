@@ -94,7 +94,7 @@ static void halt_unsupported(state_t *s, const char *why, uint32_t addr) {
 /* --system: physical accesses above 0xf0000000 go to the board's devices */
 static uint32_t io_ld(state_t *s, uint32_t pa, uint32_t size) {
   if(s->io_ld_hook) {
-    return s->io_ld_hook(pa, size);
+    return static_cast<uint32_t>(s->io_ld_hook(pa, size));
   }
   if(size == 1 and (pa & ~7u) == UART_PA) {
     return s->uart->read_reg(pa & 7);
@@ -136,6 +136,12 @@ static T phys_ld(state_t *s, uint32_t pa) {
     }
     return static_cast<T>(s->mac->ld(pa, sizeof(T)));
   }
+  if(s->ram_top and pa >= s->ram_top) {
+    if(pa >= 0xff000000u) {
+      return be(s->mem.get<T>(0xffc00000u | (pa & 0x3fffffu)));
+    }
+    return static_cast<T>(s->io_ld_hook(pa, sizeof(T)));
+  }
   if(is_io(s, pa)) {
     return static_cast<T>(io_ld(s, pa, sizeof(T)));
   }
@@ -152,6 +158,9 @@ static void phys_st(state_t *s, uint32_t pa, T v) {
       s->mac->st(pa, sizeof(T), static_cast<uint64_t>(v));
     }
     return;   /* a ROM store is dropped */
+  }
+  if(s->ram_top and pa >= s->ram_top) {
+    return;
   }
   if(is_io(s, pa)) {
     io_st(s, pa, sizeof(T), static_cast<uint32_t>(v));
@@ -1124,10 +1133,10 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
        * still translate: dcbst, dcbf and icbi fault as loads, dcbi as a
        * store; dcbt and dcbtst never fault */
     case 54: case 86: case 982:   /* dcbst dcbf icbi */
-      /* --mac: DingusPPC's are no-ops that never translate; match it so the
-       * trace diff stays in lockstep (a real 604 would DSI on an unmapped
-       * page) */
-      if(s->oea and not s->mac) {
+      /* --mac (and the Kansas checker, ram_top): DingusPPC's are no-ops that
+       * never translate; match it so the trace diff stays in lockstep (a
+       * real 604 would DSI on an unmapped page; the RTL's are NOPs) */
+      if(s->oea and not s->mac and not s->ram_top) {
 	(void)xlate(s, a0 + vb, acc_t::load);
       }
       return true;
@@ -1674,10 +1683,13 @@ void execPPC(state_t *s) {
   s->sync_exc = false;
   /* --mac: the board keeps the time (mac_board_t::after_insn) */
   if(not s->mac) {
-    s->tb++;
-    const uint32_t odec = s->dec--;
-    if(not (odec >> 31) and (s->dec >> 31)) {
-      s->dec_pending = true;
+    if(++s->tb_pre >= s->tb_div) {
+      s->tb_pre = 0;
+      s->tb++;
+      const uint32_t odec = s->dec--;
+      if(not (odec >> 31) and (s->dec >> 31)) {
+	s->dec_pending = true;
+      }
     }
     if(s->icnt >= s->irq_deadline) {
       s->ext_int = true;

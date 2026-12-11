@@ -257,6 +257,16 @@ public:
   bool dma_writable(uint32_t a) const {
     return a < ram_size;
   }
+  /* the Mac SoC testbench (top.cc KANSAS_SOC): DMA writes land in this state's
+   * memory too (the checker ISS's); and what the ARM tells kansas_soc.sv --
+   * Control's VRAM BAR (0: not yet set), its wide mode, and the VRAM itself
+   * (kansas_soc's lane 0 serves the big-endian aperture from it) */
+  state_t *dma_mirror = nullptr;
+  uint32_t soc_vram_base() const;
+  bool soc_vram_wide() const;
+  uint8_t *soc_vram() const {
+    return ctl_vram;
+  }
   /* Grand Central's interrupt inputs (DingusPPC's ack_int_common) */
   void gc_irq(uint32_t bit, bool level);
 

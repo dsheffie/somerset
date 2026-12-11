@@ -2154,6 +2154,15 @@ module core(clk,
    logic [63:0] r_tb, n_tb;
    logic [31:0] r_dec, n_dec;
    logic 	r_dec_pending, n_dec_pending;
+   /* the timebase prescaler (machine.vh TB_DIV): retirements + exceptions
+    * since the last tick.  TB_DIV is 1 or >= 3, so a cycle's (at most three)
+    * events tick at most once */
+   localparam TB_DIV = `TB_DIV;
+   logic [3:0] r_tb_pre, n_tb_pre;
+   logic [3:0] t_tb_sum;
+   logic 	t_tb_tick;
+   /* an mfspr/mtspr's own tick (it retires alone, everything older has) */
+   wire 	w_tb_own = (TB_DIV == 1) || (r_tb_pre == 4'(TB_DIV - 1));
    /* the serializing op's register id (uop.imm) and rS (stwcx.'s alignment
     * DSISR), latched as it allocates alone */
    logic [11:0] r_ser_id;
@@ -2190,7 +2199,7 @@ module core(clk,
 
    /* P_MFOEA's value */
    logic [31:0] w_oea_rdata;
-   wire [63:0] w_tb_next = r_tb + 64'd1;
+   wire [63:0] w_tb_next = r_tb + 64'(w_tb_own);
    always_comb
      begin
 	w_oea_rdata = 32'd0;
@@ -2219,7 +2228,7 @@ module core(clk,
 	     case(r_ser_id)
 	       12'd18: w_oea_rdata = r_dsisr;
 	       12'd19: w_oea_rdata = r_dar;
-	       12'd22: w_oea_rdata = r_dec - 32'd1;
+	       12'd22: w_oea_rdata = r_dec - 32'(w_tb_own);
 	       12'd25: w_oea_rdata = r_sdr1;
 	       12'd26: w_oea_rdata = r_srr0;
 	       12'd27: w_oea_rdata = r_srr1;
@@ -4545,9 +4554,23 @@ module core(clk,
 	n_iabr = r_iabr;
 	n_dabr = r_dabr;
 	n_dec_pending = r_dec_pending;
-	/* the ticks: one per instruction retired, one per exception */
-	n_tb = r_tb + 64'(w_arch_retires) + 64'(t_take_exc);
-	n_dec = r_dec - 32'(w_arch_retires) - 32'(t_take_exc);
+	/* the ticks: one per instruction retired, one per exception (or one per
+	 * TB_DIV of them) */
+	t_tb_sum = r_tb_pre + 4'(w_arch_retires) + 4'(t_take_exc);
+	t_tb_tick = 1'b0;
+	n_tb_pre = 4'd0;
+	if(TB_DIV == 1)
+	  begin
+	     n_tb = r_tb + 64'(w_arch_retires) + 64'(t_take_exc);
+	     n_dec = r_dec - 32'(w_arch_retires) - 32'(t_take_exc);
+	  end
+	else
+	  begin
+	     t_tb_tick = (t_tb_sum >= 4'(TB_DIV));
+	     n_tb_pre = t_tb_tick ? (t_tb_sum - 4'(TB_DIV)) : t_tb_sum;
+	     n_tb = r_tb + 64'(t_tb_tick);
+	     n_dec = r_dec - 32'(t_tb_tick);
+	  end
 	if(!r_dec[31] && n_dec[31])
 	  begin
 	     n_dec_pending = 1'b1;
@@ -4641,8 +4664,9 @@ module core(clk,
      begin
 	if(reset)
 	  begin
-	     /* the --system hand-off state (iss_main.cc): MSR[ME], DEC far off */
-	     r_msr <= 32'd1 << MSR_ME;
+	     /* the --system hand-off state (iss_main.cc): MSR[ME], DEC far off; the
+	      * Mac's hard reset under KANSAS_SOC (machine.vh) */
+	     r_msr <= `PPC_RESET_MSR;
 	     r_srr0 <= 32'd0;
 	     r_srr1 <= 32'd0;
 	     r_dar <= 32'd0;
@@ -4659,7 +4683,8 @@ module core(clk,
 	     r_iabr <= 32'd0;
 	     r_dabr <= 32'd0;
 	     r_tb <= 64'd0;
-	     r_dec <= 32'h7fffffff;
+	     r_tb_pre <= 4'd0;
+	     r_dec <= `PPC_RESET_DEC;
 	     r_dec_pending <= 1'b0;
 	  end
 	else
@@ -4681,6 +4706,7 @@ module core(clk,
 	     r_iabr <= n_iabr;
 	     r_dabr <= n_dabr;
 	     r_tb <= n_tb;
+	     r_tb_pre <= n_tb_pre;
 	     r_dec <= n_dec;
 	     r_dec_pending <= n_dec_pending;
 	  end

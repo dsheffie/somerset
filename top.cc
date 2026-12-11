@@ -1,5 +1,9 @@
 #include "top.hh"
 #include "uart16550.hh"
+#ifdef KANSAS_SOC
+#include "mac_board.hh"
+#include "win_service.h"
+#endif
 #include <cstring>
 #include <deque>
 #include <map>
@@ -65,9 +69,12 @@ struct dev_ld_t {
   uint32_t la = 0;
   uint32_t mask = 0;
   uint8_t by[16] = {0};
+  /* KANSAS_SOC: a VRAM load, seen at its DDR offset: only the offset within the
+   * line is known */
+  bool any_line = false;
 };
 static std::deque<dev_ld_t> g_dev_ld;
-static uint32_t dev_ld_replay(uint32_t pa, uint32_t size) {
+static uint64_t dev_ld_replay(uint32_t pa, uint32_t size) {
   if(g_dev_ld.empty()) {
     fprintf(stderr, "checker: ISS device load at %08x (size %u) with no RTL device load\n", pa, size);
     ss->brk = true;
@@ -76,9 +83,9 @@ static uint32_t dev_ld_replay(uint32_t pa, uint32_t size) {
   }
   const dev_ld_t r = g_dev_ld.front();
   g_dev_ld.pop_front();
-  uint32_t v = 0;
+  uint64_t v = 0;
   for(uint32_t i = 0; i < size; i++) {
-    const uint32_t b = pa + i - r.la;
+    const uint32_t b = r.any_line ? ((pa & 15) + i) : (pa + i - r.la);
     if(b >= 16 or not ((r.mask >> b) & 1)) {
       fprintf(stderr, "checker: ISS device load at %08x (size %u) is not the RTL's (line %08x mask %04x)\n",
 	      pa, size, r.la, r.mask);
@@ -90,6 +97,103 @@ static uint32_t dev_ld_replay(uint32_t pa, uint32_t size) {
   }
   return v;
 }
+
+#ifdef KANSAS_SOC
+/* ---- the Mac SoC (kansas_soc.sv, verilated as Vcore_l1d_l1i): lane 0 is the
+ * FPGA's DDR (guest RAM, the ROM image, Control's VRAM), lane 1 the window's
+ * staging region, and the ARM's own servicer (win_service.h) drains the
+ * window's records into the board model -- s->mac, on the RTL's side; the
+ * checker ISS has no board and replays the RTL's device loads ---- */
+static Vcore_l1d_l1i *g_tb = nullptr;
+static bool g_dev_ld_on = false;
+static const uint32_t ROM_DDR = 0x10000000u;    /* kansas_soc.sv's ROM_DDR */
+static const uint32_t VRAM_DDR = 0x18000000u;   /* and VRAM_DDR */
+static const uint32_t ROM_PA = 0xffc00000u;     /* where the board loads the ROM */
+static const uint32_t STG_SIZE = 4u << 20;
+static uint8_t *g_stg = nullptr;
+static win_svc_t g_win;
+static int g_l1_st = 0;   /* lane 1: 0 idle, 1 answer, 2 wait for valid to drop */
+
+/* lane 0: the byte at a DDR offset */
+static uint8_t *ddr_byte(uint32_t a) {
+  if(a < s->mac->ram_size) {
+    return s->mem.mem + a;
+  }
+  if((a - ROM_DDR) < (4u << 20)) {
+    return s->mem.mem + ROM_PA + (a - ROM_DDR);
+  }
+  if((a - VRAM_DDR) < (4u << 20)) {
+    return s->mac->soc_vram() + (a - VRAM_DDR);
+  }
+  fprintf(stderr, "kansas_soc: lane 0 access at DDR offset %08x\n", a);
+  abort();
+}
+
+/* lane 1: the window's staging writes (16B under the mask, or a 64B burst),
+ * answered the cycle after, then valid drops before the next */
+static void lane1_step() {
+  g_tb->mem2_rsp_valid = 0;
+  if((g_l1_st == 0) and g_tb->mem2_req_valid) {
+    const uint32_t pa = g_tb->mem2_req_addr;
+    const int op = g_tb->mem2_req_opcode;
+    const uint8_t *d = reinterpret_cast<const uint8_t*>(g_tb->mem2_req_store_data);
+    if((pa < WIN_STG_PA) or ((pa - WIN_STG_PA + 64) > STG_SIZE) or ((op != 6) and (op != 7))) {
+      fprintf(stderr, "kansas_soc: lane 1 opcode %d at %08x\n", op, pa);
+      abort();
+    }
+    uint8_t *p = g_stg + (pa - WIN_STG_PA);
+    for(int i = 0; i < ((op == 6) ? 64 : 16); i++) {
+      if((op == 6) or ((g_tb->mem2_req_mask >> i) & 1)) {
+	p[i] = d[i];
+      }
+    }
+    g_l1_st = 1;
+  }
+  else if(g_l1_st == 1) {
+    g_tb->mem2_rsp_valid = 1;
+    g_l1_st = 2;
+  }
+  else if((g_l1_st == 2) and not g_tb->mem2_req_valid) {
+    g_l1_st = 0;
+  }
+}
+
+static void win_doorbell(void *, uint32_t reg, uint32_t v) {
+  switch(reg)
+    {
+    case WIN_DB_ANS_LO: g_tb->win_ans_lo = v; break;
+    case WIN_DB_ANS_HI: g_tb->win_ans_hi = v; break;
+    case WIN_DB_ANS_SEQ: g_tb->win_ans_seq = v; break;
+    case WIN_DB_CONS: g_tb->win_cons = v; break;
+    default: abort();
+    }
+}
+/* a record's lanes are in address order; the board's values are big-endian */
+static uint64_t win_dev_read(void *, uint64_t pa, uint32_t bytes) {
+  const uint32_t a = static_cast<uint32_t>(pa);
+  const uint64_t v = s->mac->ld(a, bytes);
+  dev_ld_t rec;
+  rec.la = a & ~15u;
+  uint64_t le = 0;
+  for(uint32_t i = 0; i < bytes; i++) {
+    const uint8_t by = static_cast<uint8_t>(v >> (8 * (bytes - 1 - i)));
+    rec.by[(a & 15) + i] = by;
+    rec.mask |= 1u << ((a & 15) + i);
+    le |= static_cast<uint64_t>(by) << (8 * i);
+  }
+  if(g_dev_ld_on) {
+    g_dev_ld.push_back(rec);
+  }
+  return le;
+}
+static void win_dev_write(void *, uint64_t pa, uint64_t v, uint32_t bytes) {
+  uint64_t be = 0;
+  for(uint32_t i = 0; i < bytes; i++) {
+    be = (be << 8) | ((v >> (8 * i)) & 0xff);
+  }
+  s->mac->st(static_cast<uint32_t>(pa), bytes, be);
+}
+#endif
 
 static uint32_t g_flag_prf[64] = {0};
 static uint32_t g_flag_rrat[8] = {0, 1, 2, 3, 4, 5, 6, 7};
@@ -345,6 +449,7 @@ int main(int argc, char **argv) {
   std::string binary, pipelog, bplog;
   std::vector<std::string> args;
   std::string guest_stdout;
+  std::string mac_rom, cdr, hd, input, fbdump;
   uint64_t max_cycle = 1UL << 34, max_icnt = 1UL << 40, mem_lat = 2, heartbeat = 1UL << 36;
   try {
     po::options_description desc("Options");
@@ -363,6 +468,13 @@ int main(int argc, char **argv) {
       ("guest-stdout", po::value<std::string>(&guest_stdout), "--user: write the guest's stdout to this file")
       ("pipelog,p", po::value<std::string>(&pipelog), "pipeline trace log (render with gen_html)")
       ("bplog", po::value<std::string>(&bplog), "per-retired-branch predictor history log")
+#ifdef KANSAS_SOC
+      ("mac", po::value<std::string>(&mac_rom), "the Mac SoC: boot this 4MB Old World ROM (no ELF)")
+      ("cdr", po::value<std::string>(&cdr), "--mac: a CD-ROM image (external SCSI ID 3)")
+      ("hd", po::value<std::string>(&hd), "--mac: a hard disk image, written in place (external SCSI ID 0)")
+      ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input")
+      ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
+#endif
       ("pipestart", po::value<uint64_t>(&pipestart)->default_value(0), "first retired instruction to log")
       ("pipeend", po::value<uint64_t>(&pipeend)->default_value(~0UL), "stop logging at this retired instruction");
     po::variables_map vm;
@@ -372,7 +484,7 @@ int main(int argc, char **argv) {
     pos.add("args", -1);
     po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
     po::notify(vm);
-    if(vm.count("help") or binary.empty()) {
+    if(vm.count("help") or (binary.empty() and mac_rom.empty())) {
       std::cout << desc << "\n";
       return -1;
     }
@@ -407,8 +519,17 @@ int main(int argc, char **argv) {
     }
   }
   s->args = ss->args = args;
-  load_elf(binary.c_str(), s);
-  load_elf(binary.c_str(), ss);
+  if(not binary.empty()) {
+    load_elf(binary.c_str(), s);
+    load_elf(binary.c_str(), ss);
+  }
+#ifdef KANSAS_SOC
+  if(mac_rom.empty()) {
+    std::cerr << "the Mac SoC testbench needs --mac\n";
+    return -1;
+  }
+  sys = true;
+#endif
   if(sys) {
     /* the hand-off state (iss_main.cc); the RTL resets to the same.  The
      * devices are the RTL's (s->uart); with the checker the ISS's device
@@ -422,6 +543,40 @@ int main(int argc, char **argv) {
     s->uart = new uart16550_t();
     ss->io_ld_hook = dev_ld_replay;
   }
+#ifdef KANSAS_SOC
+  /* the Mac's hard reset (iss_main.cc --mac); the RTL resets to the same
+   * (machine.vh KANSAS_SOC).  The board is the RTL's; the checker gets the ROM,
+   * the board's DMA writes (dma_mirror) and the timebase rate (TB_DIV) */
+  for(state_t *st : {s, ss}) {
+    st->msr = MSR_IP;
+    st->dec = 0xffffffffu;
+    st->pc = mac_board_t::RESET_PC;
+  }
+  s->mac = new mac_board_t(s);
+  if(not s->mac->load_rom(mac_rom)) {
+    std::cerr << mac_rom << " is not a 4MB ROM image\n";
+    return -1;
+  }
+  if(not s->mac->attach_cdrom(cdr)) {
+    std::cerr << "cannot open CD-ROM image " << cdr << "\n";
+    return -1;
+  }
+  if(not hd.empty() and not s->mac->attach_hd(hd)) {
+    std::cerr << "cannot open hard disk image " << hd << "\n";
+    return -1;
+  }
+  if(not input.empty() and not s->mac->input_open(input)) {
+    std::cerr << "cannot open input script " << input << "\n";
+    return -1;
+  }
+  memcpy(sm1->mem + ROM_PA, sm0->mem + ROM_PA, 4u << 20);
+  ss->ram_top = s->mac->ram_size;
+  ss->tb_div = 5;
+  if(enable_checker) {
+    s->mac->dma_mirror = ss;
+    g_dev_ld_on = true;
+  }
+#endif
   if(user) {
     for(sparse_mem *m : {sm0, sm1}) {
       put_word(m, ENTRY_STUB, 0xb8208200u);   /* lmw r1, -0x7e00(0) */
@@ -469,9 +624,28 @@ int main(int argc, char **argv) {
 
   /* reset (>= 128 cycles: exec.sv seeds its backing RF one entry per cycle) */
   tb->retire_allowed = 1;
-  tb->mem_rsp_bad = 0;
   tb->oea = sys;
   tb->ext_irq = 0;
+#ifdef KANSAS_SOC
+  g_tb = tb.get();
+  g_stg = new uint8_t[STG_SIZE]();
+  {
+    win_dev_t dev;
+    dev.ctx = nullptr;
+    dev.read = win_dev_read;
+    dev.write = win_dev_write;
+    win_init(&g_win, g_stg, win_doorbell, nullptr, dev);
+  }
+  tb->win_cons = 0;
+  tb->win_ans_lo = 0;
+  tb->win_ans_hi = 0;
+  tb->win_ans_seq = 0;
+  tb->mem2_rsp_valid = 0;
+  tb->vram_base = 0;
+  tb->vram_wide = 0;
+#else
+  tb->mem_rsp_bad = 0;
+#endif
   for(globals::cycle = 0; globals::cycle < 256; ++globals::cycle) {
     contextp->timeInc(1);
     tb->mem_rsp_valid = 0;
@@ -537,6 +711,14 @@ int main(int argc, char **argv) {
       ++insns_retired;
       last_retire = 0;
       last_retired_pc = rpc;
+#ifdef KANSAS_SOC
+      /* the board's time is the instructions retired (16 ns each) */
+      s->icnt = insns_retired;
+      s->mac->after_insn(true, false);
+      if(s->icnt >= s->mac->input_wake) {
+	s->mac->input_step();
+      }
+#endif
       if(((insns_retired % heartbeat) == 0) or globals::trace_retirement) {
 	std::cout << "retiring " << std::hex << rpc << std::dec << " cycle " << globals::cycle
 		  << " " << getAsmString(get_insn(rpc, s), rpc) << "\n";
@@ -579,6 +761,14 @@ int main(int argc, char **argv) {
     /* --system: the exceptions the RTL took this cycle (after its
      * retirements): the ISS takes each at the same pc -- the decrementer's
      * when told to (irq_ext) -- and must land on the same vector */
+#ifdef KANSAS_SOC
+    /* a synchronous exception runs no board events (mac_board_t::after_insn) */
+    for(const auto &e : g_rtl_exc) {
+      if((e.second != 0x500) and (e.second != 0x900)) {
+	s->mac->after_insn(false, true);
+      }
+    }
+#endif
     for(const auto &e : g_rtl_exc) {
       if(not enable_checker or incorrect or passed) {
 	break;
@@ -801,6 +991,51 @@ int main(int argc, char **argv) {
       break;
     }
 
+#ifdef KANSAS_SOC
+    /* what the ARM tells the SoC: Grand Central's interrupt output, and
+     * Control's frame buffer */
+    tb->ext_irq = s->ext_int;
+    tb->vram_base = s->mac->soc_vram_base();
+    tb->vram_wide = s->mac->soc_vram_wide();
+    /* negedge: lane 0, 16-byte lines of DDR; a VRAM load is uncached (the
+     * checker replays it like a device's) */
+    tb->mem_rsp_valid = 0;
+    if(tb->mem_req_valid && (mem_reply_cycle == -1)) {
+      mem_reply_cycle = globals::cycle + (tb->mem_req_opcode == 4 ? 1 : 2) * mem_lat;
+    }
+    if(mem_reply_cycle == static_cast<int64_t>(globals::cycle)) {
+      const uint16_t m = tb->mem_req_mask;
+      const uint32_t la = tb->mem_req_addr & ~15u;
+      uint8_t *ld = reinterpret_cast<uint8_t*>(tb->mem_rsp_load_data);
+      const uint8_t *st = reinterpret_cast<const uint8_t*>(tb->mem_req_store_data);
+      mem_reply_cycle = -1;
+      for(uint32_t b = 0; b < 16; b++) {
+	if(not ((m >> b) & 1)) {
+	  continue;
+	}
+	uint8_t *p = ddr_byte(la + b);
+	if(tb->mem_req_opcode == 7) {
+	  *p = st[b];
+	}
+	else {
+	  ld[b] = *p;
+	}
+      }
+      if((tb->mem_req_opcode == 4) and ((la - VRAM_DDR) < (4u << 20)) and g_dev_ld_on) {
+	dev_ld_t rec;
+	rec.any_line = true;
+	rec.mask = m;
+	memcpy(rec.by, ld, 16);
+	g_dev_ld.push_back(rec);
+      }
+      tb->mem_rsp_valid = 1;
+    }
+    lane1_step();
+    /* the ARM: drain the capture ring into the board */
+    while(win_service_one(&g_win)) {
+      last_retire = 0;
+    }
+#else
     if(globals::cycle >= g_irq_deadline) {
       tb->ext_irq = 1;
       g_irq_deadline = ~0ull;
@@ -884,6 +1119,7 @@ int main(int argc, char **argv) {
       }
       tb->mem_rsp_valid = 1;
     }
+#endif
     tb->clk = 0;
     tb->eval();
     ++globals::cycle;
@@ -903,6 +1139,19 @@ int main(int argc, char **argv) {
   if(sys) {
     std::cout << "exceptions taken = " << n_exceptions << "\n";
   }
+#ifdef KANSAS_SOC
+  /* no exit: a clean run to --maxicnt passes */
+  if(not incorrect and (insns_retired >= max_icnt)) {
+    std::cout << "PASS: " << insns_retired << " instructions in lockstep\n";
+    passed = true;
+  }
+  std::cout << "window: " << g_win.reads << " loads, " << g_win.stores << " stores, "
+	    << g_win.bad_records << " bad records\n";
+  s->mac->report();
+  if(not fbdump.empty()) {
+    s->mac->fb_dump(fbdump.c_str());
+  }
+#endif
   std::cout << "branches = " << n_branches << ", mispredicts = " << n_mispredicts
 	    << ", checked = " << n_checks << "\n";
   if(user) {

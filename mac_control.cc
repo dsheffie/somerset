@@ -72,6 +72,14 @@ void mac_board_t::ctl_bar(int n) {
 
 /* ---- VRAM: big-endian aperture at +8MB (repeats every 16MB), little-endian
  * below it (bytes reversed within each pixel) ---- */
+uint32_t mac_board_t::soc_vram_base() const {
+  return ctl_vram_base;
+}
+
+bool mac_board_t::soc_vram_wide() const {
+  return (ctl_enables & VRAM_WIDE_MODE) != 0;
+}
+
 uint32_t mac_board_t::ctl_vram_ld(uint32_t off, uint32_t size) {
   if(off & VRAM_BE_APERTURE) {
     if(ctl_enables & VRAM_WIDE_MODE) {

@@ -80,6 +80,7 @@ module l1i(clk,
 	   cache_accesses,
 	   cache_hits,
 	   mmu_ctrl_e,
+	   oea,
 	   mmu_ctrl_bm,
 	   mmu_ctx,
 	   tlb_flush,
@@ -95,6 +96,7 @@ module l1i(clk,
     * itlb's walk request (a pulse; the VA is held until the response) and its
     * response */
    input logic mmu_ctrl_e;
+   input logic oea;   /* system mode: the board has devices (machine.vh PPC_MEM_PA) */
    input logic mmu_ctrl_bm;   /* Viking boot mode: MMU-off fetches come from the PROM */
    input logic [`SRMMU_CTX_BITS-1:0] mmu_ctx;
    input logic tlb_flush;   /* clear the itlb (mmu.sv: a ctrl/ctpr write) */
@@ -833,8 +835,9 @@ endfunction
    wire 		w_ipriv_v = psr_s ? w_itlb_acc[5] : w_itlb_acc[4];
    wire 		w_itlb_miss1 = r_xlate & !(w_itlb_hit & w_ipriv_v);
    wire 		w_iperm_fault = r_xlate & w_itlb_hit & w_ipriv_v & !w_ix;
-   /* no translated fetch from device space (machine.vh PPC_MEM_PA) */
-   wire 		w_idev_fault = r_xlate & w_itlb_hit & w_ix & !`PPC_MEM_PA(w_tlb_pc);
+   /* no fetch from device space (machine.vh PPC_MEM_PA), translated or (in
+    * system mode) real: a wrong-path fetch must not read a device line */
+   wire 		w_idev_fault = (r_xlate ? (w_itlb_hit & w_ix) : oea) & !`PPC_MEM_PA(w_tlb_pc);
 
    /* the walk, one at a time; a faulting walk leaves its verdict in a one-entry
     * fault cache the refetch consumes (single use, as in the l1d) */

@@ -1226,6 +1226,7 @@ module core_l1d_l1i(clk,
 	      .cache_accesses(l1i_cache_accesses),
 	      .cache_hits(l1i_cache_hits),
 	      .mmu_ctrl_e(w_oea_msr[5]),   /* MSR[IR] */
+	      .oea(oea),
 	       .mmu_ctrl_bm(w_mmu_ctrl_bm),
 	      .mmu_ctx(w_mmu_ctx),
 	      .tlb_flush(w_tlb_flush),
