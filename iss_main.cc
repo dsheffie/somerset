@@ -27,7 +27,7 @@ namespace globals {
 
 int main(int argc, char *argv[]) {
   namespace po = boost::program_options;
-  std::string filename, pctrace, mac_rom, bintrace, dumpva, watchpa, cdr, hd, input, fbdump;
+  std::string filename, pctrace, mac_rom, bintrace, dumpva, watchpa, cdr, hd, input, fbdump, nvram;
   uint64_t max_icnt = ~0ULL;
   uint64_t stop_rec = ~0ULL, n_rec = 0;
   bool user = false, sys = false, trace = false, dump = false;
@@ -42,6 +42,7 @@ int main(int argc, char *argv[]) {
       ("mac", po::value<std::string>(&mac_rom), "boot a Power Macintosh 8600 from this 4MB Old World ROM (no ELF)")
       ("cdr", po::value<std::string>(&cdr), "--mac: a CD-ROM image on the external SCSI bus (ID 3)")
       ("hd", po::value<std::string>(&hd), "--mac: a hard disk image (written in place) on the external SCSI bus (ID 0)")
+      ("nvram", po::value<std::string>(&nvram), "--mac: the 8KB NVRAM image: read at start if it exists, written at exit")
       ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input (mac_board.cc input_step; may be a FIFO)")
       ("maxicnt,m", po::value<uint64_t>(&max_icnt), "max instructions to execute")
       ("user,u", po::bool_switch(&user), "linux ppc32 user-mode syscall emulation")
@@ -99,6 +100,16 @@ int main(int argc, char *argv[]) {
     }
     if(not hd.empty() and not s->mac->attach_hd(hd)) {
       std::cerr << "ISS: cannot open hard disk image " << hd << "\n";
+      return 1;
+    }
+    s->mac->serial_out = [](int ch, uint8_t v) {
+      if(ch == 0) {
+	fputc(v, stdout);
+	fflush(stdout);
+      }
+    };
+    if(not nvram.empty() and not s->mac->nvram_open(nvram)) {
+      std::cerr << "ISS: cannot read NVRAM image " << nvram << "\n";
       return 1;
     }
     if(not input.empty() and not s->mac->input_open(input)) {
@@ -173,6 +184,7 @@ int main(int argc, char *argv[]) {
     if(not fbdump.empty()) {
       s->mac->fb_dump(fbdump.c_str());
     }
+    s->mac->nvram_save();
     delete s->mac;
   }
   const int rc = s->error_mode ? 125 : s->exit_code;

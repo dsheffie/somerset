@@ -4,7 +4,7 @@
 
 enum {
   WR0 = 0, WR2 = 2, WR3 = 3, WR4 = 4, WR7 = 7, WR8 = 8, WR9 = 9, WR10 = 10, WR11 = 11,
-  WR14 = 14, WR15 = 15, WR7_PRIME = 16,
+  WR14 = 14, WR15 = 15, WR7_PRIME = 16, RX_GAP = 2000,
   RR0 = 0, RR1 = 1, RR2 = 2, RR3 = 3, RR8 = 8, RR10 = 10,
   RR0_RX_CHAR_AVAIL = 1 << 0, RR0_SYNC_HUNT = 1 << 4, RR1_ALL_SENT = 1 << 0,
   RR10_TWO_CLOCKS_MISSING = 1 << 6, RR10_ONE_CLOCK_MISSING = 1 << 7,
@@ -63,7 +63,11 @@ void mac_escc_t::write(uint8_t reg, uint8_t v) {
     {
     case PORT_B_CMD: write_internal(ch_b, v); break;
     case PORT_A_CMD: write_internal(ch_a, v); break;
-    case PORT_B_DATA: case PORT_A_DATA: break;   /* null back end */
+    case PORT_B_DATA: case PORT_A_DATA:
+      if(tx) {
+	tx(reg == PORT_A_DATA ? 0 : 1, v);
+      }
+      break;
     case ENH_REG_B: case ENH_REG_A: {
       channel_t &ch = (reg == ENH_REG_A) ? ch_a : ch_b;
       if((v ^ ch.enh_reg) & 0x10) {
@@ -122,6 +126,12 @@ void mac_escc_t::write_internal(channel_t &ch, uint8_t v) {
 	  break;
 	}
       master_int_cntrl = v & WR9_INT_CONTROL_BITS;
+      break;
+    case WR8:
+      if(tx) {
+	tx(&ch == &ch_a ? 0 : 1, v);
+      }
+      ch.write_reg(reg_ptr, v);
       break;
     default:
       ch.write_reg(reg_ptr, v);
@@ -190,7 +200,7 @@ void mac_escc_t::channel_t::write_reg(int r, uint8_t v) {
       }
       break;
     case WR8:
-      write_regs[WR8] = v;   /* send_byte: the null back end drops it */
+      write_regs[WR8] = v;   /* send_byte: write_internal calls tx */
       return;
     case WR14: {
       const uint8_t cmd = v & WR14_DPLL_COMMAND_BITS;
@@ -207,7 +217,12 @@ void mac_escc_t::channel_t::write_reg(int r, uint8_t v) {
 
 uint8_t mac_escc_t::channel_t::read_reg(int r) {
   if(r == RR0) {
-    return read_regs[RR0] &= ~RR0_RX_CHAR_AVAIL;   /* never a character */
+    read_regs[RR0] &= ~RR0_RX_CHAR_AVAIL;
+    rx_polls++;
+    if(not rx.empty() and (rx_polls > RX_GAP)) {
+      read_regs[RR0] |= RR0_RX_CHAR_AVAIL;
+    }
+    return read_regs[RR0];
   }
   if(r == RR8) {
     return receive_byte();
@@ -218,5 +233,10 @@ uint8_t mac_escc_t::channel_t::read_reg(int r) {
 uint8_t mac_escc_t::channel_t::receive_byte() {
   read_regs[RR0] &= ~RR0_RX_CHAR_AVAIL;
   read_regs[RR8] = 0;
-  return 0;
+  if(not rx.empty() and (rx_polls > RX_GAP)) {
+    read_regs[RR8] = rx.front();
+    rx.pop_front();
+    rx_polls = 0;
+  }
+  return read_regs[RR8];
 }

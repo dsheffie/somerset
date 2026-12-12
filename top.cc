@@ -655,9 +655,10 @@ int main(int argc, char **argv) {
   std::string binary, pipelog, bplog;
   std::vector<std::string> args;
   std::string guest_stdout;
-  std::string mac_rom, cdr, hd, input, fbdump;
+  std::string mac_rom, cdr, hd, input, fbdump, nvram;
   uint64_t ff_icnt = 0;
   uint32_t nack_every = 0;
+  uint32_t snoop_every = 0, snoop_line = 0x820;
   uint64_t max_cycle = 1UL << 34, max_icnt = 1UL << 40, mem_lat = 2, heartbeat = 1UL << 36;
   try {
     po::options_description desc("Options");
@@ -680,8 +681,11 @@ int main(int argc, char **argv) {
       ("mac", po::value<std::string>(&mac_rom), "the Mac SoC: boot this 4MB Old World ROM (no ELF)")
       ("cdr", po::value<std::string>(&cdr), "--mac: a CD-ROM image (external SCSI ID 3)")
       ("hd", po::value<std::string>(&hd), "--mac: a hard disk image, written in place (external SCSI ID 0)")
+      ("nvram", po::value<std::string>(&nvram), "--mac: the 8KB NVRAM image: read at start if it exists, written at exit")
       ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input")
       ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
+      ("snoop-every", po::value<uint32_t>(&snoop_every), "debug: snoop (WBINV) --snoop-line every N cycles, as kansas_arm's mouse steering does")
+      ("snoop-line", po::value<uint32_t>(&snoop_line), "debug: the line --snoop-every snoops (default 0x820, the Mac's RawMouse)")
       ("nack-every", po::value<uint32_t>(&nack_every), "debug: NACK every Nth held window load (the L2 re-issues it), as a DMA's snoop does")
       ("ff", po::value<uint64_t>(&ff_icnt), "run this many instructions on the ISS first, then resume the RTL from there (--mac, or -s with a kernel)")
 #endif
@@ -814,6 +818,16 @@ int main(int argc, char **argv) {
     }
     if(not hd.empty() and not s->mac->attach_hd(hd)) {
       std::cerr << "cannot open hard disk image " << hd << "\n";
+      return -1;
+    }
+    s->mac->serial_out = [](int ch, uint8_t v) {
+      if(ch == 0) {
+	fputc(v, stdout);
+	fflush(stdout);
+      }
+    };
+    if(not nvram.empty() and not s->mac->nvram_open(nvram)) {
+      std::cerr << "cannot read NVRAM image " << nvram << "\n";
       return -1;
     }
     if(not input.empty() and not s->mac->input_open(input)) {
@@ -1360,6 +1374,11 @@ int main(int argc, char **argv) {
 	win_nack_held(&g_win, held);
       }
     }
+    if(snoop_every and ((globals::cycle % snoop_every) == 0)) {
+      dma_line_t d;
+      d.line = snoop_line & ~15u;
+      g_dma_lines.push_back(d);
+    }
     /* the ARM: drain the capture ring into the board, once DMA has landed */
     while(g_dma_lines.empty() and win_service_one(&g_win)) {
       last_retire = 0;
@@ -1493,6 +1512,7 @@ int main(int argc, char **argv) {
 	    << g_dma_lines.size() << " still queued)\n";
   if(s->mac) {
     s->mac->report();
+    s->mac->nvram_save();
   }
   if(s->mac and not fbdump.empty()) {
     s->mac->fb_dump(fbdump.c_str());

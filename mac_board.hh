@@ -244,6 +244,15 @@ public:
   /* a CD-ROM image on the external bus, SCSI ID 3 */
   bool attach_cdrom(const std::string &path);
   bool attach_hd(const std::string &path);
+  /* --nvram: the 8KB NVRAM (Open Firmware's variables among it) from this
+   * file, if it exists (else all zeros, as before), and back to it at exit
+   * (nvram_save) */
+  bool nvram_open(const std::string &path);
+  /* the ESCC's serial ports (channel 0 = A, the modem port: Open Firmware's
+   * ttya): what the Mac transmits, if set; and a byte for it to receive */
+  std::function<void(int, uint8_t)> serial_out;
+  void serial_in(int ch, uint8_t v);
+  void nvram_save() const;
 
   /* after each execPPC: run the device events due (DingusPPC's
    * ppc_exec_inner / process_events).  insn = an instruction completed;
@@ -426,6 +435,7 @@ private:
   void snd_out_stop();
   uint16_t nvram_addr_hi = 0;
   uint8_t nvram[8192] = {0};
+  std::string nvram_path;
   uint64_t gc_ld(uint32_t off, uint32_t size);
   void gc_st(uint32_t off, uint32_t size, uint64_t v);
 

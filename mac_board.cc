@@ -68,6 +68,11 @@ mac_board_t::mac_board_t(state_t *s) : s(s) {
   curio = new sc53c94_t(this, scsi_curio_bus, 1u << 0x0c);
   swim3 = new mac_swim3_t(this, 1u << 0x13);
   escc = new mac_escc_t();
+  escc->tx = [this](int ch, uint8_t v) {
+    if(serial_out) {
+      serial_out(ch, v);
+    }
+  };
   floppy_dma = new mac_dbdma_t(this, 1u << 0x01);
   mesh_dma = new mac_dbdma_t(this, 1u << 0x0a);
   mesh_dma->dev = mesh;
@@ -150,6 +155,34 @@ void mac_board_t::dma_wr8(uint32_t a, uint8_t v) {
       dma_mirror->mem.set<uint8_t>(a, v);
     }
   }
+}
+
+void mac_board_t::serial_in(int ch, uint8_t v) {
+  escc->rx_push(ch, v);
+}
+
+bool mac_board_t::nvram_open(const std::string &path) {
+  nvram_path = path;
+  FILE *fp = fopen(path.c_str(), "rb");
+  if(fp == nullptr) {
+    return true;   /* a new file: written at exit */
+  }
+  const size_t n = fread(nvram, 1, sizeof(nvram), fp);
+  fclose(fp);
+  return n == sizeof(nvram);
+}
+
+void mac_board_t::nvram_save() const {
+  if(nvram_path.empty()) {
+    return;
+  }
+  FILE *fp = fopen(nvram_path.c_str(), "wb");
+  if(fp == nullptr) {
+    fprintf(stderr, "MAC: cannot write NVRAM %s\n", nvram_path.c_str());
+    return;
+  }
+  fwrite(nvram, 1, sizeof(nvram), fp);
+  fclose(fp);
 }
 
 bool mac_board_t::load_rom(const std::string &path) {
@@ -1136,6 +1169,13 @@ void mac_board_t::input_step() {
     }
     else if(c == "fbdump") {
       fb_dump(arg);
+    }
+    else if(c == "serial") {
+      /* a line typed on the modem port (Open Firmware's ttya), then return */
+      for(const char *p = arg; *p; p++) {
+	escc->rx_push(0, static_cast<uint8_t>(*p));
+      }
+      escc->rx_push(0, '\r');
     }
     else if(c == "pos") {
       int x, y;
