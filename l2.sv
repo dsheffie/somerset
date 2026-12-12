@@ -992,7 +992,7 @@ module l2(clk,
 	  end
      end // always_ff@ (posedge clk)
 `ifdef VERILATOR
-   always_ff@(negedge clk)
+   always_ff@(posedge clk)   /* not negedge: there a tb input changing with the clock reads stale through comb logic */
      begin
 	if(!reset && r_fp && mem_rsp_valid && r_fp_done)
 	  begin
@@ -1004,7 +1004,7 @@ module l2(clk,
 	     $display("L2: second deferred request");
 	     $stop();
 	  end
-     end // always_ff@ (negedge clk)
+     end // always_ff@ (posedge clk)
    /* how often a fill parks, a request is taken under it, and one is deferred */
    longint unsigned c_hum_park, c_hum_take, c_hum_def;
    always_ff@(posedge clk)

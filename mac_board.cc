@@ -86,7 +86,9 @@ mac_board_t::mac_board_t(state_t *s) : s(s) {
 mac_board_t::~mac_board_t() {
   delete cuda;
   delete snd_out_dma;
-  delete[] ctl_vram;
+  if(ctl_vram_owned) {
+    delete[] ctl_vram;
+  }
   delete curio_dma;
   delete mesh_dma;
   delete curio;

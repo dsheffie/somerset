@@ -657,6 +657,7 @@ int main(int argc, char **argv) {
   std::string guest_stdout;
   std::string mac_rom, cdr, hd, input, fbdump;
   uint64_t ff_icnt = 0;
+  uint32_t nack_every = 0;
   uint64_t max_cycle = 1UL << 34, max_icnt = 1UL << 40, mem_lat = 2, heartbeat = 1UL << 36;
   try {
     po::options_description desc("Options");
@@ -681,6 +682,7 @@ int main(int argc, char **argv) {
       ("hd", po::value<std::string>(&hd), "--mac: a hard disk image, written in place (external SCSI ID 0)")
       ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input")
       ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
+      ("nack-every", po::value<uint32_t>(&nack_every), "debug: NACK every Nth held window load (the L2 re-issues it), as a DMA's snoop does")
       ("ff", po::value<uint64_t>(&ff_icnt), "run this many instructions on the ISS first, then resume the RTL from there (--mac, or -s with a kernel)")
 #endif
       ("pipestart", po::value<uint64_t>(&pipestart)->default_value(0), "first retired instruction to log")
@@ -799,6 +801,9 @@ int main(int argc, char **argv) {
   }
   else {
     s->mac = new mac_board_t(s);
+    /* the SoC's RAM (machine.vh PPC_RAM_TOP): the ROM sizes RAM by probing past
+     * its end (ppc_iss keeps the board's 64MB, DingusPPC's lockstep size) */
+    s->mac->ram_size = RAM_SIZE;
     if(not s->mac->load_rom(mac_rom)) {
       std::cerr << mac_rom << " is not a 4MB ROM image\n";
       return -1;
@@ -1337,6 +1342,24 @@ int main(int argc, char **argv) {
       tb->mem_rsp_valid = 1;
     }
     lane1_step();
+    /* the ARM (kansas_arm's snoop_line): while a snoop waits, the window's held
+     * load is NACKed so the L2 can take it; --nack-every NACKs some anyway */
+    {
+      const uint32_t held = (static_cast<uint32_t>(tb->win_pend) << 31) | (tb->win_pend_seq & 0x7fffffffu);
+      static uint32_t last_held = 0, n_held = 0;
+      if(held != last_held) {
+	last_held = held;
+	if(held >> 31) {
+	  ++n_held;
+	  if(nack_every and ((n_held % nack_every) == 0)) {
+	    win_nack_held(&g_win, held);
+	  }
+	}
+      }
+      if(g_snoop_req) {
+	win_nack_held(&g_win, held);
+      }
+    }
     /* the ARM: drain the capture ring into the board, once DMA has landed */
     while(g_dma_lines.empty() and win_service_one(&g_win)) {
       last_retire = 0;
@@ -1464,7 +1487,8 @@ int main(int argc, char **argv) {
     passed = true;
   }
   std::cout << "window: " << g_win.reads << " loads, " << g_win.stores << " stores, "
-	    << g_win.bad_records << " bad records\n";
+	    << g_win.bad_records << " bad records, " << g_win.nacks << " loads NACKed ("
+	    << g_win.skipped << " skipped)\n";
   std::cout << "dma line snoops = " << g_snoops << ", " << g_out_snoops << " of them outbound ("
 	    << g_dma_lines.size() << " still queued)\n";
   if(s->mac) {

@@ -236,6 +236,11 @@ public:
   void st(uint32_t pa, uint32_t size, uint64_t v);
   void report() const;
   bool fb_dump(const char *path) const;   /* mac_control.cc */
+  /* the screen for a live display (kansas_arm's x_display): the mode, false
+   * if none yet; then row y as 0x00RRGGBB pixels (width of them), from vram
+   * (another mapping of the same 4MB; nullptr: the board's own) */
+  bool fb_mode(int &width, int &height) const;
+  void fb_row(int y, uint32_t *rgb, const uint8_t *vram = nullptr) const;
   /* a CD-ROM image on the external bus, SCSI ID 3 */
   bool attach_cdrom(const std::string &path);
   bool attach_hd(const std::string &path);
@@ -249,6 +254,17 @@ public:
   bool input_open(const std::string &path);
   void input_step();
   uint64_t input_wake = ~0ull;
+  /* live host input (kansas_arm's x_display), as the script's: an ADB key
+   * code, the mouse steered to a screen point, its button */
+  void host_key(uint8_t code, bool up) {
+    cuda->key_event(code, up);
+  }
+  void host_mouse(int x, int y) {
+    cuda->mouse_target(x, y);
+  }
+  void host_button(bool down) {
+    cuda->mouse_button(down);
+  }
 
   /* the timebase and the decrementer (DingusPPC's calc_tbr_value etc) */
   uint64_t tb_read();
@@ -284,6 +300,9 @@ public:
   uint8_t *soc_vram() const {
     return ctl_vram;
   }
+  /* kansas_arm: Control's VRAM is the FPGA's DDR (kansas_soc VRAM_DDR), which
+   * the core's lane 0 serves; the board keeps using it through ctl_vram */
+  void use_vram(uint8_t *p);
   /* Grand Central's interrupt inputs (DingusPPC's ack_int_common) */
   void gc_irq(uint32_t bit, bool level);
 
@@ -343,6 +362,7 @@ private:
   /* Control (mac_control.cc, DingusPPC's ControlVideo): 4MB of VRAM in both
    * banks, an AppleVision 1710 (sense 6 / 0x2b), the RaDACal DAC on IOBus 1 */
   uint8_t *ctl_vram = nullptr;
+  bool ctl_vram_owned = true;
   uint32_t ctl_io_base = 0, ctl_regs_base = 0, ctl_vram_base = 0;
   uint32_t ctl_swatch_ctrl = 0, ctl_clock_divider = 0, ctl_row_words = 0, ctl_fb_base = 0;
   bool ctl_display_enabled = false;

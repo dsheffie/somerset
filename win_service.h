@@ -1,4 +1,4 @@
-/* copied unchanged from electric-vlasic arm/common/win_service.h (f5a3a52, same author) */
+/* from electric-vlasic arm/common/win_service.h (f5a3a52, same author), plus Kodiak's NACK */
 #ifndef __WIN_SERVICE_H__
 #define __WIN_SERVICE_H__
 /* ARM side of the I/O window (rtl/common/arm_window.sv), shared by both
@@ -16,7 +16,14 @@
  * lives in slot (n-1) mod WIN_N; prod (records written) is at staging
  * +WIN_PROD; cons is ours, doorbelled after each record.  The answer:
  * WIN_DB_ANS_LO = lanes 0-3, WIN_DB_ANS_HI = lanes 4-7, then WIN_DB_ANS_SEQ =
- * recno[13:0].
+ * {retry, recno[13:0]}.
+ *
+ * NACK (retry, Kodiak's win_service.h): while the core waits for a held READ,
+ * its L2 cannot take a snoop, so a DMA that must snoop would wait for the core
+ * while the core waits for us.  The snoop's wait loop calls win_nack_held():
+ * the held load is answered "retry" (no data), the L2 serves the snoop and then
+ * re-issues the load as a new record; the NACKed record is dropped unperformed
+ * when the ring reaches it, so a read with side effects happens once.
  *
  * The board sees one naturally aligned little-endian access of 1, 2, 4 or 8
  * bytes per record (axpcore issues nothing else uncached), at the whole
@@ -55,14 +62,45 @@ struct win_dev_t {
   void (*write)(void *ctx, uint64_t pa, uint64_t v, uint32_t bytes);
 };
 
+static const uint32_t WIN_ANS_RETRY = 1u << 30;
+
 struct win_svc_t {
   volatile uint8_t *stg;     /* the staging region */
   void (*doorbell)(void *ctx, uint32_t reg, uint32_t v);
   void *db_ctx;
   win_dev_t dev;
   uint32_t cons;             /* ARM-owned: records consumed */
-  uint64_t stores, reads, bad_records;
+  uint32_t cur;              /* {1, recno[13:0]} of the record being served, 0 none (recno 0 is a record) */
+  /* NACKed recnos[13:0] not yet reached in the ring, oldest first: increasing,
+   * and the ring is drained in order, so a FIFO the size of the ring holds them */
+  uint32_t nackq[WIN_N];
+  uint32_t nq_head, nq_tail;
+  uint64_t stores, reads, bad_records, nacks, skipped;
 };
+
+/* held = the PL's held-load register, {pending, recno[30:0]} (S00 read 0x21;
+ * kansas_soc win_pend, win_pend_seq): NACK that load, unless it is the record
+ * being served (that one we answer) */
+static inline void win_nack_held(win_svc_t *w, uint32_t held) {
+  if(not (held >> 31)) {
+    return;
+  }
+  const uint32_t recno = held & 0x3fff;
+  if((recno | (1u << 31)) == w->cur) {
+    return;
+  }
+  if((w->nq_tail != w->nq_head) and (w->nackq[(w->nq_tail - 1) & (WIN_N - 1)] == recno)) {
+    return;   /* already NACKed (the PL clears its held flag a cycle later) */
+  }
+  if(w->nq_tail - w->nq_head == WIN_N) {
+    fprintf(stderr, "win: NACK queue full\n");
+    ++w->bad_records;
+    return;
+  }
+  w->nackq[w->nq_tail++ & (WIN_N - 1)] = recno;
+  w->doorbell(w->db_ctx, WIN_DB_ANS_SEQ, recno | WIN_ANS_RETRY);
+  ++w->nacks;
+}
 
 static inline void win_init(win_svc_t *w, volatile uint8_t *stg,
 			    void (*doorbell)(void *, uint32_t, uint32_t), void *db_ctx,
@@ -103,6 +141,15 @@ static inline bool win_service_one(win_svc_t *w) {
 	    static_cast<unsigned long long>(h), w->cons & (WIN_N - 1), (w->cons + 1) & 0x3fff);
     ++w->bad_records;
   }
+  if((w->nq_tail != w->nq_head) and (w->nackq[w->nq_head & (WIN_N - 1)] == recno)) {
+    /* NACKed: the core re-issued it as a later record */
+    ++w->nq_head;
+    ++w->skipped;
+    ++w->cons;
+    w->doorbell(w->db_ctx, WIN_DB_CONS, w->cons);
+    return true;
+  }
+  w->cur = recno | (1u << 31);
   const uint64_t pa = qw + off;
   const uint64_t vmask = (bytes == 8) ? ~0ULL : ((1ULL << (8 * bytes)) - 1);
   if(type == 0) {
@@ -117,6 +164,7 @@ static inline bool win_service_one(win_svc_t *w) {
     win_wmb();
     w->doorbell(w->db_ctx, WIN_DB_ANS_SEQ, recno);
   }
+  w->cur = 0;
   ++w->cons;
   w->doorbell(w->db_ctx, WIN_DB_CONS, w->cons);
   return true;

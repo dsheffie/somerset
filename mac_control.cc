@@ -4,6 +4,7 @@
  * what the guest can read back and the VBL interrupt's timing. */
 #include <cstdio>
 #include <cstring>
+#include <vector>
 #include "mac_board.hh"
 
 static const uint32_t VRAM_BE_APERTURE = 0x800000u;
@@ -497,11 +498,14 @@ void mac_board_t::dac_st(uint32_t a, uint16_t v) {
 
 /* the visible frame as a binary PPM (VideoCtrlBase's convert_frame_* and
  * ControlVideo::update_fb_ptr), for looking at a headless run */
-bool mac_board_t::fb_dump(const char *path) const {
-  if(ctl_width <= 0 or ctl_height <= 0) {
-    fprintf(stderr, "MAC: no display mode to dump\n");
-    return false;
-  }
+bool mac_board_t::fb_mode(int &width, int &height) const {
+  width = ctl_width;
+  height = ctl_height;
+  return (ctl_width > 0) and (ctl_height > 0);
+}
+
+void mac_board_t::fb_row(int y, uint32_t *rgb, const uint8_t *vram) const {
+  const uint8_t *v = vram ? vram : ctl_vram;
   uint32_t base = ctl_fb_base;
   if(ctl_swatch[HAL - 1] != ctl_swatch[PIPE_DELAY - 1] + 1 or ctl_depth == 32 or
      (ctl_depth == 16 and ctl_width == 1280)) {
@@ -510,33 +514,54 @@ bool mac_board_t::fb_dump(const char *path) const {
   if(dac_dbl_buf_cr == 0) {
     base += 0x200000;   /* both banks populated */
   }
+  const uint32_t row = base + static_cast<uint32_t>(y * ctl_pitch);
+  for(int x = 0; x < ctl_width; x++) {
+    if(ctl_depth == 8) {
+      rgb[x] = ctl_palette[v[(row + x) & (VRAM_SIZE - 1)]];
+    }
+    else if(ctl_depth == 16) {
+      const uint32_t a = (row + 2 * x) & (VRAM_SIZE - 2);
+      const uint32_t c = (static_cast<uint32_t>(v[a]) << 8) | v[a + 1];
+      rgb[x] = (((c << 9) & 0xf80000u) | ((c << 4) & 0x070000u)) | (((c << 6) & 0xf800u) | ((c << 1) & 0x0700u)) |
+	(((c << 3) & 0xf8u) | ((c >> 2) & 0x07u));
+    }
+    else {
+      const uint32_t a = (row + 4 * x) & (VRAM_SIZE - 4);
+      rgb[x] = rd_be(&v[a], 4) & 0xffffffu;
+    }
+  }
+}
+
+bool mac_board_t::fb_dump(const char *path) const {
+  int w = 0, h = 0;
+  if(not fb_mode(w, h)) {
+    fprintf(stderr, "MAC: no display mode to dump\n");
+    return false;
+  }
   FILE *fp = fopen(path, "wb");
   if(fp == nullptr) {
     return false;
   }
-  fprintf(fp, "P6\n%d %d\n255\n", ctl_width, ctl_height);
-  for(int y = 0; y < ctl_height; y++) {
-    const uint32_t row = base + static_cast<uint32_t>(y * ctl_pitch);
-    for(int x = 0; x < ctl_width; x++) {
-      uint32_t rgb = 0;
-      if(ctl_depth == 8) {
-	rgb = ctl_palette[ctl_vram[(row + x) & (VRAM_SIZE - 1)]];
-      }
-      else if(ctl_depth == 16) {
-	const uint32_t a = (row + 2 * x) & (VRAM_SIZE - 2);
-	const uint32_t c = (static_cast<uint32_t>(ctl_vram[a]) << 8) | ctl_vram[a + 1];
-	rgb = (((c << 9) & 0xf80000u) | ((c << 4) & 0x070000u)) | (((c << 6) & 0xf800u) | ((c << 1) & 0x0700u)) |
-	  (((c << 3) & 0xf8u) | ((c >> 2) & 0x07u));
-      }
-      else {
-	const uint32_t a = (row + 4 * x) & (VRAM_SIZE - 4);
-	rgb = rd_be(&ctl_vram[a], 4);
-      }
-      const uint8_t px[3] = {static_cast<uint8_t>(rgb >> 16), static_cast<uint8_t>(rgb >> 8), static_cast<uint8_t>(rgb)};
+  fprintf(fp, "P6\n%d %d\n255\n", w, h);
+  std::vector<uint32_t> line(w);
+  for(int y = 0; y < h; y++) {
+    fb_row(y, line.data());
+    for(int x = 0; x < w; x++) {
+      const uint8_t px[3] = {static_cast<uint8_t>(line[x] >> 16), static_cast<uint8_t>(line[x] >> 8),
+			     static_cast<uint8_t>(line[x])};
       fwrite(px, 3, 1, fp);
     }
   }
   fclose(fp);
-  fprintf(stderr, "MAC: wrote %dx%d %d bpp frame to %s\n", ctl_width, ctl_height, ctl_depth, path);
+  fprintf(stderr, "MAC: wrote %dx%d %d bpp frame to %s\n", w, h, ctl_depth, path);
   return true;
+}
+
+void mac_board_t::use_vram(uint8_t *p) {
+  memcpy(p, ctl_vram, VRAM_SIZE);
+  if(ctl_vram_owned) {
+    delete[] ctl_vram;
+  }
+  ctl_vram = p;
+  ctl_vram_owned = false;
 }
