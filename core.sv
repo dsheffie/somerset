@@ -1944,8 +1944,9 @@ module core(clk,
    	      * which the restart re-executes -- so it must not count as retired (an IRQ
    	      * uop never retires either: it commits through the fault path). */
    	     /* somerset: a cracked instruction's uop0 neither (its uop1 retires it) */
-   	     retire_valid <= t_retire & !is_xflush(t_rob_head.opcode) & !t_rob_head.crack0;
-	     retire_two_valid <= t_retire_two;
+   	     /* (an update pair retiring as a unit reports in slot 1: same pc) */
+   	     retire_valid <= t_retire & !is_xflush(t_rob_head.opcode) & (!t_rob_head.crack0 | t_retire_two);
+	     retire_two_valid <= t_retire_two & !t_rob_head.crack0;
    	     retire_pc <= t_rob_head.pc;
 	     retire_two_pc <= t_rob_next_head.pc;
 `ifdef VERILATOR
@@ -2585,12 +2586,20 @@ module core(clk,
 				    * already excluded above, which covers the restart / drain paths
 				    * and a not-taken branch-likely. */
 				   & (t_rob_head.is_br ? !t_rob_next_head.is_br : 1'b1)
-				   & !t_rob_head.crack0   /* somerset: uop0 of a cracked instruction retires alone too */
+				   & !t_rob_head.crack0   /* somerset: uop0 of a cracked instruction retires alone (an update pair: below) */
 				   & !t_rob_next_head.crack0
 				   & !t_rob_next_head.is_ret
 				   & !t_rob_next_head.is_call
 				   & ~single_step;
 `endif
+		    /* an update pair retires both uops in one cycle or neither: the
+		     * add alone would leave the load at the head, where a snoop mark
+		     * read a cycle late replays it at the shared pc and runs the add
+		     * twice */
+		    if(t_upd_pair)
+		      begin
+			 t_retire_two = t_retire & !t_rob_head.faulted;
+		      end
 		    /* FP ops retiring this cycle: their FPSCR effects, in order
 		     * (exec.sv; the serializing FP ops wrote theirs in place) */
 		    if(t_retire & t_rob_head.fp_set_flags)
@@ -4219,6 +4228,12 @@ module core(clk,
 				   r_rob_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
 	t_upd_pair = t_rob_head.crack0 && (t_rob_head.opcode == S_ADD) &&
 		     (r_rob_next_head_ptr != r_rob_tail_ptr) && is_load(opcode_t'(t_rob_next_head.opcode));
+	/* the add does not retire before its load is even in the ROB (in order,
+	 * it is the next entry, so this waits only on allocation) */
+	if(t_rob_head.crack0 && (t_rob_head.opcode == S_ADD) && (r_rob_next_head_ptr == r_rob_tail_ptr))
+	  begin
+	     t_rob_head_complete = 1'b0;
+	  end
 	if(t_upd_pair)
 	  begin
 	     t_rob_head_complete = t_rob_head_complete & t_rob_next_head_complete;
