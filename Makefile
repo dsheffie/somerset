@@ -70,7 +70,7 @@ CXXFLAGS += -DSTORE_CHECK
 VFLAGS_EXTRA += +define+ENABLE_STORE_CHECK
 endif
 
-DEP = $(OBJ:.o=.d) iss_main.d top_kansas.d   # iss_main.o: ppc_iss only; top_kansas.o: kansas_core only
+DEP = $(OBJ:.o=.d) iss_main.d   # iss_main.o: ppc_iss only
 
 EXE = ooo_core
 
@@ -100,23 +100,9 @@ obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
 	$(VERILATOR) -cc core_l1d_l1i.sv +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
 
-# kansas_core: Kansas, the Mac SoC (kansas_soc.sv: core_l1d_l1i, the physical
-# decode, arm_window.sv) under top.cc -DKANSAS_SOC.  Verilated with --prefix
-# Vcore_l1d_l1i into obj_kansas, so top.cc drives it as it drives the bare core.
-KANSAS_OBJ = $(patsubst top.o,top_kansas.o,$(OBJ))
-
-kansas_core : $(KANSAS_OBJ) obj_kansas/Vcore_l1d_l1i__ALL.a $(SF_LIB)
-	$(CXX) $(CXXFLAGS) $(KANSAS_OBJ) obj_kansas/Vcore_l1d_l1i__ALL.a $(SF_LIB) $(LIBS) -o kansas_core
-
-top_kansas.o: top.cc win_service.h obj_kansas/Vcore_l1d_l1i__ALL.a
-	$(CXX) -MMD $(CXXFLAGS) -DKANSAS_SOC -Iobj_kansas -c $< -o $@
-
-kansas_soc.sv : core_l1d_l1i.sv kansas_soc.tmpl gen_kansas_soc.py
-	python3 gen_kansas_soc.py core_l1d_l1i.sv kansas_soc.tmpl > $@
-
-obj_kansas/Vcore_l1d_l1i__ALL.a : $(SV_SRC) kansas_soc.sv arm_window.sv
-	$(VERILATOR) -cc kansas_soc.sv --top-module kansas_soc --prefix Vcore_l1d_l1i --Mdir obj_kansas +define+KANSAS_SOC +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
-	$(MAKE) OPT_FAST="-O3 -flto" -C obj_kansas -f Vcore_l1d_l1i.mk
+# kansas_core, the Kansas SoC co-sim (the Mac SoC around this core), lives in
+# the kansas repo (tb/Makefile), which pins this one as a submodule and builds
+# top.cc with -DKANSAS_SOC.
 
 gen_html : gen_html.cc pipeline_record.hh
 	$(CXX) -MMD $(CXXFLAGS) gen_html.cc $(LIBS) -o gen_html
@@ -126,7 +112,7 @@ gen_html : gen_html.cc pipeline_record.hh
 
 
 clean:
-	rm -rf $(EXE) $(OBJ) $(DEP) obj_dir kansas_core top_kansas.o obj_kansas
+	rm -rf $(EXE) $(OBJ) $(DEP) obj_dir
 
 # standalone somerset (32-bit PowerPC) ISS: no verilator, no devices
 PPC_ISS_OBJ = iss_main.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_control.o mac_swim3.o mac_escc.o fp_iss.o disassemble.o loadelf.o helper.o sparse_mem.o
