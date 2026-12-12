@@ -346,6 +346,8 @@ module core_l1d_l1i(clk,
 
    logic 				  head_of_rob_ptr_valid;
    logic [`LG_ROB_ENTRIES-1:0] 		  head_of_rob_ptr;
+   logic 				  nonspec_rob_ptr_valid;
+   logic [`LG_ROB_ENTRIES-1:0] 		  nonspec_rob_ptr;
    
 
    wire 				  flush_req_l1i, flush_req_l1d;
@@ -1072,8 +1074,8 @@ module core_l1d_l1i(clk,
 	       .clk(clk),
 	       .reset(w_reset),
 	       .state(l1d_state),
-	       .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
-	       .head_of_rob_ptr(head_of_rob_ptr),
+	       .nonspec_rob_ptr_valid(nonspec_rob_ptr_valid),
+	       .nonspec_rob_ptr(nonspec_rob_ptr),
 	       .retired_rob_ptr_valid(retired_rob_ptr_valid),
 	       .retired_rob_ptr_two_valid(retired_rob_ptr_two_valid),
 	       .retired_rob_ptr(retired_rob_ptr),
@@ -1291,6 +1293,8 @@ module core_l1d_l1i(clk,
 	     .dead_rob_mask(dead_rob_mask),	     
 	     .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	     .head_of_rob_ptr(head_of_rob_ptr),
+	     .nonspec_rob_ptr_valid(nonspec_rob_ptr_valid),
+	     .nonspec_rob_ptr(nonspec_rob_ptr),
 	     .resume_pc(resume_pc),
 	     .halt_no_flush(halt_no_flush),
 	     .oea(oea),

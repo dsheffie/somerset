@@ -63,6 +63,8 @@ module core(clk,
 	    reset,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
+	    nonspec_rob_ptr_valid,
+	    nonspec_rob_ptr,
 	    resume,
 	    memq_empty,
 	    drain_ds_complete,
@@ -195,6 +197,10 @@ module core(clk,
    
    output logic head_of_rob_ptr_valid;
    output logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
+   /* the oldest op that can still fault or redirect (the fault queue's head):
+    * a memory op there is non-speculative (the l1d's test, not the ROB head) */
+   output logic nonspec_rob_ptr_valid;
+   output logic [`LG_ROB_ENTRIES-1:0] nonspec_rob_ptr;
    input logic resume;
    /* an arch fault halts without writing back the caches (the testbench's
     * --user syscalls that write no guest memory; tied 0 otherwise) */
@@ -4041,6 +4047,109 @@ module core(clk,
 	  end
      end // always_ff
 
+   /* the fault queue: the ROB entries of every uop that can fault or redirect
+    * (memory ops, branches, FP, II -- illegal, privileged, sc, fetch faults,
+    * interrupts --, traps, flushes, restarts, serializing ops), in program order.
+    * Pushed at allocation, popped as they leave the ROB (retire or head bump),
+    * cleared with the ROB.  A memory op at its head has nothing older that can
+    * still fault or redirect: only plain ALU ops (a cracked update load's add)
+    * can be in front of it, so it is non-speculative.  The l1d's test for an
+    * uncached access, a walk under a cached fault, M = 0 and fences, which as
+    * "at the ROB head" deadlocked lbzux r6,r10,r6: its add at the head waited
+    * on the load, the load on reaching the head.  The registered head is the
+    * next-state one, exact: a slot freed this cycle is never matched stale. */
+   function automatic logic may_fault(input uop_t u);
+      return u.is_mem | u.is_br | u.is_fp | (u.op == II) | (u.op == P_TW) |
+	(u.op == S_FLUSH) | u.must_restart | u.serializing_op;
+   endfunction // may_fault
+
+   localparam N_FQ = 1 << `LG_ROB_ENTRIES;
+   logic [`LG_ROB_ENTRIES-1:0] r_fq[N_FQ-1:0];
+   logic [`LG_ROB_ENTRIES:0]   r_fq_head, n_fq_head, r_fq_tail, n_fq_tail;
+   logic [`LG_ROB_ENTRIES:0]   t_fq_count;
+   logic 		       t_fq_push0, t_fq_push1, t_fq_leave_head;
+   logic [1:0] 		       t_fq_pop;
+   logic [`LG_ROB_ENTRIES-1:0] t_fq0, t_fq1;
+   logic 		       r_nonspec_valid;
+   logic [`LG_ROB_ENTRIES-1:0] r_nonspec_ptr;
+
+   always_comb
+     begin
+	t_fq_count = r_fq_tail - r_fq_head;
+	t_fq0 = r_fq[r_fq_head[`LG_ROB_ENTRIES-1:0]];
+	t_fq1 = r_fq[r_fq_head[`LG_ROB_ENTRIES-1:0] + `LG_ROB_ENTRIES'(1)];
+	t_fq_push0 = t_alloc & may_fault(t_uop);
+	t_fq_push1 = t_alloc_two & may_fault(t_uop2);
+	/* the entries leaving the ROB this cycle: the head (retire or bump), and
+	 * the next head when two retire */
+	t_fq_leave_head = t_retire | t_bump_rob_head;
+	t_fq_pop = 2'd0;
+	if(t_fq_leave_head && (t_fq_count != 'd0) && (t_fq0 == r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]))
+	  begin
+	     t_fq_pop = (t_retire_two && (t_fq_count > 'd1) &&
+			 (t_fq1 == r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0])) ? 2'd2 : 2'd1;
+	  end
+	else if(t_retire_two && (t_fq_count != 'd0) && (t_fq0 == r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]))
+	  begin
+	     t_fq_pop = 2'd1;
+	  end
+	n_fq_head = t_clr_rob ? 'd0 : (r_fq_head + {{(`LG_ROB_ENTRIES-1){1'b0}}, t_fq_pop});
+	n_fq_tail = t_clr_rob ? 'd0 :
+		    (r_fq_tail + {{(`LG_ROB_ENTRIES){1'b0}}, t_fq_push0} + {{(`LG_ROB_ENTRIES){1'b0}}, t_fq_push1});
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_fq_head <= 'd0;
+	     r_fq_tail <= 'd0;
+	     r_nonspec_valid <= 1'b0;
+	     r_nonspec_ptr <= 'd0;
+	  end
+	else
+	  begin
+	     r_fq_head <= n_fq_head;
+	     r_fq_tail <= n_fq_tail;
+	     /* the head after this cycle's pushes and pops.  Pops take only
+	      * entries already queued, so the new head is an old entry or, when
+	      * the queue drains to its old tail, the first entry pushed now */
+	     r_nonspec_valid <= ((n_state == ACTIVE) | (n_state == WAIT_FOR_SERIALIZE_AND_RESTART)) &
+				(n_fq_head != n_fq_tail);
+	     r_nonspec_ptr <= (n_fq_head == r_fq_tail) ?
+			      (t_fq_push0 ? r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0] : r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]) :
+			      r_fq[n_fq_head[`LG_ROB_ENTRIES-1:0]];
+	  end
+	if(!t_clr_rob && t_fq_push0)
+	  begin
+	     r_fq[r_fq_tail[`LG_ROB_ENTRIES-1:0]] <= r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0];
+	  end
+	if(!t_clr_rob && t_fq_push1)
+	  begin
+	     r_fq[`LG_ROB_ENTRIES'(r_fq_tail[`LG_ROB_ENTRIES-1:0] + {{(`LG_ROB_ENTRIES-1){1'b0}}, t_fq_push0})] <= r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0];
+	  end
+     end // always_ff
+
+`ifdef VERILATOR
+   /* every fault or redirect must come from a queued op (may_fault): a faulted
+    * head that is not the queue's head is a class may_fault() misses, which
+    * would let a younger memory op act as non-speculative.  A cracked update
+    * load's add carries its load's fault (t_upd_pair): the load is queued */
+   always_ff@(negedge clk)
+     begin
+	if(!reset && (r_state == ACTIVE) && t_rob_head_complete && t_rob_head.faulted &&
+	   !((t_fq_count != 'd0) &&
+	     ((t_fq0 == r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]) ||
+	      (t_upd_pair && (t_fq0 == r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0])))))
+	  begin
+	     $display("[FQMISS] cycle %0d: faulted head pc %x op %0d is not the fault queue's head",
+		      r_cycle, t_rob_head.pc, t_rob_head.opcode);
+	  end
+     end // always_ff
+`endif
+   assign nonspec_rob_ptr_valid = r_nonspec_valid;
+   assign nonspec_rob_ptr = r_nonspec_ptr;
+
    always_comb
      begin
 	n_rob_head_ptr = r_rob_head_ptr;
@@ -4898,6 +5007,8 @@ module core(clk,
 	   .restart_complete(t_restart_complete),
 	   .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	   .head_of_rob_ptr(head_of_rob_ptr),
+	   .nonspec_rob_ptr_valid(nonspec_rob_ptr_valid),
+	   .nonspec_rob_ptr(nonspec_rob_ptr),
 	   .mq_wait(mq_wait),
 	   .uq_wait(uq_wait),
 	   .fp_uq_wait(fp_uq_wait),

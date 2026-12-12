@@ -36,6 +36,8 @@ module exec(clk,
 	    restart_complete,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
+	    nonspec_rob_ptr_valid,
+	    nonspec_rob_ptr,
 	    dbg_exec_snap,
 	    uq_wait,
 	    mq_wait,
@@ -126,6 +128,10 @@ module exec(clk,
    input logic restart_complete;
    input logic head_of_rob_ptr_valid;
    input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
+   /* core.sv's fault queue head: a memory op there is non-speculative (an
+    * uncached load's BLK_UNCACHEABLE releases there, as the l1d admits it) */
+   input logic nonspec_rob_ptr_valid;
+   input logic [`LG_ROB_ENTRIES-1:0] nonspec_rob_ptr;
    output logic [319:0] dbg_exec_snap;   /* STALL_SNAP: head/scheduler/LSU/PRF state for the AXI debug port */
       
    localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);   
@@ -3264,7 +3270,7 @@ module exec(clk,
 		/* LSU-owned blocks release when the stores they wait on have drained (or,
 		 * for BLK_SB_DATA, have their data); the wait mask drops freed slots */
 		t_blk_release[i] = ((r_mem_sched_blk[i] == BLK_UNCACHEABLE) &&
-				    (head_of_rob_ptr_valid && (head_of_rob_ptr == r_mem_sched_uops[i].rob_ptr))) ||
+				    (nonspec_rob_ptr_valid && (nonspec_rob_ptr == r_mem_sched_uops[i].rob_ptr))) ||
 				   ((r_mem_sched_blk[i] == BLK_SB_CONFLICT) && ((r_mem_sched_blk_st[i] & ~t_mem_free_entry) == 'd0)) ||
 				   ((r_mem_sched_blk[i] == BLK_TLB) && !mem_tlb_busy) ||
 				   ((r_mem_sched_blk[i] == BLK_SB_DATA) &&
