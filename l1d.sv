@@ -377,9 +377,7 @@ module l1d(clk,
    function logic [15:0] make_mask(mem_req_t r);
       logic [15:0]		  t_m;
       logic [31:0]		  t_m32;
-      logic			  b,s,w;
-      if(r.op == MEM_LD || r.op == MEM_SD)
-	return 16'hff << {r.addr[DWORD_START], 3'b0};
+      logic			  b,s,w,d;
       /* somerset: a split load's halves read the aligned word holding addr */
       if(r.op == MEM_LWL || r.op == MEM_LWR)
 	return 16'h000f << {r.addr[3:2], 2'b00};
@@ -387,10 +385,12 @@ module l1d(clk,
       b = 	(r.op == MEM_SB | r.op == MEM_LB | r.op == MEM_LBU | r.op == MEM_LDSTUB);
       s = 	(r.op == MEM_SH | r.op == MEM_LH | r.op == MEM_LHU);
       w = 	(r.op == MEM_SW | r.op == MEM_LW | r.op == MEM_SWAP | r.op == MEM_CAS);
+      d = 	(r.op == MEM_SD | r.op == MEM_LD);
       
       t_m = b ? 16'h0001 :
 	    s ? 16'h0003 :
 	    w ? 16'h000f :
+	    d ? 16'h00ff :
 	    16'hffff;
 
       /* somerset: any byte offset; the bytes past the line are a crossing
@@ -438,6 +438,14 @@ function logic [31:0] lwr_merge(logic [31:0] w, logic [31:0] old, logic [1:0] k)
    return r;
 endfunction
 
+/* somerset: the doubleword at a word offset in the line (a word-aligned
+ * lfd, as the 604 allows; one crossing the line is a split load) */
+function logic [63:0] select_cl64w(logic [L1D_CL_LEN_BITS-1:0] cl, logic [1:0] pos);
+   return (pos == 2'd0) ? cl[63:0] :
+	  (pos == 2'd1) ? cl[95:32] :
+	  cl[127:64];
+endfunction
+
 /* the final value of a split load (req.split_w) */
 function logic [31:0] split_fin(logic [31:0] v, logic [1:0] split_w);
    return (split_w == 2'd1) ? {16'd0, v[31:16]} : (split_w == 2'd2) ? {{16{v[31]}}, v[31:16]} : v;
@@ -470,27 +478,6 @@ function logic [63:0] bswap64(logic [63:0] x);
    return {x[7:0],x[15:8],x[23:16],x[31:24],x[39:32],x[47:40],x[55:48],x[63:56]};
 endfunction
 
-function logic [L1D_CL_LEN_BITS-1:0] merge_cl64(logic [L1D_CL_LEN_BITS-1:0] cl, logic [63:0] w64, logic [LG_DWORDS_PER_CL-1:0] pos);
-   logic [L1D_CL_LEN_BITS-1:0] cl_out;
-   case(pos)
-     1'd0:
-       cl_out = {cl[127:64], w64};
-     1'd1:
-       cl_out = {w64, cl[63:0]};
-   endcase
-   return cl_out;
-endfunction
-
-function logic [63:0] select_cl64(logic [L1D_CL_LEN_BITS-1:0] cl, logic [LG_DWORDS_PER_CL-1:0] pos);
-   logic [63:0] w64;
-   case(pos)
-     1'd0:
-       w64 = cl[63:0];
-     1'd1:
-       w64 = cl[127:64];
-   endcase
-   return w64;
-endfunction
    
    logic 				  r_got_req, r_last_wr, n_last_wr;
    logic 				  r_last_rd, n_last_rd;
@@ -1169,6 +1156,7 @@ endfunction
 	     r_sb_op[r_req2.lsu_idx] <= r_req2.op;
 	     r_sb_cached[r_req2.lsu_idx] <= t_remapped_req2.cached;
 	     r_sb_split[r_req2.lsu_idx] <= ((r_req2.op == MEM_SW) & (r_req2.addr[3:0] > 4'd12)) |
+					   ((r_req2.op == MEM_SD) & (r_req2.addr[3:0] > 4'd8)) |
 					   ((r_req2.op == MEM_SH) & (r_req2.addr[3:0] == 4'd15));
 	  end
 	if(t_sb_wr_hi)
@@ -2394,12 +2382,15 @@ endfunction
 	    end
 	  MEM_LWR:
 	    begin
-	       t_rsp_data2 = {32'd0, split_fin(lwr_merge(t_bswap_w32_2, r_req2.data[31:0], r_req2.addr[1:0]), r_req2.split_w)};
+	       /* split_w 3: a crossing lfd's low word, under the high word from
+		* its first half */
+	       t_rsp_data2 = (r_req2.split_w == 2'd3) ? {r_req2.data[31:0], t_bswap_w32_2} :
+			     {32'd0, split_fin(lwr_merge(t_bswap_w32_2, r_req2.data[31:0], r_req2.addr[1:0]), r_req2.split_w)};
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LD:
 	    begin
-	       t_rsp_data2 = bswap64(select_cl64(t_data2, r_req2.addr[DWORD_START]));
+	       t_rsp_data2 = bswap64(select_cl64w(t_data2, r_req2.addr[3:2]));
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  default:
@@ -2494,13 +2485,14 @@ endfunction
 	    end
 	  MEM_LWR:
 	    begin
-	       t_rsp_data = {32'd0, split_fin(lwr_merge(t_bswap_w32, r_req.data[31:0], r_req.addr[1:0]), r_req.split_w)};
+	       t_rsp_data = (r_req.split_w == 2'd3) ? {r_req.data[31:0], t_bswap_w32} :
+			    {32'd0, split_fin(lwr_merge(t_bswap_w32, r_req.data[31:0], r_req.addr[1:0]), r_req.split_w)};
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LD:
 	    begin
 	       /* High word at addr, low word at addr+4 (big-endian doubleword). */
-	       t_rsp_data = bswap64(select_cl64(t_data, r_req.addr[DWORD_START]));
+	       t_rsp_data = bswap64(select_cl64w(t_data, r_req.addr[3:2]));
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_SB:
@@ -2525,18 +2517,12 @@ endfunction
 	       endcase // case (r_req.addr[1:0])
 	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
 	    end
-	  MEM_SH, MEM_SW:
+	  MEM_SH, MEM_SW, MEM_SD:
 	    begin
 	       /* somerset: at any byte offset in the line; a line-crossing store
 		* commits as two halves (split_hi: the bytes past the first line) */
 	       t_array_data = (t_data & ~expand_mask(make_mask(r_req))) |
 			      sb_line(r_req.op, r_req.addr[3:0], r_req.data[63:0], r_req.split_hi);
-	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
-	    end
-	  MEM_SD:
-	    begin
-	       /* High word at addr, low word at addr+4 (big-endian doubleword). */
-	       t_array_data = merge_cl64(t_data, bswap64(r_req.data[63:0]), r_req.addr[DWORD_START]);
 	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
 	    end
 	  MEM_LDSTUB:
@@ -3280,6 +3266,7 @@ endfunction
 			 t_sb_wr_hi = r_req2.split_hi;
 			 n_core_mem_rsp.partial = !r_req2.split_hi &&
 						  (((r_req2.op == MEM_SW) && (r_req2.addr[3:0] > 4'd12)) ||
+						   ((r_req2.op == MEM_SD) && (r_req2.addr[3:0] > 4'd8)) ||
 						   ((r_req2.op == MEM_SH) && (r_req2.addr[3:0] == 4'd15)));
 			 if(r_req2.split_hi)
 			   begin

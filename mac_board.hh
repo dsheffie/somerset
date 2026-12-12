@@ -206,6 +206,11 @@ private:
   int xfer_dir = 0;   /* 1: to the device, 2: from it */
   bool is_paused = false;
   mac_timer_t interrupt_timer;
+  /* waiting for the testbench's snoop of what it is about to read
+   * (mac_board_t::dma_rd_ready) */
+  bool snoop_waiting = false;
+  mac_timer_t snoop_timer;
+  bool snoop_wait(uint32_t a, uint32_t len);
   void xfer_from_device();
   void xfer_to_device();
   void interpret_cmd();
@@ -262,6 +267,18 @@ public:
    * Control's VRAM BAR (0: not yet set), its wide mode, and the VRAM itself
    * (kansas_soc's lane 0 serves the big-endian aperture from it) */
   state_t *dma_mirror = nullptr;
+  /* ... and once the RTL runs, a DMA write to RAM goes to the testbench
+   * (snooped out of the RTL's caches before it lands) instead of memory */
+  std::function<void(uint32_t, uint8_t)> dma_wr_hook;
+  /* outbound: a DMA engine reads [a, a + len) of RAM only once this says the
+   * range is clean (snooped out of the RTL's caches since it asked); without
+   * the hook, always.  And the host-input helpers' reads of guest memory (not
+   * a device's: no snoop) take the coherent copy, the checker's */
+  std::function<bool(uint32_t, uint32_t)> dma_rd_ready_hook;
+  bool dma_rd_ready(uint32_t a, uint32_t len) {
+    return not dma_rd_ready_hook or dma_rd_ready_hook(a, len);
+  }
+  uint8_t peek8(uint32_t a);
   uint32_t soc_vram_base() const;
   bool soc_vram_wide() const;
   uint8_t *soc_vram() const {

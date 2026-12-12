@@ -558,20 +558,23 @@ typedef struct packed {
  * (reads have no side effects).  Everything else is a device: uncached, so it is
  * reached only from the ROB head, and never fetched from (l1i.sv).  RAM must end
  * where the board's does: the Mac ROM sizes RAM by probing past it and expects
- * all ones.  PPC_RAM_TOP is the Linux board's 128MB (somerset.dts); the Mac model
- * has 64MB (mac_board.hh ram_size).  Without OEA (-u) everything is memory. */
-/* KANSAS_SOC: the Mac SoC build (kansas_soc.sv, Makefile kansas_core): the Mac model's
- * 64MB, its hard-reset MSR (IP: vectors at 0xfff00000) and DEC (all ones, as
- * DingusPPC), and a timebase at 1/5 of the instruction rate -- 12.5 MHz at the
- * board model's 16 ns per instruction (mac_board.cc) */
+ * all ones.  PPC_RAM_TOP is 256MB, the FPGA's guest RAM (as Kodiak's and the
+ * ES40's): the Linux board's (somerset.dts) and the Mac model's (mac_board.hh
+ * ram_size).  Without OEA (-u) everything is memory. */
+/* KANSAS_SOC: the Mac SoC build (kansas_soc.sv, Makefile kansas_core): the Mac's
+ * hard-reset MSR (IP: vectors at 0xfff00000) and DEC (all ones, as
+ * DingusPPC), and a timebase clocked by the cycle counter (TB_CYCLES), once
+ * per TB_DIV cycles: 12.5 MHz at the FPGA's 100 MHz, the 8600's (its 50 MHz
+ * bus / 4).  The co-sim checker takes TB, DEC and the decrementer interrupt
+ * from the RTL (top.cc). */
 `ifdef KANSAS_SOC
-`define PPC_RAM_TOP 36'h04000000
 `define PPC_RESET_MSR (32'd1 << 6)
 `define PPC_RESET_DEC 32'hffffffff
-`define TB_DIV 5
+`define TB_CYCLES
+`define TB_DIV 8
 `endif
 `ifndef PPC_RAM_TOP
-`define PPC_RAM_TOP 36'h08000000
+`define PPC_RAM_TOP 36'h10000000
 `endif
 /* the reset MSR (ME) and DEC of the bare core's testbench (top.cc -s) */
 `ifndef PPC_RESET_MSR

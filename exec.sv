@@ -969,6 +969,10 @@ module exec(clk,
    /* the co-sim checker's mirror of the flag registers (top.cc) */
    import "DPI-C" function void flag_prf_wr(input int ptr, input int data);
    import "DPI-C" function void xer_prf_wr(input int file, input int ptr, input int data);
+   /* checkpoint resume (top.cc): the CR fields (ids 64-71, flag regs 0-7 under
+    * the reset map), CA (72), {SO, OV} (73) and the FPSCR (74) */
+   import "DPI-C" function int have_checkpoint();
+   import "DPI-C" function int ckpt_reg(input int id);
 `endif
    logic [3:0] 			   t_icc_out;
    logic [N_INT_SCHED_ENTRIES-1:0] r_alu_srcC_rdy, t_alu_srcC_match;
@@ -3184,6 +3188,7 @@ module exec(clk,
    /* somerset: a store that crosses the 16-byte line: two commits (the l1d's
     * split_hi), after the first drains */
    wire w_split_st = ((mem_uq.op == SW) & (w_agu[3:0] > 4'd12)) |
+		     ((mem_uq.op == SDC1) & (w_agu[3:0] > 4'd8)) |
 		     ((mem_uq.op == SH) & (w_agu[3:0] == 4'd15));
 
 
@@ -3725,6 +3730,7 @@ module exec(clk,
    /* somerset: a load that crosses a 16-byte line (words past offset 12,
     * halfwords at 15) */
    wire w_split_ld = ((mem_uq.op == LW) & (w_agu[3:0] > 4'd12)) |
+		     ((mem_uq.op == LDC1) & (w_agu[3:0] > 4'd8)) |
 		     (((mem_uq.op == LH) | (mem_uq.op == LHU)) & (w_agu[3:0] == 4'd15));
    assign w_cached = (mem_uq.asi[7:4] != 4'h2) & asi_is_memory(mem_uq.asi);
    assign w_mapped = (mem_uq.asi[7:2] == 6'b000010);
@@ -3842,7 +3848,8 @@ module exec(clk,
 	       t_mem_tail.op = MEM_LD;
 	       t_mem_tail.dst_valid = 1'b1;
 	       t_mem_tail.fp_dst = 1'b1;
-	       t_mem_tail.bad_addr = (w_agu[2:0] != 3'd0) | w_bad_seg_perms;
+	       /* the 604: an FP access only needs word alignment */
+	       t_mem_tail.bad_addr = (w_agu[1:0] != 2'd0) | w_bad_seg_perms;
 	    end
 	  SWC1:
 	    begin
@@ -3858,7 +3865,8 @@ module exec(clk,
 	       t_mem_tail.op = MEM_SD;
 	       t_mem_tail.is_store = 1'b1;
 	       t_mem_tail.dst_valid = 1'b0;
-	       t_mem_tail.bad_addr = (w_agu[2:0] != 3'd0) | w_bad_seg_perms;
+	       /* the 604: word alignment (a line-crossing one: w_split_st) */
+	       t_mem_tail.bad_addr = (w_agu[1:0] != 2'd0) | w_bad_seg_perms;
 	    end
 	  default:
 	    begin
@@ -3870,11 +3878,15 @@ module exec(clk,
 	 * that word (split_w) */
 	if(w_split_ld && !r_mem_uq_commit)
 	  begin
+	     /* a crossing word-aligned lfd: its high word at EA, then its low word
+	      * at EA + 4 (split_w 3) */
 	     t_mem_tail.op = r_mem_sched_ph[r_mem_uq_lsu_idx] ? MEM_LWR : MEM_LWL;
-	     t_mem_tail.addr = r_mem_sched_ph[r_mem_uq_lsu_idx] ? (`REQ_ADDR_WIDTH'(w_agu_la) + `REQ_ADDR_WIDTH'(3)) :
+	     t_mem_tail.addr = r_mem_sched_ph[r_mem_uq_lsu_idx] ?
+			       (`REQ_ADDR_WIDTH'(w_agu_la) + ((mem_uq.op == LDC1) ? `REQ_ADDR_WIDTH'(4) : `REQ_ADDR_WIDTH'(3))) :
 			       `REQ_ADDR_WIDTH'(w_agu_la);
 	     t_mem_tail.data = {32'd0, r_mem_sched_part[r_mem_uq_lsu_idx]};
-	     t_mem_tail.split_w = (mem_uq.op == LHU) ? 2'd1 : (mem_uq.op == LH) ? 2'd2 : 2'd0;
+	     t_mem_tail.split_w = (mem_uq.op == LHU) ? 2'd1 : (mem_uq.op == LH) ? 2'd2 :
+				  (mem_uq.op == LDC1) ? 2'd3 : 2'd0;
 	  end
 	/* a crossing store's second address pass: the next line, alone */
 	if(w_split_st && r_mem_sched_xa[r_mem_uq_lsu_idx] && !r_mem_uq_commit)
@@ -3992,6 +4004,15 @@ module exec(clk,
 	if(reset)
 	  begin
 	     r_icc_prf <= '{default:4'd0};
+`ifdef VERILATOR
+	     if(have_checkpoint() != 0)
+	       begin
+		  for(integer k = 0; k < 8; k = k + 1)
+		    begin
+		       r_icc_prf[k] <= 4'(ckpt_reg(64 + k));
+		    end
+	       end
+`endif
 	  end
 	else
 	  begin
@@ -4033,6 +4054,13 @@ module exec(clk,
 	  begin
 	     r_xca_prf <= '{default:1'b0};
 	     r_xso_prf <= '{default:2'd0};
+`ifdef VERILATOR
+	     if(have_checkpoint() != 0)
+	       begin
+		  r_xca_prf[0] <= 1'(ckpt_reg(72));
+		  r_xso_prf[0] <= 2'(ckpt_reg(73));
+	       end
+`endif
 	  end
 	else
 	  begin
@@ -4178,7 +4206,11 @@ module exec(clk,
 
    always_ff@(posedge clk)
      begin
+`ifdef VERILATOR
+	r_fcsr <= reset ? ((have_checkpoint() != 0) ? 32'(ckpt_reg(74)) : 32'd0) : n_fcsr;
+`else
 	r_fcsr <= reset ? 32'd0 : n_fcsr;
+`endif
      end // always_ff
 `ifdef VERILATOR
    /* the co-sim checker's copy of the FPSCR (top.cc) */

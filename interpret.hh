@@ -135,11 +135,14 @@ public:
   uint32_t ibat[4][2] = {{0}};   /* [n][0] = upper, [n][1] = lower */
   uint32_t dbat[4][2] = {{0}};
   uint32_t hid0 = 0, hid1 = 0, pir = 0, ear = 0, iabr = 0, dabr = 0;
-  /* timebase and decrementer: one tick per instruction (and exception), or
-   * one per tb_div of them (the Mac SoC checker: machine.vh TB_DIV) */
+  /* timebase and decrementer: one tick per instruction (and exception);
+   * none with tb_ext, the Kansas SoC checker's: the RTL clocks them from its
+   * cycle counter (machine.vh TB_CYCLES), and top.cc takes their values and
+   * the decrementer interrupt from it */
   uint64_t tb = 0;
   uint32_t dec = 0;
-  uint32_t tb_div = 1, tb_pre = 0;
+  bool tb_ext = false;
+  int32_t tb_read_rd = -1;   /* tb_ext: the GPR the last TB/DEC read wrote */
   bool dec_pending = false;
   uart16550_t *uart = nullptr;
   /* --mac: the Power Macintosh board (mac_board.hh) owns everything outside RAM */
@@ -162,6 +165,12 @@ public:
    * returns the value the RTL's load read (io_ld_hook); a device store is
    * dropped, but for the sim-control exit */
   uint64_t (*io_ld_hook)(uint32_t pa, uint32_t size) = nullptr;
+  /* set while ld_mem does a page-crossing access byte by byte, for the bytes
+   * after the first: the hook's continuation of one RTL access, not a new one */
+  bool io_ld_cont = false;
+  /* the Kansas checker running the minimal board (kansas_core --sys): its
+   * sim-control store above ram_top still ends the run (io_st) */
+  bool sys_ctl = false;
   /* the RTL checker (top.cc) decides when an interrupt is taken (irq_ext):
    * only on a call with take_irq set to its vector (0x500, 0x900) */
   bool irq_ext = false;

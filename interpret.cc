@@ -160,6 +160,9 @@ static void phys_st(state_t *s, uint32_t pa, T v) {
     return;   /* a ROM store is dropped */
   }
   if(s->ram_top and pa >= s->ram_top) {
+    if(s->sys_ctl and (sizeof(T) == 4) and (pa == SIMCTL_PA)) {
+      io_st(s, pa, 4, static_cast<uint32_t>(v));
+    }
     return;
   }
   if(is_io(s, pa)) {
@@ -281,8 +284,10 @@ static T ld_mem(state_t *s, uint32_t ea) {
   for(uint32_t i = 0; i < sizeof(T); i++) {
     const uint32_t b = ea + i;
     const uint32_t bpa = ((b ^ ea) & ~0xfffu) ? (pa2 | (b & 0xfffu)) : (pa + i);
+    s->io_ld_cont = (i != 0);
     v = static_cast<T>((v << 8) | phys_ld<uint8_t>(s, bpa));
   }
+  s->io_ld_cont = false;
   return v;
 }
 template <typename T>
@@ -411,6 +416,9 @@ static bool oea_spr(state_t *s, uint32_t spr, bool mt, uint32_t rd) {
 	return true;
       }
       reg = &s->dec;
+      if(s->tb_ext and not mt) {
+	s->tb_read_rd = static_cast<int32_t>(rd);
+      }
       break;
     case 25:  reg = &s->sdr1; break;
     case 26:  reg = &s->srr0; break;
@@ -424,6 +432,9 @@ static bool oea_spr(state_t *s, uint32_t spr, bool mt, uint32_t rd) {
 	throw ppc_exc_t{0x700, PX_ILLEGAL};
       }
       s->gpr(rd) = static_cast<uint32_t>((spr == 268) ? tb_now(s) : (tb_now(s) >> 32));
+      if(s->tb_ext) {
+	s->tb_read_rd = static_cast<int32_t>(rd);
+      }
       return true;
     case 284: case 285:   /* TBL/TBU: write only */
       if(not mt) {
@@ -1101,6 +1112,9 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
 	return true;
       }
       const uint32_t ea = (upd ? va : a0) + vb;
+      if(s->oea and (ea & 3)) {
+	align_fault(s, ea, insn);
+      }
       switch(xo)
 	{
 	case 535: case 567: {   /* lfsx lfsux */
@@ -1179,6 +1193,9 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
 	    return false;
 	  }
 	  s->gpr(rd) = static_cast<uint32_t>((tbr == 268) ? tb_now(s) : (tb_now(s) >> 32));
+	  if(s->tb_ext) {
+	    s->tb_read_rd = static_cast<int32_t>(rd);
+	  }
 	  break;
 	}
 	default: break;
@@ -1621,6 +1638,11 @@ static void exec_one(state_t *s) {
 	break;
       }
       const uint32_t ea = (upd ? va : a0) + simm;
+      /* the 604 takes the alignment exception for an FP load/store that is not
+       * word-aligned (604 UM 4.5.6); the RTL splits word-aligned ones */
+      if(s->oea and (ea & 3)) {
+	align_fault(s, ea, insn);
+      }
       switch(opcd & ~1u)
 	{
 	case 48: {   /* lfs */
@@ -1683,8 +1705,7 @@ void execPPC(state_t *s) {
   s->sync_exc = false;
   /* --mac: the board keeps the time (mac_board_t::after_insn) */
   if(not s->mac) {
-    if(++s->tb_pre >= s->tb_div) {
-      s->tb_pre = 0;
+    if(not s->tb_ext) {
       s->tb++;
       const uint32_t odec = s->dec--;
       if(not (odec >> 31) and (s->dec >> 31)) {

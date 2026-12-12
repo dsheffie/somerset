@@ -126,12 +126,24 @@ uint8_t mac_board_t::dma_rd8(uint32_t a) {
   return 0xff;
 }
 
+uint8_t mac_board_t::peek8(uint32_t a) {
+  if(dma_mirror and a < ram_size) {
+    return dma_mirror->mem.get<uint8_t>(a);
+  }
+  return dma_rd8(a);
+}
+
 void mac_board_t::dma_wr8(uint32_t a, uint8_t v) {
   if(((a ^ s->watch_pa) & ~3u) == 0) {
     fprintf(stderr, "WATCH dma pa %08x val %02x icnt %llu\n", a, v, static_cast<unsigned long long>(s->icnt));
   }
   if(a < ram_size) {
-    s->mem.set<uint8_t>(a, v);
+    if(dma_wr_hook) {
+      dma_wr_hook(a, v);
+    }
+    else {
+      s->mem.set<uint8_t>(a, v);
+    }
     if(dma_mirror) {
       dma_mirror->mem.set<uint8_t>(a, v);
     }

@@ -1868,6 +1868,12 @@ module core(clk,
 	if(reset)
 	  begin
 	     r_xer_bc <= 7'd0;
+`ifdef VERILATOR
+	     if(have_checkpoint() != 0)
+	       begin
+		  r_xer_bc <= 7'(ckpt_reg(75));
+	       end
+`endif
 	  end
 	else if(t_retire_two && t_rob_next_head.valid_dst && (t_rob_next_head.ldst == 'd42))
 	  begin
@@ -2131,7 +2137,9 @@ module core(clk,
     * DEC count as the ISS's do, once per instruction retired and once per
     * exception taken, so mftb/mfdec (serializing: everything older counted)
     * read one tick ahead -- the ISS ticks before it executes.  So DEC and TB
-    * writes land at retirement, where the tick is. */
+    * writes land at retirement, where the tick is.  With TB_CYCLES (machine.vh,
+    * the Kansas SoC) they tick once per TB_DIV clock cycles instead: the
+    * board's real time, which the checker takes from here. */
    localparam logic [31:0] MSR_SRR1_MASK = 32'h0000ff73;
    localparam logic [31:0] MSR_MTMSR_MASK = 32'h0005ff73;   /* | ILE | POW */
    localparam MSR_EE = 15;
@@ -2161,8 +2169,13 @@ module core(clk,
    logic [3:0] r_tb_pre, n_tb_pre;
    logic [3:0] t_tb_sum;
    logic 	t_tb_tick;
-   /* an mfspr/mtspr's own tick (it retires alone, everything older has) */
+   /* an mfspr/mtspr's own tick (it retires alone, everything older has);
+    * none with TB_CYCLES: a read sees the committed count */
+`ifdef TB_CYCLES
+   wire 	w_tb_own = 1'b0;
+`else
    wire 	w_tb_own = (TB_DIV == 1) || (r_tb_pre == 4'(TB_DIV - 1));
+`endif
    /* the serializing op's register id (uop.imm) and rS (stwcx.'s alignment
     * DSISR), latched as it allocates alone */
    logic [11:0] r_ser_id;
@@ -4555,8 +4568,12 @@ module core(clk,
 	n_dabr = r_dabr;
 	n_dec_pending = r_dec_pending;
 	/* the ticks: one per instruction retired, one per exception (or one per
-	 * TB_DIV of them) */
+	 * TB_DIV of them); with TB_CYCLES, one per TB_DIV cycles */
+`ifdef TB_CYCLES
+	t_tb_sum = r_tb_pre + 4'd1;
+`else
 	t_tb_sum = r_tb_pre + 4'(w_arch_retires) + 4'(t_take_exc);
+`endif
 	t_tb_tick = 1'b0;
 	n_tb_pre = 4'd0;
 	if(TB_DIV == 1)
@@ -4660,6 +4677,12 @@ module core(clk,
 	  end
      end // always_comb
 
+`ifdef VERILATOR
+   /* checkpoint resume (top.cc ckpt_reg): the OEA registers (ids 0-51, oea_vec)
+    * and XER's byte count (75) */
+   import "DPI-C" function int have_checkpoint();
+   import "DPI-C" function int ckpt_reg(input int id);
+`endif
    always_ff@(posedge clk)
      begin
 	if(reset)
@@ -4686,6 +4709,36 @@ module core(clk,
 	     r_tb_pre <= 4'd0;
 	     r_dec <= `PPC_RESET_DEC;
 	     r_dec_pending <= 1'b0;
+`ifdef VERILATOR
+	     /* checkpoint resume (top.cc): the OEA registers in oea_vec's layout */
+	     if(have_checkpoint() != 0)
+	       begin
+		  r_msr <= ckpt_reg(0);
+		  r_srr0 <= ckpt_reg(1);
+		  r_srr1 <= ckpt_reg(2);
+		  r_dar <= ckpt_reg(3);
+		  r_dsisr <= ckpt_reg(4);
+		  r_sdr1 <= ckpt_reg(5);
+		  r_dec <= ckpt_reg(6);
+		  r_tb <= {32'(ckpt_reg(8)), 32'(ckpt_reg(7))};
+		  for(integer i = 0; i < 4; i = i + 1)
+		    begin
+		       r_sprg[i] <= ckpt_reg(9 + i);
+		    end
+		  r_hid0 <= ckpt_reg(13);
+		  r_hid1 <= ckpt_reg(14);
+		  r_pir <= ckpt_reg(15);
+		  r_ear <= ckpt_reg(16);
+		  r_iabr <= ckpt_reg(17);
+		  r_dabr <= ckpt_reg(18);
+		  r_dec_pending <= (ckpt_reg(19) != 0);
+		  for(integer i = 0; i < 16; i = i + 1)
+		    begin
+		       r_sr[i] <= ckpt_reg(20 + i);
+		       r_bat[i] <= ckpt_reg(36 + i);
+		    end
+	       end
+`endif
 	  end
 	else
 	  begin

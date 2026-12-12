@@ -35,12 +35,36 @@ static void wr32(mac_board_t *b, uint32_t a, uint32_t v) {
   wr16(b, a + 2, static_cast<uint16_t>(v >> 16));
 }
 
+/* the RTL testbench: wait (retrying every microsecond) until the range is
+ * snooped clean; never in the ISS */
+bool mac_dbdma_t::snoop_wait(uint32_t a, uint32_t len) {
+  if(board->dma_rd_ready(a, len)) {
+    snoop_waiting = false;
+    return false;
+  }
+  snoop_waiting = true;
+  if(not snoop_timer.active) {
+    board->add_oneshot(snoop_timer, 1000, [this]() {
+	if(cmd_in_progress) {
+	  xfer_retry();
+	}
+	else {
+	  interpret_until_blocked();
+	}
+      });
+  }
+  return true;
+}
+
 void mac_dbdma_t::interpret_cmd() {
   if(cmd_in_progress) {
     if(queue_len) {
       return;
     }
     finish_cmd();
+  }
+  if(snoop_wait(cmd_ptr, 16)) {
+    return;
   }
   cur_addr = cmd_ptr;
   cur_writable = board->dma_writable(cmd_ptr);
@@ -100,7 +124,7 @@ void mac_dbdma_t::interpret_cmd() {
 void mac_dbdma_t::interpret_until_blocked() {
   while(is_active()) {
     interpret_cmd();
-    if(cmd_in_progress) {
+    if(cmd_in_progress or snoop_waiting) {
       break;
     }
   }
@@ -337,13 +361,13 @@ void mac_dbdma_t::xfer_from_device() {
     return;
   }
   xfer_dir = 2;
+  /* only what the device delivered goes back (DingusPPC copies the whole
+   * buffer out and back: the same bytes, but under the RTL testbench the
+   * untouched ones would land over the CPU's newer data) */
   std::vector<uint8_t> buf(queue_len);
-  for(uint32_t i = 0; i < queue_len; i++) {
-    buf[i] = board->dma_rd8(queue_addr + i);
-  }
-  const uint32_t len = queue_len, addr = queue_addr;
+  const uint32_t addr = queue_addr;
   const int got = dev->xfer_from(buf.data(), static_cast<int>(queue_len));
-  for(uint32_t i = 0; i < len; i++) {
+  for(uint32_t i = 0; i < static_cast<uint32_t>(got > 0 ? got : 0); i++) {
     board->dma_wr8(addr + i, buf[i]);
   }
   queue_addr += got;
@@ -363,6 +387,9 @@ void mac_dbdma_t::xfer_to_device() {
     return;
   }
   xfer_dir = 1;
+  if(snoop_wait(queue_addr, queue_len)) {
+    return;
+  }
   std::vector<uint8_t> buf(queue_len);
   for(uint32_t i = 0; i < queue_len; i++) {
     buf[i] = board->dma_rd8(queue_addr + i);

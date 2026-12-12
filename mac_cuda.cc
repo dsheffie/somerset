@@ -577,8 +577,8 @@ bool mac_cuda_t::adb_talk(adb_dev_t &d, uint8_t reg) {
 /* ---- host input ---- */
 void mac_cuda_t::mouse_pos(int &x, int &y) {
   const uint32_t a = 0x82c;   /* RawMouse */
-  y = static_cast<int16_t>((board->dma_rd8(a) << 8) | board->dma_rd8(a + 1));
-  x = static_cast<int16_t>((board->dma_rd8(a + 2) << 8) | board->dma_rd8(a + 3));
+  y = static_cast<int16_t>((board->peek8(a) << 8) | board->peek8(a + 1));
+  x = static_cast<int16_t>((board->peek8(a + 2) << 8) | board->peek8(a + 3));
 }
 
 void mac_cuda_t::mouse_target(int x, int y) {
