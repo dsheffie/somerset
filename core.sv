@@ -4226,8 +4226,11 @@ module core(clk,
 	t_rob_next_head_complete = r_rob_sd_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 				   r_rob_ea_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 				   r_rob_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
+	/* the load must end the instruction: a string op's step 0 is also a cracked
+	 * S_ADD (the base into T1) followed by a load, but more steps follow */
 	t_upd_pair = t_rob_head.crack0 && (t_rob_head.opcode == S_ADD) &&
-		     (r_rob_next_head_ptr != r_rob_tail_ptr) && is_load(opcode_t'(t_rob_next_head.opcode));
+		     (r_rob_next_head_ptr != r_rob_tail_ptr) && is_load(opcode_t'(t_rob_next_head.opcode)) &&
+		     !t_rob_next_head.crack0;
 	/* the add does not retire before its load is even in the ROB (in order,
 	 * it is the next entry, so this waits only on allocation) */
 	if(t_rob_head.crack0 && (t_rob_head.opcode == S_ADD) && (r_rob_next_head_ptr == r_rob_tail_ptr))
