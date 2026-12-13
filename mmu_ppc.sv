@@ -384,6 +384,12 @@ module mmu_ppc(clk,
 
    /* walker accounting (sim only) */
    longint unsigned c_req_i, c_req_d, c_bat, c_rd, c_busy;
+   /* the itlb thrash study: outcomes per side, restarts, flushes, and the I
+    * walks' pages (page 0, a repeat of the last I walk's page; faulting ones
+    * logged, capped) */
+   longint unsigned c_ok_i, c_flt_i, c_ok_d, c_flt_d, c_redo, c_flush, c_pg0_i, c_rep_i, c_log;
+   logic [19:0] r_last_ivpn;
+   wire w_rsp_now = (r_state == DONE) && !(r_redo || tlb_flush);
    always_ff@(posedge clk)
      begin
 	if(reset)
@@ -393,9 +399,64 @@ module mmu_ppc(clk,
 	     c_bat <= 0;
 	     c_rd <= 0;
 	     c_busy <= 0;
+	     c_ok_i <= 0;
+	     c_flt_i <= 0;
+	     c_ok_d <= 0;
+	     c_flt_d <= 0;
+	     c_redo <= 0;
+	     c_flush <= 0;
+	     c_pg0_i <= 0;
+	     c_rep_i <= 0;
+	     c_log <= 0;
+	     r_last_ivpn <= 20'hfffff;
 	  end
 	else
 	  begin
+	     if(tlb_flush)
+	       begin
+		  c_flush <= c_flush + 1;
+	       end
+	     if(((r_state == RD_WAIT) && mem_rsp_valid && (r_redo || tlb_flush)) ||
+		((r_state == DONE) && (r_redo || tlb_flush)))
+	       begin
+		  c_redo <= c_redo + 1;
+	       end
+	     if((r_state == IDLE) && (n_state != IDLE) && n_do_l1i)
+	       begin
+		  r_last_ivpn <= n_va[31:12];
+		  if(n_va[31:12] == 20'd0)
+		    begin
+		       c_pg0_i <= c_pg0_i + 1;
+		    end
+		  if(n_va[31:12] == r_last_ivpn)
+		    begin
+		       c_rep_i <= c_rep_i + 1;
+		    end
+	       end
+	     if(w_rsp_now)
+	       begin
+		  if(r_do_l1i && r_rsp.fault)
+		    begin
+		       c_flt_i <= c_flt_i + 1;
+		       if(c_log < 20000)
+			 begin
+			    c_log <= c_log + 1;
+			    $display("[IWF] va %x super %0d ft %0d", r_va, r_super, r_rsp.ft);
+			 end
+		    end
+		  else if(r_do_l1i)
+		    begin
+		       c_ok_i <= c_ok_i + 1;
+		    end
+		  else if(r_rsp.fault)
+		    begin
+		       c_flt_d <= c_flt_d + 1;
+		    end
+		  else
+		    begin
+		       c_ok_d <= c_ok_d + 1;
+		    end
+	       end
 	     if((r_state == IDLE) && (n_state != IDLE))
 	       begin
 		  if(n_do_l1i)
@@ -425,6 +486,8 @@ module mmu_ppc(clk,
      begin
 	$display("[WALK] requests I %0d D %0d; BAT %0d; PTE line reads %0d; walker busy cycles %0d",
 		 c_req_i, c_req_d, c_bat, c_rd, c_busy);
+	$display("[WALK] I ok %0d fault %0d (page 0 %0d, repeat page %0d); D ok %0d fault %0d; restarts %0d; flushes %0d",
+		 c_ok_i, c_flt_i, c_pg0_i, c_rep_i, c_ok_d, c_flt_d, c_redo, c_flush);
      end // final
 `endif
 endmodule // mmu_ppc

@@ -1,4 +1,7 @@
 #include "top.hh"
+#if VM_TRACE
+#include "verilated_vcd_c.h"
+#endif
 #include "uart16550.hh"
 #ifdef KANSAS_SOC
 #include "mac_board.hh"
@@ -653,6 +656,8 @@ int main(int argc, char **argv) {
   namespace po = boost::program_options;
   bool enable_checker = true, user = false, sys = false;
   std::string binary, pipelog, bplog;
+  std::string vcd;
+  uint64_t vcd_start = 0, vcd_len = 20000;
   std::vector<std::string> args;
   std::string guest_stdout;
   std::string mac_rom, cdr, hd, input, fbdump, nvram;
@@ -689,6 +694,9 @@ int main(int argc, char **argv) {
       ("nack-every", po::value<uint32_t>(&nack_every), "debug: NACK every Nth held window load (the L2 re-issues it), as a DMA's snoop does")
       ("ff", po::value<uint64_t>(&ff_icnt), "run this many instructions on the ISS first, then resume the RTL from there (--mac, or -s with a kernel)")
 #endif
+      ("vcd", po::value<std::string>(&vcd), "debug: dump a VCD window to this file (needs a --trace model: make VFLAGS_EXTRA=--trace)")
+      ("vcdstart", po::value<uint64_t>(&vcd_start)->default_value(0), "debug: the VCD window's first cycle")
+      ("vcdlen", po::value<uint64_t>(&vcd_len)->default_value(20000), "debug: the VCD window's length in cycles")
       ("pipestart", po::value<uint64_t>(&pipestart)->default_value(0), "first retired instruction to log")
       ("pipeend", po::value<uint64_t>(&pipeend)->default_value(~0UL), "stop logging at this retired instruction");
     po::variables_map vm;
@@ -877,7 +885,25 @@ int main(int argc, char **argv) {
     }
   }
 
+#if VM_TRACE
+  if(!vcd.empty()) {
+    contextp->traceEverOn(true);
+  }
+#endif
   std::unique_ptr<Vcore_l1d_l1i> tb(new Vcore_l1d_l1i);
+#if VM_TRACE
+  VerilatedVcdC *tfp = nullptr;
+  if(!vcd.empty()) {
+    tfp = new VerilatedVcdC;
+    tb->trace(tfp, 99);
+    tfp->open(vcd.c_str());
+  }
+#else
+  if(!vcd.empty()) {
+    fprintf(stderr, "--vcd: this model was built without --trace (make VFLAGS_EXTRA=--trace)\n");
+    return -1;
+  }
+#endif
   uint64_t insns_retired = 0, last_match_pc = 0, last_retire = 0, last_check = 0;
   uint64_t last_retired_pc = 0, n_checks = 0, n_branches = 0, n_mispredicts = 0;
   std::map<uint32_t, uint64_t> mispredict_pcs;   /* mispredicts by branch pc */
@@ -973,6 +999,12 @@ int main(int argc, char **argv) {
     contextp->timeInc(1);
     tb->clk = 1;
     tb->eval();
+#if VM_TRACE
+    const bool vcd_on = (tfp != nullptr) && (globals::cycle >= vcd_start) && (globals::cycle < (vcd_start + vcd_len));
+    if(vcd_on) {
+      tfp->dump(2*globals::cycle);
+    }
+#endif
 #ifdef KANSAS_SOC
     snoop_sample();
 #endif
@@ -1482,8 +1514,19 @@ int main(int argc, char **argv) {
 #endif
     tb->clk = 0;
     tb->eval();
+#if VM_TRACE
+    if(vcd_on) {
+      tfp->dump(2*globals::cycle + 1);
+    }
+#endif
     ++globals::cycle;
   }
+#if VM_TRACE
+  if(tfp != nullptr) {
+    tfp->close();
+    delete tfp;
+  }
+#endif
   tb->final();
   if(pl != nullptr) {
     delete pl;   /* writes the log */
