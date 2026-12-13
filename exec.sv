@@ -469,6 +469,12 @@ module exec(clk,
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ret, n_mem_sched_ret;        /* store retired */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_cmt, n_mem_sched_cmt;        /* store commit issued */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ep, n_mem_sched_ep;          /* slot epoch (per alloc) */
+`ifdef VERILATOR
+   /* debug: a unique id per slot allocation, carried in each request's
+    * uuid[63:32] (the l1d checks slot ownership against lsu_sb.owner) */
+   logic [31:0] r_mem_sched_aid[N_MEM_SCHED_ENTRIES-1:0];
+   logic [31:0] r_mem_aid_next, r_mem_uq_aid;
+`endif
    blk_code_t r_mem_sched_blk[N_MEM_SCHED_ENTRIES-1:0];
    blk_code_t n_mem_sched_blk[N_MEM_SCHED_ENTRIES-1:0];
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_blk_st[N_MEM_SCHED_ENTRIES-1:0];   /* LSU-owned block: stores waited on */
@@ -613,6 +619,70 @@ module exec(clk,
 	r_mem_uq_older_st <= r_mem_sched_matrix[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] & t_mem_st_live;
 	r_mem_uq_older_ep <= r_mem_sched_ep;
      end
+
+`ifdef VERILATOR
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_mem_aid_next <= 'd1;
+	  end
+	else if(t_pop_mem_uq)
+	  begin
+	     r_mem_sched_aid[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] <= r_mem_aid_next;
+	     r_mem_aid_next <= r_mem_aid_next + 'd1;
+	  end
+	r_mem_uq_aid <= r_mem_sched_aid[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
+     end // always_ff@ (posedge clk)
+
+   /* debug: a plain store's address pass is answered once (its PA is in the
+    * l1d store buffer from then on).  Flag anything that sends a store whose
+    * pass is done back for another one: a late partial / block for its slot,
+    * or an address issue (the board livelock: a retired store re-translated,
+    * missed the dtlb, and lost its PA with no way to re-resolve it) */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_dbg_st_done;
+   logic [63:0] r_dbg_st_done_cyc[N_MEM_SCHED_ENTRIES-1:0];
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_dbg_st_done <= 'd0;
+	  end
+	else
+	  begin
+	     if(mem_rsp_valid && mem_rsp_lsu_hold && !mem_rsp_partial && r_mem_sched_st[mem_rsp_lsu_idx] &&
+		!r_dbg_st_done[mem_rsp_lsu_idx])
+	       begin
+		  r_dbg_st_done[mem_rsp_lsu_idx] <= 1'b1;
+		  r_dbg_st_done_cyc[mem_rsp_lsu_idx] <= r_cycle;
+	       end
+	     if((mem_rsp_valid && mem_rsp_partial) || mem_blk_valid)
+	       begin
+		  if(r_dbg_st_done[mem_rsp_lsu_idx] && r_mem_sched_st[mem_rsp_lsu_idx])
+		    begin
+		       $display("[stdone] cyc %0d: slot %0d (aid %0d, pass done at %0d) gets %s code %0d: ret %b cmt %b issued %b sp %b ph %b xa %b",
+				r_cycle, mem_rsp_lsu_idx, r_mem_sched_aid[mem_rsp_lsu_idx], r_dbg_st_done_cyc[mem_rsp_lsu_idx],
+				mem_blk_valid ? "a block" : "a partial", mem_blk_code,
+				r_mem_sched_ret[mem_rsp_lsu_idx], r_mem_sched_cmt[mem_rsp_lsu_idx],
+				r_mem_sched_issued[mem_rsp_lsu_idx], r_mem_sched_sp[mem_rsp_lsu_idx],
+				r_mem_sched_ph[mem_rsp_lsu_idx], r_mem_sched_xa[mem_rsp_lsu_idx]);
+		    end
+	       end
+	     if(t_mem_issue_addr && r_dbg_st_done[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] &&
+		!r_mem_sched_xa[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]])
+	       begin
+		  $display("[stdone] cyc %0d: slot %0d (aid %0d) issues another address pass: ret %b cmt %b",
+			   r_cycle, t_mem_sched_select_ptr, r_mem_sched_aid[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]],
+			   r_mem_sched_ret[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]],
+			   r_mem_sched_cmt[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]]);
+	       end
+	     if(t_pop_mem_uq)
+	       begin
+		  r_dbg_st_done[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] <= 1'b0;
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+`endif
 
    always_ff@(posedge clk)
      begin
@@ -3642,6 +3712,12 @@ module exec(clk,
 	lsu_sb.retired_pending = |(t_mem_st_live & r_mem_sched_ret);
 	lsu_sb.data_valid = r_sd_go;
 	lsu_sb.data_idx = r_sd_idx;
+`ifdef VERILATOR
+	for(integer j = 0; j < N_MEM_SCHED_ENTRIES; j = j + 1)
+	  begin
+	     lsu_sb.owner[j*32 +: 32] = r_mem_sched_aid[j];
+	  end
+`endif
 	/* stfs: the double narrowed to a single (fp_ppc.vh), placed low for MEM_SW */
 	lsu_sb.data = r_sd_zero ? 64'd0 :
 		      r_sd_fp ? (r_sd_fp_cvt ? {32'd0, ppc_dbl_to_sgl(r_fp_rd_dq)} : r_fp_rd_dq) :
@@ -3778,7 +3854,7 @@ module exec(clk,
 	t_mem_tail.brx = !mem_uq.ppc[`PPC_BRX] ? 2'd0 : (mem_uq.op == LHU) ? 2'd2 : 2'd1;
 `ifdef VERILATOR
 	t_mem_tail.pc = mem_uq.pc;
-	t_mem_tail.uuid = {32'd0, r_cycle[31:0]};   /* r_cycle is now 64b; uuid keeps the low 32 */
+	t_mem_tail.uuid = {r_mem_uq_aid, r_cycle[31:0]};   /* {slot allocation id, issue cycle} */
 `endif	
 	case(mem_uq.op)
 	  SB:

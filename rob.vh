@@ -233,6 +233,11 @@ typedef struct packed {
    logic 				   data_valid;      /* store data write */
    logic [`LG_MEM_SCHED_ENTRIES-1:0] 	   data_idx;
    logic [63:0] 			   data;
+`ifdef VERILATOR
+   /* debug: each slot's allocation id (exec r_mem_sched_aid); a request names
+    * its slot's id in uuid[63:32], so the l1d can check it still owns the slot */
+   logic [(32<<`LG_MEM_SCHED_ENTRIES)-1:0] owner;
+`endif
 } lsu_sb_t;
 
 typedef struct packed {

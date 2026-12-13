@@ -156,7 +156,8 @@ module l1d(clk,
 	   mmureg_fsr,
 	   mmureg_far,
 	   asi_tlb_flush,
-	   tlb_flush
+	   tlb_flush,
+	   dbg_l1d_snap
 	   );
 
    localparam L1D_NUM_SETS = 1 << `LG_L1D_NUM_SETS;
@@ -612,6 +613,37 @@ endfunction
       
    mem_req_t n_req, r_req, t_req;
    mem_req_t n_req2, r_req2;
+   /* a dtlb miss at port 2 parks its request for its walk (rv64core nu_l1d's
+    * TLB_RELOAD): port 2 takes nothing more until the walk answers, then the
+    * parked request is replayed through the front end in place of core_mem_req
+    * (w_p2_req) -- a refill, and it hits; a fault, and the replay answers it
+    * (r_req2_wf).  A walk's verdict only ever goes to the request waiting for it,
+    * so there is no fault to hold for a request that went back to the LSU, and
+    * nothing for another walk to wipe (the Kodiak nf_fill livelock, and the
+    * Kansas Mac deadlock's head-only walks). */
+   logic 	r_park_valid, n_park_valid;   /* a request is parked (walking or replaying) */
+   logic 	r_park_rdy, n_park_rdy;       /* its walk answered: replay it */
+   logic 	r_park_fault, n_park_fault;   /* ... with this fault */
+   mem_req_t 	r_park;
+   logic [2:0] 	r_park_ft;
+   logic [1:0] 	r_park_level;
+   logic 	t_park;
+   logic 	r_req2_wf, n_req2_wf;         /* r_req2 is a replay whose walk faulted */
+   logic [2:0] 	r_req2_ft;
+   logic [1:0] 	r_req2_level;
+   logic 	t_p2_ack;
+   /* the accounting (r_n_inflight, r_color_cnt) counts a request once: its
+    * replay is not a new one, and a park that ends unanswered (a restart drops
+    * it, or its replay is stale) gives its count back */
+   wire 	w_p2_new = t_got_req2 & !r_park_rdy;
+   wire 	w_park_drop = ((r_park_valid | t_park) & restart_valid & !(r_park_rdy & t_got_req2)) |
+			      (r_park_rdy & t_p2_ack & !t_got_req2 & !restart_valid);
+   wire 	w_park_drop_color = r_park_valid ? r_park.restart_id : r_req2.restart_id;
+   wire 	w_p2_valid = r_park_rdy | (core_mem_req_valid & !r_park_valid);
+   mem_req_t 	w_p2_req;
+   assign w_p2_req = r_park_rdy ? r_park : core_mem_req;
+   /* the core's request is taken only when it, not a replay, is accepted */
+   assign core_mem_req_ack = t_p2_ack & !r_park_rdy;
 
    mem_req_t r_mem_q[N_MQ_ENTRIES-1:0];
    logic [`LG_MRQ_ENTRIES:0] r_mq_head_ptr, n_mq_head_ptr;
@@ -979,7 +1011,8 @@ endfunction
 	  begin
 	     /* a cache-owned block (MISS / ST_CONFLICT) stays counted until its wakeup,
 	      * so memq_empty (the drain condition) cannot assert while one is owed */
-	     r_n_inflight <= r_n_inflight + {{`LG_MRQ_ENTRIES{1'b0}}, t_got_req2}
+	     r_n_inflight <= r_n_inflight + {{`LG_MRQ_ENTRIES{1'b0}}, w_p2_new}
+			     - {{`LG_MRQ_ENTRIES{1'b0}}, w_park_drop}
 			     - {{`LG_MRQ_ENTRIES{1'b0}}, (w_rsp_v | w_wake_v | (w_blk_v & w_rsp.blk[2]))}
 			     - {{`LG_MRQ_ENTRIES{1'b0}}, core_mem_st_done_valid}
 			     - {{`LG_MRQ_ENTRIES{1'b0}}, t_mq_stale_owed};
@@ -1198,8 +1231,13 @@ endfunction
    /* the slot's store has a PA in r_sb_pa: set by its address pass, cleared when
     * the pass bounced (BLK_TLB: the store is back in the LSU without one) or
     * faulted.  A load issued while an older store was in flight can reach port 2
-    * after that store bounced; it must not read past it. */
-   logic [N_LSU-1:0] r_sb_pa_ok;
+    * after that store bounced; it must not read past it.  A line-crossing store
+    * (r_sb_split) translates twice: r_sb_pa_ok_hi is its second line's
+    * (r_sb_pa_hi), set and cleared by its split_hi pass, so a miss on the second
+    * line cannot un-resolve the first (the Kansas Mac livelock: a retired store
+    * left with pa_ok = 0 and nothing to set it, every younger load spinning on
+    * BLK_TLB). */
+   logic [N_LSU-1:0] r_sb_pa_ok, r_sb_pa_ok_hi;
    logic 	     t_sb_unres_clr;
    logic [15:0] 	 t_ld_mask2;
    logic [`LG_MEM_SCHED_ENTRIES-1:0] t_sb_y;
@@ -1246,7 +1284,7 @@ endfunction
 		   (t_remapped_req2.cached ? ((|t_sb_match) & !t_sb_fwd) : (|t_sb_older));
 	t_sb_code = BLK_SB_CONFLICT;
 	t_sb_blk_st = t_remapped_req2.cached ? t_sb_match : t_sb_older;
-	t_sb_unres = t_sb_older & ~r_sb_pa_ok;
+	t_sb_unres = t_sb_older & (~r_sb_pa_ok | (r_sb_split & ~r_sb_pa_ok_hi));
 	if(t_remapped_req2.cached && !lsu_sb.data_ok[t_sb_y] && r_sb_cached[t_sb_y] && w_sb_fwd_op &&
 	   ((t_ld_mask2 & ~r_sb_mask[t_sb_y]) == 16'd0))
 	  begin
@@ -1277,16 +1315,75 @@ endfunction
 	if(reset)
 	  begin
 	     r_sb_pa_ok <= 'd0;
+	     r_sb_pa_ok_hi <= 'd0;
 	  end
 	else if(t_sb_wr)
 	  begin
+	     /* the first (or only) line: its second, if any, is not resolved yet */
 	     r_sb_pa_ok[r_req2.lsu_idx] <= 1'b1;
+	     r_sb_pa_ok_hi[r_req2.lsu_idx] <= 1'b0;
+	  end
+	else if(t_sb_wr_hi)
+	  begin
+	     r_sb_pa_ok_hi[r_req2.lsu_idx] <= 1'b1;
+	  end
+	else if(t_sb_unres_clr && r_req2.split_hi)
+	  begin
+	     r_sb_pa_ok_hi[r_req2.lsu_idx] <= 1'b0;
 	  end
 	else if(t_sb_unres_clr)
 	  begin
 	     r_sb_pa_ok[r_req2.lsu_idx] <= 1'b0;
 	  end
      end // always_ff@ (posedge clk)
+`ifdef VERILATOR
+   /* a store commits only with its PA (both lines' for a crossing store)
+    * resolved: anything else means a younger load saw it unresolved, and that
+    * nothing would ever resolve it */
+   always_ff@(posedge clk)
+     begin
+	if(!reset && r_got_req2 && r_req2.commit &&
+	   (r_req2.split_hi ? !r_sb_pa_ok_hi[r_req2.lsu_idx] : !r_sb_pa_ok[r_req2.lsu_idx]))
+	  begin
+	     $display("[paok] cyc %0d: slot %0d commits (%s) with its PA unresolved: va %x op %0d split %b",
+		      r_cycle, r_req2.lsu_idx, r_req2.split_hi ? "second line" : "first line",
+		      r_req2.addr[31:0], r_sb_op[r_req2.lsu_idx], r_sb_split[r_req2.lsu_idx]);
+	  end
+     end
+
+   /* slot ownership: a port-2 request touching its LSU slot's state (store
+    * buffer, pa_ok, fault slot, walk owner) or answering it must still own the
+    * slot -- its allocation id (uuid[63:32], exec r_mem_sched_aid) is the
+    * slot's current one */
+   wire [31:0] w_dbg_owner2 = lsu_sb.owner[r_req2.lsu_idx*32 +: 32];
+   wire        w_dbg_slot_op2 = r_got_req2 && ((r_state == ACTIVE) || (r_state == INJECT_RELOAD)) &&
+			       (r_req2.lsu_hold || r_req2.commit);
+   wire        w_dbg_slot_fx2 = t_sb_wr | t_sb_wr_hi | t_sb_unres_clr | t_walk_start | t_park |
+			       n_core_mem_rsp_valid | n_core_mem_blk_valid;
+   logic [31:0] r_dbg_walk_aid;
+   logic [`LG_MEM_SCHED_ENTRIES-1:0] r_dbg_walk_idx;
+   always_ff@(posedge clk)
+     begin
+	if(!reset && w_dbg_slot_op2 && w_dbg_slot_fx2 && (r_req2.uuid[63:32] != w_dbg_owner2))
+	  begin
+	     $display("[owner] cyc %0d: slot %0d req aid %0d owner aid %0d: va %x op %0d st %b cmt %b pt2 %s sb_wr %b clr %b walk %b rsp %b blk %b color %0d/%0d",
+		      r_cycle, r_req2.lsu_idx, r_req2.uuid[63:32], w_dbg_owner2, r_req2.addr[31:0], r_req2.op,
+		      r_req2.is_store, r_req2.commit, t_pt2, t_sb_wr | t_sb_wr_hi, t_sb_unres_clr, t_walk_start,
+		      n_core_mem_rsp_valid, n_core_mem_blk_valid, r_req2.restart_id, restart_color);
+	  end
+	if(t_walk_start)
+	  begin
+	     r_dbg_walk_aid <= r_req2.uuid[63:32];
+	     r_dbg_walk_idx <= r_req2.lsu_idx;
+	  end
+	if(!reset && page_walk_rsp_valid && page_walk_rsp.fault && !r_walk_mark && !r_walk_probe &&
+	   r_park_valid && (lsu_sb.owner[r_dbg_walk_idx*32 +: 32] != r_dbg_walk_aid))
+	  begin
+	     $display("[owner] cyc %0d: walk fault for slot %0d (aid %0d) lands after it was reallocated (aid %0d), stale %b",
+		      r_cycle, r_dbg_walk_idx, r_dbg_walk_aid, lsu_sb.owner[r_dbg_walk_idx*32 +: 32], r_walk_stale);
+	  end
+     end // always_ff@ (posedge clk)
+`endif
 
    /* commit: the MQ entry is rebuilt from the store buffer (already physical,
     * already retired -- it fires at the MQ head with no graduation wait) */
@@ -1323,7 +1420,7 @@ endfunction
      begin
 	if(!reset && t_p2_accept && (r_state == INJECT_RELOAD))
 	  begin
-	     $display("[L1D] cyc=%0d hum-accept op=%0d", r_cycle, core_mem_req.op);
+	     $display("[L1D] cyc=%0d hum-accept op=%0d", r_cycle, w_p2_req.op);
 	  end
 	if(!reset && r_got_req2 && (r_state == INJECT_RELOAD) && (n_core_mem_rsp_valid && n_core_mem_rsp.dst_valid))
 	  begin
@@ -1348,7 +1445,8 @@ endfunction
 	     else
 	       begin
 		  r_color_cnt[c] <= r_color_cnt[c]
-				    + {{(`LG_MRQ_ENTRIES+1){1'b0}}, (t_got_req2 && !core_mem_req.commit && (core_mem_req.restart_id == c[0]))}
+				    + {{(`LG_MRQ_ENTRIES+1){1'b0}}, (w_p2_new && !w_p2_req.commit && (w_p2_req.restart_id == c[0]))}
+				    - {{(`LG_MRQ_ENTRIES+1){1'b0}}, (w_park_drop && (w_park_drop_color == c[0]))}
 				    - {{(`LG_MRQ_ENTRIES+1){1'b0}}, ((w_rsp_v | w_wake_v | (w_blk_v & w_rsp.blk[2])) && (w_rsp.restart_id == c[0]))}
 				    - {{(`LG_MRQ_ENTRIES+1){1'b0}}, (t_mq_stale_owed && (t_mem_head.restart_id == c[0]))};
 	       end
@@ -1371,13 +1469,18 @@ endfunction
 	     logic [N_ROB_ENTRIES-1:0] t_o0, t_o1;
 	     t_o0 = r_dbg_out[0];
 	     t_o1 = r_dbg_out[1];
-	     if(t_got_req2 && !core_mem_req.commit)
+	     if(w_park_drop)
 	       begin
-		  if(core_mem_req.restart_id ? t_o1[core_mem_req.rob_ptr] : t_o0[core_mem_req.rob_ptr])
+		  if(w_park_drop_color) t_o1[r_park_valid ? r_park.rob_ptr : r_req2.rob_ptr] = 1'b0;
+		  else t_o0[r_park_valid ? r_park.rob_ptr : r_req2.rob_ptr] = 1'b0;
+	       end
+	     if(w_p2_new && !w_p2_req.commit)
+	       begin
+		  if(w_p2_req.restart_id ? t_o1[w_p2_req.rob_ptr] : t_o0[w_p2_req.rob_ptr])
 		    begin
-		       $display("[COLORSHADOW] cyc=%0d double accept color=%0d rob=%0d op=%0d", r_cycle, core_mem_req.restart_id, core_mem_req.rob_ptr, core_mem_req.op);
+		       $display("[COLORSHADOW] cyc=%0d double accept color=%0d rob=%0d op=%0d", r_cycle, w_p2_req.restart_id, w_p2_req.rob_ptr, w_p2_req.op);
 		    end
-		  if(core_mem_req.restart_id) t_o1[core_mem_req.rob_ptr] = 1'b1; else t_o0[core_mem_req.rob_ptr] = 1'b1;
+		  if(w_p2_req.restart_id) t_o1[w_p2_req.rob_ptr] = 1'b1; else t_o0[w_p2_req.rob_ptr] = 1'b1;
 	       end
 	     if((w_rsp_v | w_wake_v | (w_blk_v & w_rsp.blk[2])))
 	       begin
@@ -1445,9 +1548,9 @@ endfunction
    /* rv64core's restart_id check: nothing of a flushed era may be accepted */
    always_ff@(negedge clk)
      begin
-	if(!reset && t_got_req2 && !core_mem_req.commit && (core_mem_req.restart_id != restart_color))
+	if(!reset && t_got_req2 && !w_p2_req.commit && (w_p2_req.restart_id != restart_color))
 	  begin
-	     $display("cycle %0d : current restart color is %0d but ingesting %0d", r_cycle, restart_color, core_mem_req.restart_id);
+	     $display("cycle %0d : current restart color is %0d but ingesting %0d", r_cycle, restart_color, w_p2_req.restart_id);
 	     $stop();
 	  end
      end // always_ff@ (negedge clk)
@@ -1625,7 +1728,7 @@ endfunction
    always_comb
      begin
 	t_mq_mask = make_mask(t_mq_push_req);
-	t_req_mask = make_mask(core_mem_req);
+	t_req_mask = make_mask(w_p2_req);
      end
 
    always_ff@(posedge clk)
@@ -1852,7 +1955,7 @@ endfunction
 	     r_inhibit_write <= n_inhibit_write;
 	     memq_empty <= mem_q_empty 
 			   && drain_ds_complete 
-			   && !core_mem_req_valid 
+			   && !w_p2_valid 
 			   && !t_got_req && !t_got_req2 
 			   && !t_push_miss
 			   && !w_pf_busy
@@ -1860,7 +1963,7 @@ endfunction
 	     
 	     r_q_priority <= n_q_priority;
 	     r_must_forward  <= t_mh_block & t_pop_mq;
-	     r_must_forward2 <= t_cm_block & core_mem_req_ack;
+	     r_must_forward2 <= t_cm_block & t_p2_ack;
 	  end
      end // always_ff@ (posedge clk)
 
@@ -1879,6 +1982,12 @@ endfunction
 	r_req <= n_req;
 	r_req_idx <= n_req_idx;
 	r_req2 <= n_req2;
+	r_req2_wf <= reset ? 1'b0 : n_req2_wf;
+	if(t_got_req2 && r_park_rdy)
+	  begin
+	     r_req2_ft <= r_park_ft;
+	     r_req2_level <= r_park_level;
+	  end
 	r_core_mem_rsp <= n_core_mem_rsp;
      end
 
@@ -2601,13 +2710,13 @@ endfunction
    // driver's dma_cache_inv (the R10000 read-path hazard).  DMA buffers are mapped
    // CCA=3 pages, so this targets them while leaving unmapped kseg0 at full speed.
 `ifdef ENABLE_KERNEL_LOAD_FENCE
-   wire w_fence_load = core_mem_req_valid & ~core_mem_req.is_store &
-                       core_mem_req.mapped & core_mem_req.cached;
+   wire w_fence_load = w_p2_valid & ~w_p2_req.is_store &
+                       w_p2_req.mapped & w_p2_req.cached;
 `else
    wire w_fence_load = 1'b0;
 `endif
 `ifdef ENABLE_MEM_HEAD_SERIALIZE
-   wire w_serialize_all = core_mem_req_valid;   /* fence EVERY mem op to ROB head */
+   wire w_serialize_all = w_p2_valid;   /* fence EVERY mem op to ROB head */
 `else
    wire w_serialize_all = 1'b0;
 `endif
@@ -2621,16 +2730,16 @@ endfunction
    /* CACHE hit ops are serializing (the LSU issues one only when it is the oldest
     * memory op and holds everything younger): admit it only when non-speculative,
     * then perform it with no graduation wait and answer when it is done */
-   wire	w_chop_req = is_chop(core_mem_req.op);
+   wire	w_chop_req = is_chop(w_p2_req.op);
    /* NB: never hold an LSU-held op (lsu_hold) here waiting for the ROB head: the
     * exec request FIFO is in order, and an OLDER op re-issued after a block may be
     * queued behind it -> deadlock.  An uncached simple load answers BLK_UNCACHEABLE
     * at port 2 instead; a plain store's address pass touches no memory (the device
     * write is its post-retire commit).  CACHE ops (also lsu_hold) are serializing,
     * so nothing older can be queued behind them. */
-   wire	w_uncachable_req = (core_mem_req_valid & (((core_mem_req.cached==1'b0) & !core_mem_req.lsu_hold) |
+   wire	w_uncachable_req = (w_p2_valid & (((w_p2_req.cached==1'b0) & !w_p2_req.lsu_hold) |
 						   w_fence_load | w_serialize_all | w_chop_req)) ?
-	(((nonspec_rob_ptr_valid ? (nonspec_rob_ptr == core_mem_req.rob_ptr) : 1'b0) | drain_ds_complete)): 1'b1;
+	(((nonspec_rob_ptr_valid ? (nonspec_rob_ptr == w_p2_req.rob_ptr) : 1'b0) | drain_ds_complete)): 1'b1;
 
    //always@(negedge clk)
    //begin
@@ -2673,7 +2782,7 @@ endfunction
    logic 		r_bmode2;
    logic 		r_xlate2;
    logic 		t_dtlb_replace;
-   wire 		w_xlate_in = mmu_ctrl_e & core_mem_req.mapped & !core_mem_req.commit;
+   wire 		w_xlate_in = mmu_ctrl_e & w_p2_req.mapped & !w_p2_req.commit;
    logic t_mmureg_wr, t_mmureg_fsr_clr, t_asi_tlb_flush;
    /* ASI 0x4c: the SuperSPARC MMU breakpoint action register (13 bits, as qemu's;
     * interpret.cc asi_load).  Solaris's bpt_reg writes it and spins until it
@@ -2710,7 +2819,7 @@ endfunction
 				   .active(w_xlate_in),
 				   .ctx(mmu_ctx),
 				   .req(1'b1),
-				   .va(core_mem_req.addr[31:0]),
+				   .va(w_p2_req.addr[31:0]),
 				   .pa(w_dtlb_pa),
 				   .hit(w_dtlb_hit),
 				   .acc(w_dtlb_acc),
@@ -2725,12 +2834,12 @@ endfunction
 				   );
    always_ff@(posedge clk)
      begin
-	r_bypass_hi <= (core_mem_req.asi[7:4] == 4'h2) ? core_mem_req.asi[3:0] : 4'd0;
+	r_bypass_hi <= (w_p2_req.asi[7:4] == 4'h2) ? w_p2_req.asi[3:0] : 4'd0;
 	r_xlate2 <= w_xlate_in;
 	/* boot mode: an instruction-space (ASI 8/9) load with the MMU off reads
 	 * the PROM (interpret.cc mmu_xlate) */
-	r_bmode2 <= !mmu_ctrl_e & mmu_ctrl_bm & !core_mem_req.is_store &
-		    ((core_mem_req.asi == 8'h08) | (core_mem_req.asi == 8'h09));
+	r_bmode2 <= !mmu_ctrl_e & mmu_ctrl_bm & !w_p2_req.is_store &
+		    ((w_p2_req.asi == 8'h08) | (w_p2_req.asi == 8'h09));
      end
    assign w_req2_cached = (!oea | `PPC_MEM_PA(w_mapped_addr)) & mmu_ctrl_de &
 			  (r_req2.mapped ? (r_xlate2 ? `CCA_CACHED(w_tlb_c) : mmu_ctrl_ac) : r_req2.cached);
@@ -2763,10 +2872,10 @@ endfunction
     * issues past it (and in-flight ones see its slot without a PA). */
    wire 		w_need_m2 = r_xlate2 & w_dtlb_hit & w_priv_v2 & r_req2.is_store & !w_dtlb_m;
 
-   /* the walk: one at a time.  A faulting walk leaves its verdict in a one-entry
-    * fault cache that the replayed request (the LSU re-issues it once tlb_busy
-    * drops) consumes; it is single-use, so a request after the handler fixed
-    * the PTE walks again. */
+   /* the walk: one at a time.  A dtlb miss parks its request at port 2 for it
+    * (r_park, above), so the walk's verdict goes straight to that request.  A
+    * miss while a mark or probe walk is out goes back to the LSU (BLK_TLB) and
+    * re-issues once tlb_busy drops. */
    logic 		r_walk_busy, n_walk_busy;
    logic 		r_walk_req, n_walk_req;
    logic [31:0] 	r_walk_va, n_walk_va;
@@ -2778,13 +2887,8 @@ endfunction
    logic [31:0] 	r_prbres_pte;
    logic 		t_walk_probe, t_prbres_use;
    wire 		w_prbres_hit2 = r_prbres_valid & (r_prbres_vpn == r_req2.addr[31:8]);
-   logic 		r_fc_valid, n_fc_valid;
-   logic [19:0] 	r_fc_vpn;
-   logic [2:0] 		r_fc_ft;
-   logic [1:0] 		r_fc_level;
-   logic 		t_walk_start, t_walk_mark, t_fc_use;
+   logic 		t_walk_start, t_walk_mark;
    logic 		r_walk_stale, n_walk_stale;
-   wire 		w_fc_hit2 = r_fc_valid & (r_fc_vpn == r_req2.addr[31:12]);
    assign page_walk_req_valid = r_walk_req;
    assign page_walk_req_va = r_walk_va;
    assign page_walk_req_mark = r_walk_mark;
@@ -2799,9 +2903,9 @@ endfunction
 	n_walk_mark = r_walk_mark;
 	n_walk_probe = r_walk_probe;
 	n_prbres_valid = r_prbres_valid & !t_prbres_use & !tlb_flush;
-	/* as the l1i's: a cached walk fault is dropped on a pipeline restart, and a
-	 * walk outstanding across one does not cache its fault */
-	n_fc_valid = r_fc_valid & !t_fc_use & !restart_valid;
+	n_park_valid = r_park_valid;
+	n_park_rdy = r_park_rdy;
+	n_park_fault = r_park_fault;
 	n_walk_stale = (r_walk_stale | (r_walk_busy & restart_valid)) & r_walk_busy;
 	t_dtlb_replace = 1'b0;
 	if(t_walk_start)
@@ -2811,8 +2915,12 @@ endfunction
 	     n_walk_va = r_req2.addr[31:0];
 	     n_walk_mark = t_walk_mark;
 	     n_walk_probe = t_walk_probe;
-	     n_fc_valid = 1'b0;
 	     n_walk_stale = 1'b0;
+	  end
+	if(t_park)
+	  begin
+	     n_park_valid = 1'b1;
+	     n_park_rdy = 1'b0;
 	  end
 	if(page_walk_rsp_valid)
 	  begin
@@ -2820,9 +2928,20 @@ endfunction
 	     /* a mark walk only sets the existing entry's M (set_m; even if the
 	      * PTE has since changed: the stale entry is software's to flush) */
 	     t_dtlb_replace = !page_walk_rsp.fault & !r_walk_mark & !r_walk_probe;
-	     n_fc_valid = page_walk_rsp.fault & !r_walk_mark & !r_walk_probe & !r_walk_stale & !restart_valid;
 	     n_walk_stale = 1'b0;
 	     n_prbres_valid = r_walk_probe;
+	     if(r_park_valid && !r_walk_mark && !r_walk_probe)
+	       begin
+		  n_park_rdy = 1'b1;
+		  n_park_fault = page_walk_rsp.fault;
+	       end
+	  end
+	/* the replay taken (or dropped as stale); a restart kills the parked
+	 * request (it has not retired), and a walk still out just refills */
+	if((r_park_rdy && t_p2_ack) || restart_valid)
+	  begin
+	     n_park_valid = 1'b0;
+	     n_park_rdy = 1'b0;
 	  end
      end // always_comb
 
@@ -2830,7 +2949,9 @@ endfunction
      begin
 	r_walk_busy <= reset ? 1'b0 : n_walk_busy;
 	r_walk_req <= reset ? 1'b0 : n_walk_req;
-	r_fc_valid <= reset ? 1'b0 : n_fc_valid;
+	r_park_valid <= reset ? 1'b0 : n_park_valid;
+	r_park_rdy <= reset ? 1'b0 : n_park_rdy;
+	r_park_fault <= n_park_fault;
 	r_walk_stale <= reset ? 1'b0 : n_walk_stale;
 	r_walk_va <= n_walk_va;
 	r_walk_mark <= reset ? 1'b0 : n_walk_mark;
@@ -2841,9 +2962,12 @@ endfunction
 	  begin
 	     r_prbres_vpn <= r_walk_va[31:8];
 	     r_prbres_pte <= (page_walk_rsp.fault | (r_walk_va[11:8] > 4'd4)) ? 32'd0 : page_walk_pte;   /* types 5-15 answer 0 */
-	     r_fc_vpn <= r_walk_va[31:12];
-	     r_fc_ft <= page_walk_rsp.ft;
-	     r_fc_level <= page_walk_rsp.level;
+	     r_park_ft <= page_walk_rsp.ft;
+	     r_park_level <= page_walk_rsp.level;
+	  end
+	if(t_park)
+	  begin
+	     r_park <= r_req2;
 	  end
      end // always_ff@ (posedge clk)
 
@@ -2934,8 +3058,9 @@ endfunction
 	n_req = r_req;
 	n_req_idx = r_req_idx;
 	n_req2 = r_req2;
+	n_req2_wf = r_req2_wf;
 	
-	core_mem_req_ack = 1'b0;
+	t_p2_ack = 1'b0;
 	
 	n_mem_req_valid = 1'b0;
 	n_mem_req_cacheable = r_mem_req_cacheable;
@@ -2956,16 +3081,16 @@ endfunction
 	t_pt1 = 8'd0;
 	t_p2_accept = 1'b0;
 	/* port-2 accept conditions shared by ACTIVE and hit-under-miss */
-	t_req_stale = core_mem_req_valid && !core_mem_req.commit && (core_mem_req.restart_id != restart_color);
+	t_req_stale = w_p2_valid && !w_p2_req.commit && (w_p2_req.restart_id != restart_color);
 	t_mq_stale_drop = 1'b0;
 	t_mq_stale_owed = 1'b0;
-	t_p2_ok = core_mem_req_valid && !t_req_stale &&
+	t_p2_ok = w_p2_valid && !t_req_stale &&
 		  !(mem_q_almost_full||mem_q_full) &&
-		  !(r_last_wr2 && (r_cache_idx2 == core_mem_req.addr[IDX_STOP-1:IDX_START]) && !core_mem_req.is_store) &&
+		  !(r_last_wr2 && (r_cache_idx2 == w_p2_req.addr[IDX_STOP-1:IDX_START]) && !w_p2_req.is_store) &&
 		  w_uncachable_req &&
-		  (core_mem_req.is_atomic ? mem_q_empty : 1'b1) &&
+		  (w_p2_req.is_atomic ? mem_q_empty : 1'b1) &&
 		  w_one_memop_ok &&
-		  (core_mem_req.commit || !r_rob_inflight[{core_mem_req.restart_id, core_mem_req.rob_ptr}]);
+		  (w_p2_req.commit || !r_rob_inflight[{w_p2_req.restart_id, w_p2_req.rob_ptr}]);
 	
 	/* whole-struct default first: every field is set just below, but Verilator 4.200's
 	 * latch check does not count field-by-field assignment as assigning the struct */
@@ -2992,7 +3117,7 @@ endfunction
 	t_walk_mark = 1'b0;
 	t_walk_probe = 1'b0;
 	t_prbres_use = 1'b0;
-	t_fc_use = 1'b0;
+	t_park = 1'b0;
 	t_sb_unres_clr = 1'b0;
 	n_core_mem_rsp.blk_st = 'd0;
 	n_core_mem_rsp.restart_id = r_req.restart_id;
@@ -3044,7 +3169,7 @@ endfunction
 	 * is enforced one cycle later by the hit-test (r_tag_out2 == w_tlb_tag2), which
 	 * gates whether the forwarded data is actually used. */
 	t_cm_block = r_got_req && r_last_wr &&
-		     (r_cache_idx == core_mem_req.addr[IDX_STOP-1:IDX_START]);
+		     (r_cache_idx == w_p2_req.addr[IDX_STOP-1:IDX_START]);
 
 
 	t_cm_block_stall = t_cm_block && !(r_did_reload||r_is_retry);//1'b0;
@@ -3182,32 +3307,32 @@ endfunction
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid & !r_req2.is_store;
 			 n_core_mem_rsp_valid = 1'b1;
 		      end
-		    else if(w_tlb_miss2 & w_fc_hit2 & !r_walk_busy)
+		    else if(w_tlb_miss2 & r_req2_wf)
 		      begin
-			 /* the walk for this page faulted: answer with the fault (the
+			 /* the parked request's walk faulted: answer with the fault (the
 			  * trap records it if the access retires) */
-			 t_fc_use = 1'b1;
 			 t_sb_unres_clr = r_req2.is_store;
 			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			 n_core_mem_rsp.mmu.fault = 1'b1;
-			 n_core_mem_rsp.mmu.ft = r_fc_ft;
-			 n_core_mem_rsp.mmu.level = r_fc_level;
+			 n_core_mem_rsp.mmu.ft = r_req2_ft;
+			 n_core_mem_rsp.mmu.level = r_req2_level;
 			 n_core_mem_rsp.mmu.at = w_at2;
 			 n_core_mem_rsp_valid = 1'b1;
 		      end
+		    else if(w_tlb_miss2 && !r_walk_busy)
+		      begin
+			 /* dtlb miss: walk, and park the request at port 2 until the
+			  * walk answers (r_park) */
+			 t_pt2 = "T";
+			 t_walk_start = 1'b1;
+			 t_park = 1'b1;
+			 t_sb_unres_clr = r_req2.is_store;
+		      end
 		    else if(w_tlb_miss2)
 		      begin
-			 /* dtlb miss: walk (unless one is pending) and hold the request in
-			  * the LSU until the walk is done.  While a fault is cached only the
-			  * ROB head may start a walk (a walk start drops the cached fault):
-			  * otherwise younger misses to two faulting pages trade the walker
-			  * and each wipes the other's fault before the head replays (a
-			  * window fill straddling two pages under MCR.NF: Kodiak livelock,
-			  * sparc_tests/nf_fill.S).  A blocked younger one re-issues while
-			  * tlb_busy is low, so it waits out the head or takes its own fault. */
+			 /* a mark or probe walk is out: back to the LSU until it is done */
 			 t_pt2 = "T";
-			 t_walk_start = !r_walk_busy & (!r_fc_valid | w_req2_nonspec);
 			 t_sb_unres_clr = r_req2.is_store;
 			 n_core_mem_blk_valid = 1'b1;
 			 n_core_mem_rsp.blk = BLK_TLB;
@@ -3755,7 +3880,7 @@ endfunction
 		 begin
 		    /* stage B: a probe is waiting for the port-1/port-2 pipes to drain */
 		 end
-	       else if(core_mem_req_valid &&
+	       else if(w_p2_valid &&
 		  /* port2 is a 2-stage pipe: the request is ACKed here in ACTIVE but
 		   * PROCESSED next cycle under `ACTIVE:`.  If this cycle's logic already
 		   * decided to leave ACTIVE (a chop or a flush -> FLUSH_CL_WAIT, ...), the
@@ -3886,7 +4011,7 @@ endfunction
 		     n_inhibit_write = 1'b0;
 		     n_reload_issue = 1'b0;
 		  end
-		else if(t_p2_ok && !core_mem_req.is_atomic && !t_prb_pend)
+		else if(t_p2_ok && !w_p2_req.is_atomic && !t_prb_pend)
 		  begin
 		     /* hit-under-miss: keep taking port-2 requests while the fill is out */
 		     t_p2_accept = 1'b1;
@@ -4164,15 +4289,16 @@ endfunction
 	/* a request from a flushed era (rv64core restart_id): ack and drop it */
 	if(t_req_stale && ((r_state == ACTIVE) || (r_state == INJECT_RELOAD)))
 	  begin
-	     core_mem_req_ack = 1'b1;
+	     t_p2_ack = 1'b1;
 	  end
 	if(t_p2_accept)
 	  begin
 		  //use 2nd read port
-		  t_cache_idx2 = core_mem_req.addr[IDX_STOP-1:IDX_START];
-		  t_cache_tag2 = core_mem_req.addr[`PA_WIDTH-1:TAG_LSB];
-		  n_req2 = core_mem_req;
-		  core_mem_req_ack = 1'b1;
+		  t_cache_idx2 = w_p2_req.addr[IDX_STOP-1:IDX_START];
+		  t_cache_tag2 = w_p2_req.addr[`PA_WIDTH-1:TAG_LSB];
+		  n_req2 = w_p2_req;
+		  n_req2_wf = r_park_rdy & r_park_fault;
+		  t_p2_ack = 1'b1;
 		  t_got_req2 = 1'b1;
 
 		  //if(core_mem_req.op == MEM_LW && core_mem_req.addr[1:0] != 'd0)
@@ -4182,12 +4308,12 @@ endfunction
 		  
 `ifdef VERBOSE_L1D		       
 		  $display("accepting new op %d, pc %x, addr %x for rob ptr %d at cycle %d, mem_q_empty %b", 
-			   core_mem_req.op, core_mem_req.pc, core_mem_req.addr,
-			   core_mem_req.rob_ptr, r_cycle, mem_q_empty);
+			   w_p2_req.op, w_p2_req.pc, w_p2_req.addr,
+			   w_p2_req.rob_ptr, r_cycle, mem_q_empty);
 `endif
 		  
-		  n_last_wr2 = core_mem_req.is_store && !core_mem_req.commit;
-		  n_last_rd2 = !core_mem_req.is_store;
+		  n_last_wr2 = w_p2_req.is_store && !w_p2_req.commit;
+		  n_last_rd2 = !w_p2_req.is_store;
 	  end
 	/* SPARC ldd: its second destination rides with the first (whichever
 	 * port's request this response answers) */
@@ -4214,7 +4340,7 @@ endfunction
    always_comb
      begin
 	t_stall_reason = 'd0;
-	if(core_mem_req_valid && !core_mem_req_ack)
+	if(w_p2_valid && !t_p2_ack)
 	  begin
 	     if(t_got_miss) 
 	       begin
@@ -4231,7 +4357,7 @@ endfunction
 		  //$display("retried load prevents ack at cycle %d", r_cycle);
 		  t_stall_reason = 'd4;
 	       end
-	     else if(r_last_wr2 && (r_cache_idx2 == core_mem_req.addr[IDX_STOP-1:IDX_START]) && !core_mem_req.is_store) 
+	     else if(r_last_wr2 && (r_cache_idx2 == w_p2_req.addr[IDX_STOP-1:IDX_START]) && !w_p2_req.is_store) 
 	       begin
 		  //$display("previous write to the same set prevents ack at cycle %d", r_cycle);
 		  t_stall_reason = 'd5;
@@ -4246,9 +4372,9 @@ endfunction
    
    always_ff@(negedge clk)
      begin
-	record_l1d(core_mem_req_valid ? 32'd1 : 32'd0,
-		   core_mem_req_ack & core_mem_req_valid ? 32'd1 : 32'd0,
-		   core_mem_req_ack & core_mem_req_valid & core_mem_req.is_store ? 32'd1 : 32'd0,		   
+	record_l1d(w_p2_valid ? 32'd1 : 32'd0,
+		   t_p2_ack & w_p2_valid ? 32'd1 : 32'd0,
+		   t_p2_ack & w_p2_valid & w_p2_req.is_store ? 32'd1 : 32'd0,		   
 		   {{32-N_MQ_ENTRIES{1'b0}},r_hit_busy_addrs},
 		   t_stall_reason);
      end
@@ -4536,6 +4662,69 @@ endfunction
 	       end
 	  end
      end // always_ff
+`endif
+
+   /* STALL_SNAP: the walker / store-buffer state of a wedged machine, for the
+    * AXI debug port (core_l1d_l1i: dbg_trace_index[18], word = index[2:0]).
+    * The counters tell a live loop from a frozen one between two reads. */
+   output logic [255:0] dbg_l1d_snap;
+`ifdef STALL_SNAP
+   logic [31:0] r_dbg_walk_starts, r_dbg_blk_tlb, r_dbg_unres_blk, r_dbg_tlb_addr;
+   logic [15:0] r_dbg_walk_rsps, r_dbg_walk_faults;
+   logic [15:0] r_dbg_tlb_info;
+   wire 	w_dbg_pass2 = r_got_req2 && ((r_state == ACTIVE) || (r_state == INJECT_RELOAD));
+   wire 	w_dbg_blk_tlb = w_dbg_pass2 && n_core_mem_blk_valid && (n_core_mem_rsp.blk == BLK_TLB);
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_dbg_walk_starts <= 'd0;
+	     r_dbg_blk_tlb <= 'd0;
+	     r_dbg_unres_blk <= 'd0;
+	     r_dbg_walk_rsps <= 'd0;
+	     r_dbg_walk_faults <= 'd0;
+	     r_dbg_tlb_addr <= 'd0;
+	     r_dbg_tlb_info <= 'd0;
+	  end
+	else
+	  begin
+	     if(t_walk_start)
+	       begin
+		  r_dbg_walk_starts <= r_dbg_walk_starts + 'd1;
+	       end
+	     if(page_walk_rsp_valid)
+	       begin
+		  r_dbg_walk_rsps <= r_dbg_walk_rsps + 'd1;
+		  if(page_walk_rsp.fault)
+		    begin
+		       r_dbg_walk_faults <= r_dbg_walk_faults + 'd1;
+		    end
+	       end
+	     if(w_dbg_blk_tlb)
+	       begin
+		  r_dbg_blk_tlb <= r_dbg_blk_tlb + 'd1;
+		  r_dbg_tlb_addr <= r_req2.addr[31:0];
+		  r_dbg_tlb_info <= {4'd0, r_req2.is_store, r_req2.commit, w_tlb_miss2, r_req2_wf,
+				     w_need_m2, (|t_sb_unres), t_sb_blk, r_walk_busy,
+				     1'b0, 3'(r_req2.lsu_idx)};
+		  if(t_sb_blk && (|t_sb_unres))
+		    begin
+		       r_dbg_unres_blk <= r_dbg_unres_blk + 'd1;
+		    end
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+   assign dbg_l1d_snap = {r_walk_va,
+			  r_dbg_unres_blk,
+			  {16'd0, r_dbg_tlb_info},
+			  r_dbg_tlb_addr,
+			  r_dbg_blk_tlb,
+			  {r_dbg_walk_rsps, r_dbg_walk_faults},
+			  r_dbg_walk_starts,
+			  {8'(r_sb_pa_ok), {r_park_valid, r_park_rdy, r_park_fault, 5'd0}, r_walk_busy, r_walk_mark, r_walk_probe, r_walk_stale,
+			   1'b0, 3'(r_park.lsu_idx), 8'(lsu_sb.live)}};
+`else
+   assign dbg_l1d_snap = 'd0;
 `endif
 
 endmodule // l1d

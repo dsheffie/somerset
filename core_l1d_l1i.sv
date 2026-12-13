@@ -1070,6 +1070,7 @@ module core_l1d_l1i(clk,
    logic 			  drain_ds_complete;
    logic [(1<<`LG_ROB_ENTRIES)-1:0] dead_rob_mask;
    
+   wire [255:0] w_dbg_l1d_snap;   /* STALL_SNAP: the l1d's debug words (below) */
    l1d dcache (
 	       .clk(clk),
 	       .reset(w_reset),
@@ -1172,7 +1173,8 @@ module core_l1d_l1i(clk,
 	       .mmureg_fsr(w_mmureg_fsr),
 	       .mmureg_far(w_mmureg_far),
 	       .asi_tlb_flush(w_asi_tlb_flush),
-	       .tlb_flush(w_tlb_flush)
+	       .tlb_flush(w_tlb_flush),
+	       .dbg_l1d_snap(w_dbg_l1d_snap)
 	       );
 
    l1i icache(
@@ -1431,6 +1433,17 @@ module core_l1d_l1i(clk,
 			     (dbg_trace_index[16:15] == 2'd2) ? w_dbg_spec_hist[31:0]  :
 							      w_dbg_spec_hist[63:32];
    wire        w_hist_sel  = (dbg_trace_index[17:15] >= 3'd4);
+   /* STALL_SNAP: the l1d's walker / store-buffer words (l1d.sv dbg_l1d_snap) on
+    * index bit 18, word = index[2:0] */
+   wire [31:0] w_l1d_word = (dbg_trace_index[2:0] == 3'd0) ? w_dbg_l1d_snap[31:0] :
+			    (dbg_trace_index[2:0] == 3'd1) ? w_dbg_l1d_snap[63:32] :
+			    (dbg_trace_index[2:0] == 3'd2) ? w_dbg_l1d_snap[95:64] :
+			    (dbg_trace_index[2:0] == 3'd3) ? w_dbg_l1d_snap[127:96] :
+			    (dbg_trace_index[2:0] == 3'd4) ? w_dbg_l1d_snap[159:128] :
+			    (dbg_trace_index[2:0] == 3'd5) ? w_dbg_l1d_snap[191:160] :
+			    (dbg_trace_index[2:0] == 3'd6) ? w_dbg_l1d_snap[223:192] :
+			    w_dbg_l1d_snap[255:224];
+   wire        w_l1d_sel = dbg_trace_index[18];
 
    logic [31:0] w_core_trace_data;
    logic [15:0] w_core_trace_wptr;
@@ -1467,11 +1480,12 @@ module core_l1d_l1i(clk,
 	r_l2trace_row <= r_l2trace_ram[dbg_trace_index[9:2]];
      end // always_ff
    assign dbg_trace_data = dbg_trace_index[19] ? r_l2trace_row[dbg_trace_index[1:0]] :
+			   w_l1d_sel                 ? w_l1d_word :
 			   w_hist_sel                ? w_hist_word :
 						       w_core_trace_data;
    assign dbg_trace_wptr = dbg_trace_index[19] ? {8'd0, r_l2trace_wptr}              : w_core_trace_wptr;
 `else
-   assign dbg_trace_data = w_hist_sel ? w_hist_word : w_core_trace_data;
+   assign dbg_trace_data = w_l1d_sel ? w_l1d_word : w_hist_sel ? w_hist_word : w_core_trace_data;
    assign dbg_trace_wptr = w_core_trace_wptr;
 `endif
 

@@ -652,8 +652,12 @@ module core(clk,
     * performs one in a committable delay slot one entry behind the head
     * (w_req2_nonspec; NetBSD stalled at its clock setup under a storm).  All cleared at
     * retire and by t_clr_rob (every flush), so a mark lands only on a live load.
-    * Retire reads the mark one cycle ahead (r_rp_head, r_rp_next). */
-   logic [N_ROB_ENTRIES-1:0] 		  r_ld_v, r_ld_done, r_snp_replay;
+    * Retire reads the mark one cycle ahead (r_rp_head, r_rp_next).  A load that
+    * crosses a line reads two (MEM_LWL at EA, then MEM_LWR on the next line):
+    * r_ld_line keeps the first half's and r_ld_span says the next line was read
+    * too, so a snoop on either line marks it (one line per half, as the store
+    * buffer's r_sb_pa_ok / r_sb_pa_ok_hi). */
+   logic [N_ROB_ENTRIES-1:0] 		  r_ld_v, r_ld_done, r_snp_replay, r_ld_span;
    logic [N_ROB_ENTRIES-1:0] 		  t_snp_mark, t_snp_rp;
    logic [7:0] 				  r_ld_line[N_ROB_ENTRIES-1:0];
    logic 				  r_rp_head, r_rp_next;
@@ -3997,7 +4001,8 @@ module core(clk,
 	for(integer i = 0; i < N_ROB_ENTRIES; i = i + 1)
 	  begin
 	     /* a response landing this cycle counts as having its data */
-	     t_snp_mark[i] = snp_done && r_ld_v[i] && (r_ld_line[i] == snp_line) &&
+	     t_snp_mark[i] = snp_done && r_ld_v[i] &&
+			     ((r_ld_line[i] == snp_line) || (r_ld_span[i] && ((r_ld_line[i] + 8'd1) == snp_line))) &&
 			     (r_ld_done[i] || (core_mem_rsp_valid && core_mem_rsp.cached_ld &&
 					       (core_mem_rsp.rob_ptr == `LG_ROB_ENTRIES'(i)))) &&
 			     (r_rob_head_ptr[`LG_ROB_ENTRIES-1:0] != `LG_ROB_ENTRIES'(i));
@@ -4052,9 +4057,34 @@ module core(clk,
 	if(core_mem_req_valid && core_mem_req_ack && !core_mem_req.is_store &&
 	   !core_mem_req.is_atomic && !core_mem_req.commit)
 	  begin
-	     r_ld_line[core_mem_req.rob_ptr] <= core_mem_req.addr[11:4];
+	     /* the second half of a crossing load: keep the first half's line */
+	     if(core_mem_req.op == MEM_LWR)
+	       begin
+		  r_ld_span[core_mem_req.rob_ptr] <= 1'b1;
+	       end
+	     else
+	       begin
+		  r_ld_line[core_mem_req.rob_ptr] <= core_mem_req.addr[11:4];
+		  r_ld_span[core_mem_req.rob_ptr] <= 1'b0;
+	       end
 	  end
      end // always_ff
+`ifdef VERILATOR
+   /* a mark only the first-half line catches: a single line, overwritten by
+    * the second half's request, would have let this load retire stale */
+   always_ff@(posedge clk)
+     begin
+	for(integer i = 0; i < N_ROB_ENTRIES; i = i + 1)
+	  begin
+	     if(!reset && !t_clr_rob && t_snp_mark[i] && !r_snp_replay[i] && r_ld_span[i] &&
+		(r_ld_line[i] == snp_line))
+	       begin
+		  $display("[ldspan] cyc %0d: snoop on line %x marks split load rob %0d by its first half",
+			   r_cycle, snp_line, i);
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+`endif
 
    /* the fault queue: the ROB entries of every uop that can fault or redirect
     * (memory ops, branches, FP, II -- illegal, privileged, sc, fetch faults,
