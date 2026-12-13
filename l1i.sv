@@ -335,6 +335,11 @@ module l1i(clk,
    logic 		    r_iw_mine, n_iw_mine;
    logic 		    r_iw_done;
    logic 		    r_ihold, n_ihold;
+   /* POISON_TLB_WAIT: cycles waited; walk anyway when it saturates */
+   logic [9:0] 		    r_poison_cycles, n_poison_cycles;
+   localparam [(`M_WIDTH-1):0] POISON_PC = `BTB_POISON_PC;
+   wire 		    w_poison_page = (r_cache_pc[(`M_WIDTH-1):`LG_PG_SZ] ==
+					     POISON_PC[(`M_WIDTH-1):`LG_PG_SZ]);
    
    
    logic 		    fq_full, fq_next_empty, fq_empty;
@@ -415,7 +420,10 @@ endfunction
 			      * dropped: see NC_TURNAROUND below */
 			     NC_TURNAROUND = 'd9,
 			     NC_USE = 'd10,
-			     NC_REREAD = 'd11
+			     NC_REREAD = 'd11,
+			     /* an itlb miss on the BTB_POISON_PC page: wait for the restart
+			      * rather than walk (rv64core's ZERO_PAGE_TLB_MISS) */
+			     POISON_TLB_WAIT = 'd12
 			    } state_t;
    
    logic [(`M_WIDTH-1):0] r_pc, n_pc, r_miss_pc, n_miss_pc;
@@ -948,6 +956,7 @@ endfunction
 	n_resteer_bubble = 1'b0;
 	n_iw_mine = r_iw_mine;
 	n_ihold = r_ihold;
+	n_poison_cycles = r_poison_cycles;
 	t_iwalk_start = 1'b0;
 	t_ifc_use = 1'b0;
 	t_next_spec_rs_tos = r_spec_rs_tos+'d1;
@@ -1128,7 +1137,8 @@ endfunction
 		    n_pc = r_pc;
 		    n_miss_pc = r_cache_pc;
 		    n_iw_mine = 1'b0;
-		    n_state = WAIT_FOR_TLB;
+		    n_poison_cycles = 'd0;
+		    n_state = w_poison_page ? POISON_TLB_WAIT : WAIT_FOR_TLB;
 		 end
 	       else if(r_req && r_cache_pc[1:0] != 2'b00 && !fq_full)
 		 begin
@@ -1473,6 +1483,42 @@ endfunction
 		 begin
 		    t_iwalk_start = 1'b1;
 		    n_iw_mine = 1'b1;
+		 end
+	    end
+	  POISON_TLB_WAIT:
+	    begin
+	       /* r_miss_pc is the BTB's cold-entry value: almost surely a wrong
+		* path the restart will cancel.  Walking it (a full PTEG search that
+		* faults) holds the walker, and the restart's own fetch behind it */
+	       n_pc = r_pc;
+	       n_poison_cycles = r_poison_cycles + 'd1;
+	       if(n_flush_req)
+		 begin
+		    n_flush_req = 1'b0;
+		    t_clear_fq = 1'b1;
+		    n_state = FLUSH_CACHE;
+		    t_cache_idx = 0;
+		 end
+	       else if(n_fline_req)
+		 begin
+		    n_fline_req = 1'b0;
+		    t_clear_fq = 1'b1;
+		    n_state = FLUSH_CACHE;
+		    t_cache_idx = n_fline_idx;
+		    n_fline_one = 1'b1;
+		 end
+	       else if(n_restart_req)
+		 begin
+		    n_restart_ack = 1'b1;
+		    n_restart_req = 1'b0;
+		    n_pc = restart_pc;
+		    n_req = 1'b0;
+		    n_state = ACTIVE;
+		    t_clear_fq = 1'b1;
+		 end
+	       else if(&r_poison_cycles)
+		 begin
+		    n_state = WAIT_FOR_TLB;
 		 end
 	    end
 	  default:
@@ -2345,6 +2391,7 @@ endfunction
 	     r_resteer_bubble <= 1'b0;
 	     r_iw_mine <= 1'b0;
 	     r_ihold <= 1'b0;
+	     r_poison_cycles <= 'd0;
 	  end
 	else
 	  begin
@@ -2381,6 +2428,7 @@ endfunction
 	     r_resteer_bubble <= n_resteer_bubble;
 	     r_iw_mine <= n_iw_mine;
 	     r_ihold <= n_ihold;	     
+	     r_poison_cycles <= n_poison_cycles;
 	  end
      end
    
