@@ -61,6 +61,7 @@ typedef struct packed {
    cache_act_t		 cache_act;  /* what the CACHE op does at retire (machine.vh) */
    logic [(`MEM_WIDTH-1):0]	 data;
    logic [8:0]			 opcode;
+   logic [16:0]			 align_dsisr;   /* PPC: the alignment exception's DSISR[15:31] (decode_ppc.sv) */
    logic [`LG_BPU_TBL_SZ-1:0] 	 bpu_idx;
    /* PREDICTED direction, kept alongside the RESOLVED take_br so a capture can
     * separate "predictor said taken" from "branch resolved taken".  The
@@ -125,6 +126,7 @@ typedef struct packed {
    logic is_cache;
    cache_act_t cache_act;
    logic [8:0] opcode;
+   logic [16:0] align_dsisr;
    logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
    logic br_pred;
    logic oldest_first;

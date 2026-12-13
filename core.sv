@@ -521,6 +521,7 @@ module core(clk,
       r.is_cache = e.is_cache;
       r.cache_act = e.cache_act;
       r.opcode = e.opcode;
+      r.align_dsisr = e.align_dsisr;
       r.bpu_idx = e.bpu_idx;
       r.br_pred = e.br_pred;
       r.oldest_first = e.oldest_first;
@@ -598,6 +599,7 @@ module core(clk,
       r.cache_act = m.cache_act;
       r.data = `MEM_WIDTH'(c.data);
       r.opcode = m.opcode;
+      r.align_dsisr = m.align_dsisr;
       r.bpu_idx = m.bpu_idx;
       r.br_pred = m.br_pred;
       r.oldest_first = m.oldest_first;
@@ -2187,16 +2189,13 @@ module core(clk,
 `else
    wire 	w_tb_own = (TB_DIV == 1) || (r_tb_pre == 4'(TB_DIV - 1));
 `endif
-   /* the serializing op's register id (uop.imm) and rS (stwcx.'s alignment
-    * DSISR), latched as it allocates alone */
+   /* the serializing op's register id (uop.imm), latched as it allocates alone */
    logic [11:0] r_ser_id;
-   logic [`LG_PRF_ENTRIES-1:0] r_ser_rs;
    always_ff@(posedge clk)
      begin
 	if((r_state == ALLOC_FOR_SERIALIZE) && t_alloc)
 	  begin
 	     r_ser_id <= t_uop.imm[11:0];
-	     r_ser_rs <= t_uop.srcB;
 	  end
      end
 
@@ -2272,18 +2271,15 @@ module core(clk,
 
    /* the exception the faulting ROB head takes (interpret.cc take_exc):
     * vector offset, SRR0, the SRR1 cause bits, and DAR/DSISR when it sets
-    * them.  The alignment DSISR (lwarx, stwcx.: the only misaligned accesses
-    * that fault) is the X-form's opcode bits, rD/rS and rA */
+    * them.  The alignment DSISR (lwarx/stwcx., and FP loads/stores not word
+    * aligned) comes from the instruction word (decode_ppc.sv align_dsisr) */
    logic [11:0] w_exc_vec;
    logic [31:0] w_exc_srr0, w_exc_cause, w_exc_dsisr;
    logic 	w_exc_dar_v;
-   /* (arch index - 1) mod 32: GPR n is arch 1 + n */
-   wire [4:0] 	w_head_ra = t_rob_head.srcA_arch[4:0] - 5'd1;
    /* a translation fault's cause bits (SRR1 for an ISI, DSISR for a DSI;
     * mmu_ppc.sv): no translation, protection, no-execute (N or G) */
    wire [31:0] 	w_xc_bits = (t_rob_head.mmu.ft == FT_INVALID) ? 32'h40000000 :
 		(t_rob_head.mmu.ft == FT_PRIVILEGE) ? 32'h10000000 : 32'h08000000;
-   wire [4:0] 	w_head_rd = t_rob_head.resv[1] ? (r_ser_rs[4:0] - 5'd1) : (t_rob_head.ldst[4:0] - 5'd1);
    always_comb
      begin
 	w_exc_vec = 12'h700;
@@ -2327,8 +2323,7 @@ module core(clk,
 	  begin
 	     w_exc_vec = 12'h600;
 	     w_exc_dar_v = 1'b1;
-	     w_exc_dsisr = {15'd0, t_rob_head.resv[1], 4'd0, t_rob_head.resv[1], 1'b0, w_head_rd,
-			    (t_rob_head.srcA_arch == 'd0) ? 5'd0 : w_head_ra};
+	     w_exc_dsisr = {15'd0, t_rob_head.align_dsisr};
 	  end
 	else
 	  begin
@@ -3413,6 +3408,7 @@ module core(clk,
 	
 	t_rob_tail.data = 'd0;
 	t_rob_tail.opcode = t_alloc_uop.op;
+	t_rob_tail.align_dsisr = t_alloc_uop.align_dsisr;
 	t_rob_tail.bpu_idx = t_alloc_uop.bpu_idx;
 	t_rob_tail.br_pred = t_alloc_uop.br_pred;
 	t_rob_tail.oldest_first = t_uop.oldest_first;
@@ -3437,6 +3433,7 @@ module core(clk,
 	t_rob_next_tail.pc = t_alloc_uop2.pc;
 	t_rob_next_tail.target_pc = t_alloc_uop2.pc + 'd4;
 	t_rob_next_tail.opcode = t_alloc_uop2.op;
+	t_rob_next_tail.align_dsisr = t_alloc_uop2.align_dsisr;
 	t_rob_next_tail.is_call = t_alloc_uop2.is_call;
 	
 	t_rob_next_tail.is_ret = t_alloc_uop2.is_ret;

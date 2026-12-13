@@ -124,6 +124,13 @@ module decode_ppc(
    wire [LGP-1:0]		w_ra0 = (ra == 5'd0) ? 'd0 : w_ra;
    wire [31:0]			w_simm = {{16{insn[15]}}, insn[15:0]};
    wire [31:0]			w_uimm = {16'd0, insn[15:0]};
+   /* the alignment exception's DSISR[15:31] (PEM 6.4.6, interpret.cc align_dsisr),
+    * for whichever uop of the instruction faults: the opcode bits (X-form:
+    * insn[29:30], [25], [21:24]; D-form: insn[5], [1:4]), rD/rS/frD/frS and rA.
+    * Graphing Calculator's misaligned lfd showed why every form needs it: with
+    * the opcode bits 0, the Mac ROM's handler emulated it as an integer load. */
+   wire [16:0]			w_align_dsisr = (opcd == 6'd31) ? {insn[2:1], insn[6], insn[10:7], rd, ra} :
+				{2'b00, insn[26], insn[30:27], rd, ra};
    wire [31:0]			w_shimm = {insn[15:0], 16'd0};
    /* mfspr/mtspr: SPR number, halves swapped */
    wire [9:0]			w_spr = {rb, ra};
@@ -1543,6 +1550,7 @@ module decode_ppc(
 	uop.imm = t_imm32[15:0];
 	uop.jmp_imm = w_imm_hi;
 	uop.pc = pc;
+	uop.align_dsisr = w_align_dsisr;
 	uop.pred_target = insn_pred_target;
 	uop.bpu_idx = bpu_idx;
 	uop.br_pred = (t_op == P_B) ? 1'b1 : insn_pred;
@@ -1610,6 +1618,7 @@ module decode_ppc(
 	uop_b.imm = t_b_imm32[15:0];
 	uop_b.jmp_imm = w_b_imm_hi;
 	uop_b.pc = pc;
+	uop_b.align_dsisr = w_align_dsisr;
 	uop_b.pred_target = insn_pred_target;
 	uop_b.bpu_idx = bpu_idx;
 	uop_b.is_int = !t_b_mem;

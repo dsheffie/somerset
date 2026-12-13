@@ -456,6 +456,7 @@ typedef struct packed {
    logic 			    is_ret;            /* SPARC ret / retl: jmpl %i7+8 / %o7+8, rd %g0 */
      
    logic [15:0] 	       imm;
+   logic [16:0] 	       align_dsisr;   /* PPC: the alignment exception's DSISR[15:31] (decode_ppc.sv) */
    logic [`M_WIDTH-17:0]       jmp_imm;
    logic [`M_WIDTH-1:0]        pc;
    logic [`M_WIDTH-1:0]        pred_target;
