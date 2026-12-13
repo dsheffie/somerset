@@ -630,6 +630,11 @@ endfunction
    logic 	t_park;
    logic 	r_req2_wf, n_req2_wf;         /* r_req2 is a replay whose walk faulted */
    logic [2:0] 	r_req2_ft;
+   /* the faulting EA (DAR): a split load's second half (MEM_LWR, at the
+    * access's last byte) only faults on the second page, which the ISS reports
+    * by its first byte, the page base */
+   wire [31:0] 	w_req2_fault_va = (r_req2.op == MEM_LWR) ?
+				  {r_req2.addr[31:`LG_PG_SZ], `LG_PG_SZ'd0} : r_req2.addr[31:0];
    logic [1:0] 	r_req2_level;
    logic 	t_p2_ack;
    /* the accounting (r_n_inflight, r_color_cnt) counts a request once: its
@@ -3312,7 +3317,7 @@ endfunction
 			 /* the parked request's walk faulted: answer with the fault (the
 			  * trap records it if the access retires) */
 			 t_sb_unres_clr = r_req2.is_store;
-			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
+			 n_core_mem_rsp.data = `MEM_WIDTH'(w_req2_fault_va);
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			 n_core_mem_rsp.mmu.fault = 1'b1;
 			 n_core_mem_rsp.mmu.ft = r_req2_ft;
@@ -3340,7 +3345,7 @@ endfunction
 		    else if(w_perm_fault2)
 		      begin
 			 t_sb_unres_clr = r_req2.is_store;
-			 n_core_mem_rsp.data = `MEM_WIDTH'(r_req2.addr);
+			 n_core_mem_rsp.data = `MEM_WIDTH'(w_req2_fault_va);
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			 n_core_mem_rsp.mmu.fault = 1'b1;
 			 n_core_mem_rsp.mmu.ft = FT_PROTECTION;
