@@ -1012,6 +1012,18 @@ module decode_ppc(
 				t_fp_dst_v = 1'b1;
 			     end
 			end
+		      5'd26: /* frsqrte (opcode 63 only) */
+			begin
+			   if(opcd == 6'd63)
+			     begin
+				t_op = PF_RSQE;
+				t_fp = 1'b1;
+				t_srcA = w_frb;
+				t_fp_srcA_v = 1'b1;
+				t_dst = w_frd;
+				t_fp_dst_v = 1'b1;
+			     end
+			end
 		      5'd23: /* fsel (opcode 63 only): no FPSCR change */
 			begin
 			   if(opcd == 6'd63)

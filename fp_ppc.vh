@@ -270,6 +270,101 @@ function automatic logic [4:0] ppc_fprf(input logic [63:0] v, input logic sgl);
    end
 endfunction // ppc_fprf
 
+/* frsqrte: the 604-style estimate of 1 / sqrt(x), well inside the architected
+ * 1/32 (worst 0.84%).  For a positive normal x = 2^e * 1.m the result is
+ * 2^r * 1.f with r = -e/2 - 1 (e even) or -(e-1)/2 - 1 (e odd), so its biased
+ * exponent is (3068 - E - E[0]) / 2, always normal; f comes from a table indexed by
+ * {E[0], m[51:47]}, each entry the bin's midpoint value (fp_iss.cc has the same
+ * table).  A zero gives an infinity of its sign, +inf gives +0; a NaN or a
+ * negative is ppc_fp_pre's, a denormal the caller's (punted) */
+function automatic logic [63:0] ppc_rsqrte(input logic [63:0] x);
+   logic [11:0] r;
+   logic [7:0]  f;
+   begin
+      r = (12'd3068 - {1'b0, x[62:52]} - {11'd0, x[52]}) >> 1;
+      f = 8'd0;
+      case({x[52], x[51:47]})
+	  6'd0: f = 8'd103;
+	  6'd1: f = 8'd98;
+	  6'd2: f = 8'd93;
+	  6'd3: f = 8'd88;
+	  6'd4: f = 8'd83;
+	  6'd5: f = 8'd78;
+	  6'd6: f = 8'd74;
+	  6'd7: f = 8'd70;
+	  6'd8: f = 8'd66;
+	  6'd9: f = 8'd62;
+	  6'd10: f = 8'd58;
+	  6'd11: f = 8'd55;
+	  6'd12: f = 8'd51;
+	  6'd13: f = 8'd48;
+	  6'd14: f = 8'd44;
+	  6'd15: f = 8'd41;
+	  6'd16: f = 8'd38;
+	  6'd17: f = 8'd35;
+	  6'd18: f = 8'd32;
+	  6'd19: f = 8'd29;
+	  6'd20: f = 8'd27;
+	  6'd21: f = 8'd24;
+	  6'd22: f = 8'd21;
+	  6'd23: f = 8'd19;
+	  6'd24: f = 8'd16;
+	  6'd25: f = 8'd14;
+	  6'd26: f = 8'd12;
+	  6'd27: f = 8'd10;
+	  6'd28: f = 8'd7;
+	  6'd29: f = 8'd5;
+	  6'd30: f = 8'd3;
+	  6'd31: f = 8'd1;
+	  6'd32: f = 8'd252;
+	  6'd33: f = 8'd244;
+	  6'd34: f = 8'd237;
+	  6'd35: f = 8'd230;
+	  6'd36: f = 8'd223;
+	  6'd37: f = 8'd217;
+	  6'd38: f = 8'd211;
+	  6'd39: f = 8'd205;
+	  6'd40: f = 8'd199;
+	  6'd41: f = 8'd194;
+	  6'd42: f = 8'd188;
+	  6'd43: f = 8'd183;
+	  6'd44: f = 8'd178;
+	  6'd45: f = 8'd173;
+	  6'd46: f = 8'd169;
+	  6'd47: f = 8'd164;
+	  6'd48: f = 8'd160;
+	  6'd49: f = 8'd156;
+	  6'd50: f = 8'd152;
+	  6'd51: f = 8'd148;
+	  6'd52: f = 8'd144;
+	  6'd53: f = 8'd140;
+	  6'd54: f = 8'd136;
+	  6'd55: f = 8'd133;
+	  6'd56: f = 8'd129;
+	  6'd57: f = 8'd126;
+	  6'd58: f = 8'd123;
+	  6'd59: f = 8'd119;
+	  6'd60: f = 8'd116;
+	  6'd61: f = 8'd113;
+	  6'd62: f = 8'd110;
+	  6'd63: f = 8'd107;
+	  default: f = 8'd0;
+      endcase
+      if(ppc_is_zero(x))
+	begin
+	   ppc_rsqrte = {x[63], 11'h7ff, 52'd0};
+	end
+      else if(ppc_is_inf(x))
+	begin
+	   ppc_rsqrte = 64'd0;
+	end
+      else
+	begin
+	   ppc_rsqrte = {1'b0, r[10:0], f, 44'd0};
+	end
+   end
+endfunction // ppc_rsqrte
+
 /* an arithmetic op's side table entry from the final result y, the pre-unit
  * decision, and the unit's {V,Z,O,U,I}, FR and denorm (from the divider and
  * frsp: a denormal operand or a tiny result, not modeled there yet, so unimpl;

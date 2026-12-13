@@ -267,6 +267,8 @@ typedef enum logic [8:0]
    PF_DIV,      /* uni_divider */
    PF_SQRT,     /* uni_divider */
    PF_RES,      /* fres: 1.0 / srcA rounded to single (uni_divider) */
+   PF_RSQE,     /* frsqrte: the estimate of 1 / sqrt(srcA) (fp_ppc.vh ppc_rsqrte),
+		 * single-cycle */
    PF_FRSP,     /* round srcA to single (fpu_f2f) */
    PF_FCTIW,    /* imm[0]: toward zero (fctiwz); frD = {0xfff80000, the word} */
    PF_FSEL,     /* srcA >= 0 (not a NaN) ? srcC : srcB */
