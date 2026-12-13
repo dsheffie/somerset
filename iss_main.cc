@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <boost/program_options.hpp>
@@ -27,7 +28,7 @@ namespace globals {
 
 int main(int argc, char *argv[]) {
   namespace po = boost::program_options;
-  std::string filename, pctrace, mac_rom, bintrace, dumpva, watchpa, cdr, hd, input, fbdump, nvram;
+  std::string filename, pctrace, mac_rom, bintrace, dumpva, watchpa, watchva, watchpc, cdr, hd, input, fbdump, nvram;
   uint64_t max_icnt = ~0ULL;
   uint64_t stop_rec = ~0ULL, n_rec = 0;
   bool user = false, sys = false, trace = false, dump = false;
@@ -51,6 +52,8 @@ int main(int argc, char *argv[]) {
       ("trace,t", po::bool_switch(&trace), "print every executed instruction")
       ("dump,d", po::bool_switch(&dump), "dump register state at exit")
       ("watchpa", po::value<std::string>(&watchpa), "report every store to this physical word (hex)")
+      ("watchva", po::value<std::string>(&watchva), "report every load and store touching this logical word (hex)")
+      ("watchpc", po::value<std::string>(&watchpc), "before these PCs execute (hex, comma separated), report r1, r2, LR and 20(r1)")
       ("stoprec", po::value<uint64_t>(&stop_rec), "stop before --bintrace record N (the trace-diff index)")
       ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
       ("dumpva", po::value<std::string>(&dumpva), "at exit, translate these data addresses (hex, comma separated) and print the words");
@@ -117,6 +120,16 @@ int main(int argc, char *argv[]) {
       return 1;
     }
     s->pc = mac_board_t::RESET_PC;
+  }
+  if(not watchpc.empty()) {
+    std::stringstream ss(watchpc);
+    std::string tok;
+    while(std::getline(ss, tok, ',')) {
+      s->watch_pcs.push_back(static_cast<uint32_t>(std::stoul(tok, nullptr, 16)));
+    }
+  }
+  if(not watchva.empty()) {
+    s->watch_va = static_cast<uint32_t>(std::stoul(watchva, nullptr, 16));
   }
   if(not watchpa.empty()) {
     s->watch_pa = static_cast<uint32_t>(std::stoul(watchpa, nullptr, 16));

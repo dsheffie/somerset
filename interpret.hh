@@ -159,6 +159,10 @@ public:
   uint64_t irq_deadline = ~0ull;
   /* --watchpa: report each store that writes this physical word */
   uint32_t watch_pa = ~0u;
+  /* --watchva: report each load and store that touches this logical word */
+  uint32_t watch_va = ~0u;
+  /* --watchpc: before each of these PCs executes, report r1, r2, LR and the word at 20(r1) */
+  std::vector<uint32_t> watch_pcs;
   /* the last execPPC took a synchronous exception (not an interrupt) */
   bool sync_exc = false;
   /* the RTL checker (top.cc): the devices are the RTL's.  A device load

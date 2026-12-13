@@ -273,11 +273,21 @@ static uint32_t xlate(state_t *s, uint32_t ea, acc_t acc) {
  * before touching either (a store faults whole); a fault on the second page
  * reports that page's first byte in DAR, so the OS maps the page that
  * missed. */
+/* --watchva: an access of size n at ea touching the watched logical word */
+static inline bool watch_hit(const state_t *s, uint32_t ea, uint32_t n) {
+  return ((ea ^ s->watch_va) & ~3u) == 0 or (((ea + n - 1) ^ s->watch_va) & ~3u) == 0;
+}
 template <typename T>
 static T ld_mem(state_t *s, uint32_t ea) {
   const uint32_t pa = xlate(s, ea, acc_t::load);
   if((ea & 0xfffu) + sizeof(T) <= 0x1000u) {
-    return phys_ld<T>(s, pa);
+    const T v = phys_ld<T>(s, pa);
+    if(watch_hit(s, ea, sizeof(T))) {
+      std::cerr << std::hex << "WATCHVA ld ea " << ea << " pa " << pa << " size " << sizeof(T) << " val "
+		<< static_cast<uint64_t>(v) << " pc " << s->pc << " r1 " << s->gpr(1) << std::dec
+		<< " icnt " << s->icnt << "\n";
+    }
+    return v;
   }
   const uint32_t pa2 = xlate(s, (ea + sizeof(T) - 1) & ~0xfffu, acc_t::load);
   T v = 0;
@@ -293,6 +303,11 @@ static T ld_mem(state_t *s, uint32_t ea) {
 template <typename T>
 static void st_mem(state_t *s, uint32_t ea, T v) {
   const uint32_t pa = xlate(s, ea, acc_t::store);
+  if(watch_hit(s, ea, sizeof(T))) {
+    std::cerr << std::hex << "WATCHVA st ea " << ea << " pa " << pa << " size " << sizeof(T) << " val "
+	      << static_cast<uint64_t>(v) << " pc " << s->pc << " r1 " << s->gpr(1) << std::dec
+	      << " icnt " << s->icnt << "\n";
+  }
   if((ea & 0xfffu) + sizeof(T) <= 0x1000u) {
     phys_st<T>(s, pa, v);
     return;
@@ -1450,6 +1465,18 @@ static bool exec_fp(state_t *s, uint32_t insn) {
 }
 
 static void exec_one(state_t *s) {
+  for(uint32_t wpc : s->watch_pcs) {
+    if(wpc == s->pc) {
+      uint32_t w = 0xdeadbeef;
+      try {
+	w = phys_ld<uint32_t>(s, xlate(s, s->gpr(1) + 20, acc_t::load));
+      }
+      catch(...) {
+      }
+      std::cerr << std::hex << "WATCHPC pc " << s->pc << " r1 " << s->gpr(1) << " r2 " << s->gpr(2)
+		<< " lr " << s->lr() << " 20(r1) " << w << std::dec << " icnt " << s->icnt << "\n";
+    }
+  }
   const uint32_t insn = phys_ld<uint32_t>(s, xlate(s, s->pc, acc_t::fetch));
   uint32_t npc = s->pc + 4;
   const uint32_t opcd = insn >> 26;
