@@ -106,9 +106,16 @@ static uint32_t fprf_of(uint64_t v, bool single) {
  * DingusPPC's value (they return the rounded 1 / sqrt) */
 static uint64_t rsqrte_est(uint64_t b) {
   static const uint8_t tab[64] = {103, 98, 93, 88, 83, 78, 74, 70, 66, 62, 58, 55, 51, 48, 44, 41, 38, 35, 32, 29, 27, 24, 21, 19, 16, 14, 12, 10, 7, 5, 3, 1, 252, 244, 237, 230, 223, 217, 211, 205, 199, 194, 188, 183, 178, 173, 169, 164, 160, 156, 152, 148, 144, 140, 136, 133, 129, 126, 123, 119, 116, 113, 110, 107};
-  const uint32_t e = (b >> 52) & 0x7ff;
-  const uint64_t r = (3068 - e - (e & 1)) >> 1;
-  const uint64_t f = tab[((e & 1) << 5) | ((b >> 47) & 31)];
+  int32_t e = static_cast<int32_t>((b >> 52) & 0x7ff);
+  uint64_t m = b & 0xfffffffffffffull;
+  if(e == 0) {
+    /* a denormal, 2^(-lz - 1023) * 1.m: biased exponent -lz (fp_ppc.vh ppc_rsqrte) */
+    const int32_t lz = __builtin_clzll(m) - 12;
+    m = (m << (lz + 1)) & 0xfffffffffffffull;
+    e = -lz;
+  }
+  const uint64_t r = static_cast<uint64_t>((3068 - e - (e & 1)) >> 1);
+  const uint64_t f = tab[((e & 1) << 5) | ((m >> 47) & 31)];
   return (r << 52) | (f << 44);
 }
 
@@ -274,9 +281,6 @@ fp_out_t fp_arith(fp_op_t op, bool single, uint64_t a, uint64_t b, uint64_t c, u
       }
       else if(is_inf(b)) {
 	o.v = 0;
-      }
-      else if(((b >> 52) & 0x7ff) == 0) {
-	o.unimpl = true;   /* a denormal: punted, as the RTL */
       }
       else {
 	o.v = rsqrte_est(b);

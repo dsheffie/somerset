@@ -130,14 +130,23 @@ module uni_divider(clk,
    localparam EW = 11;
    localparam FW = 52;
 
-   typedef enum logic [2:0] {IDLE = 'd0,
+   /* Denormals are done in hardware, a bit per cycle (they are rare; no barrel
+    * shifters on the 100 MHz paths): FP_PRENORM shifts a denormal operand up to
+    * its hidden bit, FP_DENORM shifts a tiny quotient down to the minimum
+    * exponent (the rounder then rounds it in place: IEEE denormalization), and
+    * FP_RENORM shifts a tiny single result back up, since a single denormal is a
+    * normal double in the FPR. */
+   typedef enum logic [3:0] {IDLE = 'd0,
 			     ITER = 'd1,
 			     INT_PACK = 'd2,
 			     INT_WAITWB = 'd3,
 			     FP_NORM = 'd4,
 			     FP_ROUND = 'd5,
 			     FP_WAITWB = 'd6,
-			     FP_RSQRT2 = 'd7	/* rsqrt: restart as 1.0 / the rounded root */
+			     FP_RSQRT2 = 'd7,	/* rsqrt: restart as 1.0 / the rounded root */
+			     FP_PRENORM = 'd8,
+			     FP_DENORM = 'd9,
+			     FP_RENORM = 'd10
 			     } state_t;
    state_t r_state, n_state;
    logic r_div_ok, n_div_ok;
@@ -181,6 +190,7 @@ module uni_divider(clk,
    logic 			     r_inv, n_inv;
    logic 			     r_dz, n_dz;
    logic 			     r_inden, n_inden;
+   logic 			     r_tiny, n_tiny;	/* the exact result is below the minimum normal */
    /* ENABLE_MIPS4 rsqrt: r_rsqrt = the square-root pass of an rsqrt is running; its
     * flags (inexact, invalid) are kept for the result of the divide pass */
    logic 			     r_rsqrt, n_rsqrt;
@@ -188,6 +198,7 @@ module uni_divider(clk,
    /* normalized significand + guard/round/sticky handed to the round/pack stage */
    logic [FW:0] 		     r_sig, n_sig;
    logic 			     r_gd, n_gd, r_rd, n_rd, r_sd, n_sd;
+   logic [FW:0] 		     w_final_sig;	/* the rounded significand (round/pack, below) */
 
    /* =====================================================================
     * Integer operand conditioning (nu_divider): extend, take magnitudes.
@@ -254,6 +265,9 @@ module uni_divider(clk,
    wire [EW-1:0] exp_b = w_fmt_op ? w_in_b[62:52] : {3'b0, w_in_b[30:23]};
    wire [FW-1:0] frac_a = w_fmt_op ? w_in_a[51:0] : {w_in_a[22:0], 29'b0};
    wire [FW-1:0] frac_b = w_fmt_op ? w_in_b[51:0] : {w_in_b[22:0], 29'b0};
+   /* a denormal's exponent is that of the smallest normal, with no hidden bit */
+   wire [EW-1:0] exp_a_eff = (exp_a == 'd0) ? 'd1 : exp_a;
+   wire [EW-1:0] exp_b_eff = (exp_b == 'd0) ? 'd1 : exp_b;
    wire [EW-1:0] INF_EXP = w_fmt_op ? 11'd2047 : 11'd255;
    wire [EW-1:0] BIAS = w_fmt_op ? 11'd1023 : 11'd127;
 
@@ -266,7 +280,7 @@ module uni_divider(clk,
 /* SPARC NaN semantics (fp_nan.vh): IEEE quiet bit, operand NaN propagated quieted */
    wire        a_is_snan = fp_is_snan(w_in_a, w_fmt_op);
    wire        b_is_snan = fp_is_snan(w_in_b, w_fmt_op);
-   /* denormal operand -> raise E, trap to the emulator (HW path is normalized-only) */
+   /* a denormal operand: normalized in FP_PRENORM */
    wire        w_in_denorm = ((exp_a == 'd0) & (frac_a != 'd0)) |
 			     (~w_is_sqrt_op & (exp_b == 'd0) & (frac_b != 'd0));
 
@@ -300,17 +314,17 @@ module uni_divider(clk,
    wire        w_op_early   = w_is_sqrt_op ? sqrt_early   : div_early;
    wire [63:0] w_op_early_y = w_is_sqrt_op ? sqrt_early_y : div_early_y;
 
-   /* significands (hidden bit) */
-   wire [FW:0] sig_a = {1'b1, frac_a};
-   wire [FW:0] sig_b = {1'b1, frac_b};
+   /* significands (hidden bit; none for a denormal) */
+   wire [FW:0] sig_a = {exp_a != 'd0, frac_a};
+   wire [FW:0] sig_b = {exp_b != 'd0, frac_b};
 
    /* biased result exponents: div = ea - eb + BIAS; sqrt = floor((ea-BIAS)/2)+BIAS.
     * When (ea-BIAS) is odd the radicand is doubled so the root exponent is integral. */
-   wire signed [EW+2:0] w_div_ebase = $signed({3'b0, exp_a}) - $signed({3'b0, exp_b})
+   wire signed [EW+2:0] w_div_ebase = $signed({3'b0, exp_a_eff}) - $signed({3'b0, exp_b_eff})
 					+ $signed({3'b0, BIAS});
-   wire signed [EW+2:0] w_e_unb = $signed({3'b0, exp_a}) - $signed({3'b0, BIAS});
+   wire signed [EW+2:0] w_e_unb = $signed({3'b0, exp_a_eff}) - $signed({3'b0, BIAS});
    wire signed [EW+2:0] w_sqrt_ebase = (w_e_unb >>> 1) + $signed({3'b0, BIAS});
-   wire        w_exp_odd = exp_a[0] ^ BIAS[0];
+   wire        w_exp_odd = exp_a_eff[0] ^ BIAS[0];
    /* radicand = X*2^108 (55 root bits), two bits consumed per step, MSB first */
    wire [109:0] w_rad = w_exp_odd ? {sig_a, 57'd0} : {1'b0, sig_a, 56'd0};
 
@@ -337,6 +351,15 @@ module uni_divider(clk,
    wire 	 w_div_rd  = w_div_ge1 ? w_q[1] : w_q[0];
    wire 	 w_div_sd  = w_div_ge1 ? (w_q[0] | w_rem_nz) : w_rem_nz;
    wire signed [EW+2:0] w_div_ebase_norm = r_ebase - $signed({{(EW+2){1'b0}}, ~w_div_ge1});
+   /* FP_NORM's exponent, and whether the exact result is tiny: below 1 (the
+    * minimum normal, double or .s), or for a single rounded in double format
+    * (sgl) below 897, the single minimum in double bias */
+   wire signed [EW+2:0] w_norm_ebase = r_is_sqrt ? r_ebase : w_div_ebase_norm;
+   wire signed [EW+2:0] w_emin = r_sgl ? 'sd897 : 'sd1;
+   wire 	 w_norm_tiny = (w_norm_ebase < w_emin);
+   /* FP_PRENORM: the normalized radicand, from r_opb and the parity of its
+    * unbiased exponent (as w_rad) */
+   wire [109:0] w_prn_rad = r_ebase[0] ? {r_opb[FW:0], 57'd0} : {1'b0, r_opb[FW:0], 56'd0};
    /* sqrt root Q (55b) = Y*2^54, Q[54] = hidden 1; always normalized */
    wire [FW:0] 	 w_sqrt_sig = w_q[54:2];
    wire 	 w_sqrt_gd  = w_q[1];
@@ -395,6 +418,7 @@ module uni_divider(clk,
 	r_inv <= n_inv;
 	r_dz <= n_dz;
 	r_inden <= n_inden;
+	r_tiny <= n_tiny;
 	r_rsqrt <= n_rsqrt;
 	r_ph1_flags <= n_ph1_flags;
 	r_sig <= n_sig;
@@ -431,6 +455,7 @@ module uni_divider(clk,
 	n_inv = r_inv;
 	n_dz = r_dz;
 	n_inden = r_inden;
+	n_tiny = r_tiny;
 	n_rsqrt = r_rsqrt;
 	n_ph1_flags = r_ph1_flags;
 	n_sig = r_sig;
@@ -482,13 +507,16 @@ module uni_divider(clk,
 		    n_fmt = w_fmt_op;
 		    n_sgl = w_fmt_op & fp_sgl;
 		    n_fp_sign = w_sign;
-		    n_special = w_op_early | w_in_denorm;
+		    n_special = w_op_early;
 		    n_early_y = w_op_early_y;
 		    n_inv = w_op_inv;
 		    n_dz = w_op_dz;
-		    n_inden = w_in_denorm;
-		    n_ebase = w_is_sqrt_op ? w_sqrt_ebase : w_div_ebase;
-		    n_opb = {{(W-FW-1){1'b0}}, sig_b};
+		    n_inden = 1'b0;
+		    n_tiny = 1'b0;
+		    /* a denormal radicand is normalized in FP_PRENORM with its unbiased
+		     * exponent (and the significand in r_opb, which sqrt does not use) */
+		    n_ebase = !w_is_sqrt_op ? w_div_ebase : w_in_denorm ? w_e_unb : w_sqrt_ebase;
+		    n_opb = {{(W-FW-1){1'b0}}, w_is_sqrt_op ? sig_a : sig_b};
 		    if(w_is_sqrt_op)
 		      begin
 			 n_rem = {{(RW-2){1'b0}}, w_rad[109:108]};
@@ -505,10 +533,50 @@ module uni_divider(clk,
 			  * 24 + guard + round, +1 when Q < 1); the remainder supplies sticky */
 			 n_last = w_fmt_op ? 'd55 : 'd26;
 		      end
-		    /* special/denorm short-circuit straight to the round/pack stage */
-		    n_state = flush ? FP_WAITWB : (w_op_early | w_in_denorm) ? FP_ROUND : ITER;
+		    /* a special short-circuits straight to the round/pack stage */
+		    n_state = flush ? FP_WAITWB : w_op_early ? FP_ROUND : w_in_denorm ? FP_PRENORM : ITER;
 		 end
 	    end // case: IDLE
+	  FP_PRENORM:
+	    begin
+	       /* shift the denormal operand(s) up to the hidden bit, a bit per cycle:
+		* the dividend in r_rem (exponent down), the divisor in r_opb (exponent
+		* up), the radicand in r_opb (its unbiased exponent down) */
+	       if(flush)
+		 begin
+		    n_state = FP_WAITWB;
+		 end
+	       else if(r_is_sqrt)
+		 begin
+		    if(!r_opb[FW])
+		      begin
+			 n_opb = {r_opb[W-2:0], 1'b0};
+			 n_ebase = r_ebase - 'sd1;
+		      end
+		    else
+		      begin
+			 /* as fp_start does for a normal radicand (w_rad, w_sqrt_ebase) */
+			 n_ebase = (r_ebase >>> 1) + (r_fmt ? 'sd1023 : 'sd127);
+			 n_rem = {{(RW-2){1'b0}}, w_prn_rad[109:108]};
+			 n_src = w_prn_rad[107:44];
+			 n_state = ITER;
+		      end
+		 end
+	       else if(!r_rem[FW])
+		 begin
+		    n_rem = {r_rem[RW-2:0], 1'b0};
+		    n_ebase = r_ebase - 'sd1;
+		 end
+	       else if(!r_opb[FW])
+		 begin
+		    n_opb = {r_opb[W-2:0], 1'b0};
+		    n_ebase = r_ebase + 'sd1;
+		 end
+	       else
+		 begin
+		    n_state = ITER;
+		 end
+	    end // case: FP_PRENORM
 	  ITER:
 	    begin
 	       if(flush)
@@ -554,18 +622,63 @@ module uni_divider(clk,
 	       n_gd = r_is_sqrt ? w_sqrt_gd : w_div_gd;
 	       n_rd = r_is_sqrt ? w_sqrt_rd : w_div_rd;
 	       n_sd = r_is_sqrt ? w_sqrt_sd : w_div_sd;
-	       n_ebase = r_is_sqrt ? r_ebase : w_div_ebase_norm;
-	       n_state = FP_ROUND;
+	       n_ebase = w_norm_ebase;
+	       /* tininess before rounding; a flushing (FSR.NS) result is zeroed instead */
+	       n_tiny = w_norm_tiny;
+	       n_state = (w_norm_tiny & ~r_ns) ? FP_DENORM : FP_ROUND;
 	    end
+	  FP_DENORM:
+	    begin
+	       /* shift a tiny result down to the minimum exponent, into guard, round
+		* and sticky; past all its bits only sticky is left */
+	       if(flush)
+		 begin
+		    n_state = FP_WAITWB;
+		 end
+	       else if((r_ebase >= w_emin) | ({r_sig, r_gd, r_rd} == 'd0))
+		 begin
+		    n_ebase = w_emin;
+		    n_state = FP_ROUND;
+		 end
+	       else
+		 begin
+		    n_sig = {1'b0, r_sig[FW:1]};
+		    n_gd = r_sig[0];
+		    n_rd = r_gd;
+		    n_sd = r_rd | r_sd;
+		    n_ebase = r_ebase + 'sd1;
+		 end
+	    end // case: FP_DENORM
+	  FP_RENORM:
+	    begin
+	       /* a tiny single, rounded at 2^-149: shift it back up to a normal
+		* double (r_fp_y is written below when this ends) */
+	       if(flush | r_sig[FW] | (r_sig == 'd0))
+		 begin
+		    n_state = FP_WAITWB;
+		 end
+	       else
+		 begin
+		    n_sig = {r_sig[FW-1:0], 1'b0};
+		    n_ebase = r_ebase - 'sd1;
+		 end
+	    end // case: FP_RENORM
 	  FP_ROUND:
 	    begin
 	       /* result registered by the round/pack flop below; advance to WB -- or, for
-		* the square-root pass of an rsqrt, to its divide pass */
+		* the square-root pass of an rsqrt, to its divide pass; a tiny single to
+		* FP_RENORM with its rounded significand (the single's bits only) */
 `ifdef ENABLE_MIPS4
 	       n_state = r_rsqrt ? FP_RSQRT2 : FP_WAITWB;
 `else
 	       n_state = FP_WAITWB;
 `endif
+	       if(r_tiny & r_sgl & ~r_ns & ~r_special)
+		 begin
+		    n_sig = {w_final_sig[FW:29], 29'd0};
+		    n_ebase = 'sd897;
+		    n_state = FP_RENORM;
+		 end
 	    end
 `ifdef ENABLE_MIPS4
 	  FP_RSQRT2:
@@ -583,6 +696,7 @@ module uni_divider(clk,
 	       n_inv = w_op_inv;
 	       n_dz = w_op_dz;
 	       n_inden = w_in_denorm;
+	       n_tiny = 1'b0;
 	       n_ebase = w_div_ebase;
 	       n_opb = {{(W-FW-1){1'b0}}, sig_b};
 	       n_rem = {{(RW-FW-1){1'b0}}, sig_a};
@@ -629,20 +743,24 @@ module uni_divider(clk,
    wire [FW:0]  w_inc = w_rdp ? {{(FW){1'b0}}, 1'b1} : ({{(FW){1'b0}}, 1'b1} << 29);
    wire [FW+1:0] w_sum_r = {1'b0, r_sig} + (w_round_up ? {1'b0, w_inc} : {(FW+2){1'b0}});
    wire        w_round_carry = w_sum_r[FW+1];
-   wire [FW:0] w_final_sig = w_round_carry ? w_sum_r[FW+1:1] : w_sum_r[FW:0];
+   assign w_final_sig = w_round_carry ? w_sum_r[FW+1:1] : w_sum_r[FW:0];
 
    wire signed [EW+2:0] w_exp_real = r_ebase + {{(EW+2){1'b0}}, w_round_carry};
    /* sgl: the single range in double bias (above 1150 overflows) */
    wire [EW-1:0] INF_E = r_sgl ? 11'd1151 : r_fmt ? 11'd2047 : 11'd255;
    wire        w_arith = ~r_special;
    wire        w_overflow  = w_arith & (w_exp_real >= $signed({3'b0, INF_E}));
-   wire        w_underflow = w_arith & (w_exp_real[EW+2] | ~(|w_exp_real));
+   /* UX: tiny before rounding and inexact (PowerPC with UE clear; SoftFloat's
+    * underflow flag with tininess before rounding) */
+   wire        w_underflow = w_arith & r_tiny & w_inexact;
    wire        w_ovf_inf =
 	       (r_rm == 2'd0) ? 1'b1 :
 	       (r_rm == 2'd1) ? 1'b0 :
 	       (r_rm == 2'd2) ? ~r_fp_sign :
 	                         r_fp_sign;
-   wire [EW-1:0] w_pack_exp = w_exp_real[EW-1:0];
+   /* a tiny result sits at the minimum exponent: it packs as a denormal unless
+    * the rounding carried it into the hidden bit (the smallest normal) */
+   wire [EW-1:0] w_pack_exp = (r_tiny & ~w_final_sig[FW]) ? 'd0 : w_exp_real[EW-1:0];
    wire [63:0] ovf_inf = r_fmt ? {r_fp_sign, 11'h7ff, 52'd0} : {32'd0, r_fp_sign, 8'hff, 23'd0};
    wire [63:0] ovf_max = r_sgl ? {r_fp_sign, 11'd1150, 23'h7fffff, 29'd0} :
 	       r_fmt ? {r_fp_sign, 11'h7fe, 52'hfffffffffffff} : {32'd0, r_fp_sign, 8'hfe, 23'h7fffff};
@@ -651,18 +769,13 @@ module uni_divider(clk,
 	       r_fmt ? {r_fp_sign, w_pack_exp[10:0], w_final_sig[51:0]}
 		              : {32'd0, r_fp_sign, w_pack_exp[7:0], w_final_sig[51:29]};
 
-   /* special/early result (NaN/Inf/zero/DZ-inf) bypasses the arithmetic pack;
-    * a denormal operand or an underflowing result raises E so the op traps. */
+   /* special/early result (NaN/Inf/zero/DZ-inf) bypasses the arithmetic pack */
    wire [63:0] w_y_arith = r_special ? r_early_y : w_overflow ? ovf_y : norm_y;
-   /* the unfinished_FPop punt (the same rule in interpret.cc fp_unfinished): any
-    * denormal operand, or a nonzero exact result below the smallest normal
-    * (tininess before rounding) */
-   wire        w_tiny = w_arith & (r_ebase[EW+2] | ~(|r_ebase) |
-				   (r_sgl & (r_ebase < $signed({3'b0, 11'd897}))));
    /* FSR.NS: the operands arrive flushed, and a tiny result is a zero of its sign,
     * underflowed and inexact */
-   wire        w_ftz = r_ns & w_tiny;
-   wire        w_denorm = r_inden | (w_tiny & ~r_ns);
+   wire        w_ftz = r_ns & w_arith & r_tiny;
+   /* only the ENABLE_MIPS4 rsqrt's second pass still punts a denormal operand */
+   wire        w_denorm = r_inden;
    wire [63:0] w_y = w_ftz ? (r_fmt ? {r_fp_sign, 63'd0} : {32'd0, r_fp_sign, 31'd0}) : w_y_arith;
    wire        w_f_inexact = (w_arith & (w_inexact | w_overflow)) | w_ftz;
    wire [4:0]  w_fflags = {r_inv, r_dz, w_arith & w_overflow, (w_arith & w_underflow) | w_ftz, w_f_inexact};
@@ -683,6 +796,11 @@ module uni_divider(clk,
 	     r_fp_fflags <= w_fflags;
 	     r_fp_denorm <= w_denorm;
 	     r_fp_fr <= w_fr;
+	  end
+	else if((r_state == FP_RENORM) & (r_sig[FW] | (r_sig == 'd0)))
+	  begin
+	     /* the tiny single as a double (zero if it rounded away) */
+	     r_fp_y <= (r_sig == 'd0) ? {r_fp_sign, 63'd0} : {r_fp_sign, r_ebase[EW-1:0], r_sig[FW-1:0]};
 	  end
      end // always_ff@ (posedge clk)
    assign fp_y = r_fp_y;

@@ -1973,7 +1973,7 @@ module exec(clk,
    wire [63:0] w_f2i_out, w_i2f_out, w_f2f_out;
    wire [4:0]  w_f2i_fflags, w_i2f_fflags, w_f2f_fflags;
    wire        w_f2f_denorm;
-   wire        w_f2i_fr, w_f2f_fr;
+   wire        w_f2i_fr;
    logic        r_cvt_fr;
    logic [`FPF_W-1:0] r_cvt_fcmp_fpf;
    logic        r_cvt_valid;
@@ -2012,11 +2012,11 @@ module exec(clk,
    wire w_iss_is_fpscr = (r_fp_iss_uop.op == PF_MFFS) || (r_fp_iss_uop.op == PF_MTFSF) ||
 			 (r_fp_iss_uop.op == PF_MTFSFI) || (r_fp_iss_uop.op == PF_MTFSB) ||
 			 (r_fp_iss_uop.op == PF_MCRFS);
-   /* somerset: frsp, fctiw[z], fsel and frsqrte are single-cycle too; fdiv, fsqrt
-    * and fres run on the divider */
-   wire w_head_is_pfsc = (fp_uq.op == PF_FRSP) || (fp_uq.op == PF_FCTIW) || (fp_uq.op == PF_FSEL) ||
+   /* somerset: fctiw[z], fsel and frsqrte are single-cycle too; frsp runs on the
+    * fma (fpu.sv: frB * 1.0, single); fdiv, fsqrt and fres run on the divider */
+   wire w_head_is_pfsc = (fp_uq.op == PF_FCTIW) || (fp_uq.op == PF_FSEL) ||
 			 (fp_uq.op == PF_FCMP) || (fp_uq.op == PF_RSQE);
-   wire w_iss_is_pfsc = (r_fp_iss_uop.op == PF_FRSP) || (r_fp_iss_uop.op == PF_FCTIW) ||
+   wire w_iss_is_pfsc = (r_fp_iss_uop.op == PF_FCTIW) ||
 			(r_fp_iss_uop.op == PF_FSEL) || (r_fp_iss_uop.op == PF_FCMP) ||
 			(r_fp_iss_uop.op == PF_RSQE);
    wire w_head_is_pds = (fp_uq.op == PF_DIV) || (fp_uq.op == PF_SQRT) || (fp_uq.op == PF_RES);
@@ -2378,7 +2378,7 @@ module exec(clk,
 		.to_double(r_fp_iss_uop.op == CVT_D_S),
 		.rm(w_fsr_rd),
 		.ns(w_fsr_ns),
-		.out(w_f2f_out), .denorm(w_f2f_denorm), .fflags(w_f2f_fflags), .fr(w_f2f_fr));
+		.out(w_f2f_out), .denorm(w_f2f_denorm), .fflags(w_f2f_fflags), .fr());
    /* fsel: frA >= 0 (-0 too; a NaN is not) picks frC */
    wire w_fsel_ge0 = !ppc_is_nan(w_fp_srcA) && (!w_fp_srcA[63] || ppc_is_zero(w_fp_srcA));
    always_ff@(posedge clk)
@@ -2399,7 +2399,6 @@ module exec(clk,
    always_ff@(posedge clk)
      begin
 	r_cvt_result <= (r_fp_iss_uop.op == PF_MFFS) ? {32'hfff80000, r_fcsr} :
-			(r_fp_iss_uop.op == PF_FRSP) ? ppc_sgl_to_dbl(w_f2f_out[31:0]) :
 			(r_fp_iss_uop.op == PF_FCTIW) ? {32'hfff80000, w_f2i_out[31:0]} :
 			(r_fp_iss_uop.op == PF_FSEL) ? (w_fsel_ge0 ? w_fp_srcC : w_fp_srcB) :
 			(r_fp_iss_uop.op == PF_RSQE) ? ppc_rsqrte(w_fp_srcA) :
@@ -2409,15 +2408,13 @@ module exec(clk,
 	/* frsqrte: a zero divides by zero (ZX); never inexact (FR, FI clear) */
 	r_cvt_fflags <= (w_iss_is_signop | w_iss_is_fpscr | (r_fp_iss_uop.op == PF_FSEL)) ? 5'd0 :
 			(r_fp_iss_uop.op == PF_RSQE) ? {1'b0, ppc_is_zero(w_fp_srcA), 3'd0} :
-			(w_iss_is_f2f | (r_fp_iss_uop.op == PF_FRSP)) ? w_f2f_fflags :
+			w_iss_is_f2f ? w_f2f_fflags :
 			(w_iss_is_f2i | (r_fp_iss_uop.op == PF_FCTIW)) ? w_f2i_fflags : w_i2f_fflags;
-	r_cvt_fr <= (r_fp_iss_uop.op == PF_FRSP) ? w_f2f_fr : (r_fp_iss_uop.op == PF_RSQE) ? 1'b0 : w_f2i_fr;
+	r_cvt_fr <= (r_fp_iss_uop.op == PF_RSQE) ? 1'b0 : w_f2i_fr;
 	r_cvt_cc <= w_fcmp[`FPF_W+3:`FPF_W];
 	r_cvt_fcmp_fpf <= w_fcmp[`FPF_W-1:0];
 	r_cvt_icc_dst <= r_fp_iss_uop.icc_dst;
-	/* frsqrte of a denormal: not modeled (the divider's punt) */
-	r_cvt_denorm <= (w_iss_is_f2f | (r_fp_iss_uop.op == PF_FRSP)) ? w_f2f_denorm :
-			(r_fp_iss_uop.op == PF_RSQE) ? ((w_fp_srcA[62:52] == 11'd0) && !ppc_is_zero(w_fp_srcA)) : 1'b0;
+	r_cvt_denorm <= w_iss_is_f2f ? w_f2f_denorm : 1'b0;
 	r_cvt_dst    <= r_fp_iss_uop.dst;
 	r_cvt_rob    <= r_fp_iss_uop.rob_ptr;
 	r_cvt_fpd    <= r_fp_iss_uop.fp_dst_valid;

@@ -275,15 +275,41 @@ endfunction // ppc_fprf
  * 2^r * 1.f with r = -e/2 - 1 (e even) or -(e-1)/2 - 1 (e odd), so its biased
  * exponent is (3068 - E - E[0]) / 2, always normal; f comes from a table indexed by
  * {E[0], m[51:47]}, each entry the bin's midpoint value (fp_iss.cc has the same
- * table).  A zero gives an infinity of its sign, +inf gives +0; a NaN or a
- * negative is ppc_fp_pre's, a denormal the caller's (punted) */
+ * table).  A denormal is normalized first: with lz leading zeros in its fraction
+ * it is 2^(-lz - 1023) * 1.m, i.e. biased exponent -lz, so r = (3068 + lz -
+ * lz[0]) / 2 (still normal).  A zero gives an infinity of its sign, +inf gives
+ * +0; a NaN or a negative is ppc_fp_pre's */
 function automatic logic [63:0] ppc_rsqrte(input logic [63:0] x);
-   logic [11:0] r;
+   logic [12:0] e;
+   logic [12:0] r;
+   logic [51:0] m;
+   logic [5:0]  lz;
+   logic 	found;
    logic [7:0]  f;
    begin
-      r = (12'd3068 - {1'b0, x[62:52]} - {11'd0, x[52]}) >> 1;
+      lz = 6'd0;
+      found = 1'b0;
+      for(integer i = 51; i >= 0; i = i - 1)
+	begin
+	   if(!found && x[i])
+	     begin
+		found = 1'b1;
+		lz = 6'(51 - i);
+	     end
+	end
+      if(x[62:52] == 11'd0)
+	begin
+	   m = x[51:0] << (lz + 6'd1);
+	   e = 13'd0 - {7'd0, lz};
+	end
+      else
+	begin
+	   m = x[51:0];
+	   e = {2'd0, x[62:52]};
+	end
+      r = (13'd3068 - e - {12'd0, e[0]}) >> 1;
       f = 8'd0;
-      case({x[52], x[51:47]})
+      case({e[0], m[51:47]})
 	  6'd0: f = 8'd103;
 	  6'd1: f = 8'd98;
 	  6'd2: f = 8'd93;
@@ -366,9 +392,9 @@ function automatic logic [63:0] ppc_rsqrte(input logic [63:0] x);
 endfunction // ppc_rsqrte
 
 /* an arithmetic op's side table entry from the final result y, the pre-unit
- * decision, and the unit's {V,Z,O,U,I}, FR and denorm (from the divider and
- * frsp: a denormal operand or a tiny result, not modeled there yet, so unimpl;
- * fpu_fma handles denormals and never raises it).  An enabled invalid, zero
+ * decision, and the unit's {V,Z,O,U,I}, FR and denorm (unimpl; every PowerPC
+ * unit does denormals in hardware now -- the divider a bit per cycle, frsp on
+ * the fma -- so only the ENABLE_MIPS4 rsqrt still raises it).  An enabled invalid, zero
  * divide, overflow or underflow is unimpl too (the ISS halts on the latter
  * two; the "frD unchanged" rule of the first two is not modeled) */
 function automatic logic [`FPF_W-1:0] ppc_fp_post(input logic [76:0] pre, input logic [63:0] y,

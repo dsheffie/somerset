@@ -81,6 +81,9 @@ module fpu(clk,
    wire w_madd = (opcode == PF_MADD) || (opcode == PF_MSUB) || (opcode == PF_NMADD) ||
 		 (opcode == PF_NMSUB);
    wire w_add = (opcode == PF_ADD) || (opcode == PF_SUB);
+   /* frsp is frB * 1.0 rounded to single: the same value and flags, and the
+    * fma's denormal rounding (a tiny single result, a denormal double operand) */
+   wire w_frsp = (opcode == PF_FRSP);
    /* fpu_fma modes: 0 a*c+b, 1 a*1.0+b, 2 a*c */
    wire [1:0] w_mode = w_add ? 2'd1 : w_madd ? 2'd0 : 2'd2;
    wire       w_negb = (opcode == PF_SUB) || (opcode == PF_MSUB) || (opcode == PF_NMSUB);
@@ -89,7 +92,7 @@ module fpu(clk,
 
    fpu_fma fma0(.clk(clk),
 		.a(src_a),
-		.c(src_b),
+		.c(w_frsp ? 64'h3ff0000000000000 : src_b),
 		.b(w_add ? src_b : src_c),
 		.mode(w_mode),
 		.negb(w_negb),
