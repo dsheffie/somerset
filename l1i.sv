@@ -496,7 +496,7 @@ endfunction
    logic [4:0] 		  t_branch_marker, t_spec_branch_marker;
    logic [2:0] 		  t_first_branch;
    /* branch pair: a predicted-taken direct branch in slot 1 of the fetch group is
-    * pushed together with the insn before it; its delay slot is fetched next */
+    * pushed together with the insn before it, then its target is fetched */
    logic [3:0] 		  t_gb_pd1;
    logic 		  t_gb_ok1;
    logic 		  t_gb_take1;
@@ -1029,22 +1029,24 @@ endfunction
 	    t_first_branch = 'd7;
 	endcase
 
-	/* branch pair: the first predicted-taken insn is slot 1 (relative to
-	 * t_insn_idx) and is a direct branch -- conditional (1, predicted taken by
-	 * the same counter t_tcb* used), likely (2), j (3), b (8).  Calls (5/9)
-	 * push the return stack with their own pc and BTB/return targets (4/6/7)
-	 * are looked up for the head slot, so those keep the branch-alone path.
-	 * [slot 0, branch] are pushed together; the delay slot (next 16B line when
-	 * idx == 2) is fetched sequentially next cycle, then the target. */
+	/* branch pair (rv64core's multi-push with a taken branch, 2-wide): slot 1
+	 * (relative to t_insn_idx, in the same 16B line) is a predicted-taken direct
+	 * branch -- bc (1, predicted taken by the same t_pred_fin the head slot
+	 * uses), bdnz / bdz (2, t_pred_fin counts a head-slot bdnz too) or b (10).
+	 * bl (5) pushes the return stack with its own pc and BTB/return targets
+	 * (4/6/7) are looked up for the head slot, so those keep the branch-alone
+	 * path.  Slot 0 must not be a branch itself: the speculative history then
+	 * shifts exactly the one bit retirement does.  [slot 0, branch] are pushed
+	 * together and the target is fetched next, after the same one resteer
+	 * bubble as the branch-alone path (no delay slot to fetch). */
 	t_gb_pd1 = select_pd(t_jump_out, t_insn_idx + 2'd1);
 	t_gb_pc1 = r_cache_pc + 'd4;
-	t_gb_simm1 = {{(`M_WIDTH-24){t_insn_data2[21]}}, t_insn_data2[21:0], 2'd0};
+	/* b's LI (opcode 18) or bc's BD, as t_simm */
+	t_gb_simm1 = (t_insn_data2[31:26] == 6'd18) ? {{(`M_WIDTH-26){t_insn_data2[25]}}, t_insn_data2[25:2], 2'd0} :
+		     {{(`M_WIDTH-16){t_insn_data2[15]}}, t_insn_data2[15:2], 2'd0};
 	t_gb_target1 = t_gb_pc1 + t_gb_simm1;
-	/* a b<cond>,a (2) pairs only when predicted taken: predicted not taken, it
-	 * skips its slot, which the branch-alone path below does */
-	/* somerset: no delay slots, so no [insn, branch] pair whose slot follows --
-	 * a taken branch is pushed alone and the target looked up next */
-	t_gb_ok1 = 1'b0;
+	t_gb_ok1 = (t_insn_idx != 2'd3) & (t_pd == 4'd0) & !fq_full2 &
+		   ((t_gb_pd1 == 4'd10) | (is_cond_pd(t_gb_pd1) & t_pred_fin[t_insn_idx + 2'd1]));
 
 	t_branch_cnt = {2'd0, select_pd(t_jump_out, 'd0) != 4'd0} +
 		       {2'd0, select_pd(t_jump_out, 'd1) != 4'd0} +
@@ -1250,18 +1252,13 @@ endfunction
 			  * the branch and its delay slot on the branch-alone path) */
 			 if(t_gb_ok1)
 			   begin
-			      /* [slot 0, taken branch]: fetch the delay slot next, then the
-			       * target (r_pc), exactly as the branch-alone path does */
+			      /* [slot 0, taken branch]: straight to the target, dropping
+			       * the sequential read in flight, as the branch-alone path */
 			      t_push_insn2 = 1'b1;
 			      t_gb_take1 = 1'b1;
 			      t_update_spec_hist = 1'b1;
-			      n_cache_pc = r_cache_pc + 'd8;
-			      t_cache_tag = N_TAG_BITS'(n_cache_pc[(`M_WIDTH-1):TAG_LSB]);
 			      n_pc = t_gb_target1;
-			      if(t_insn_idx == 2'd2)
-				begin
-				   t_cache_idx = r_cache_idx + 'd1;
-				end
+			      n_req = 1'b0;
 			   end
 			 else if(t_first_branch >= 'd2 && !fq_full2)
 			   begin
