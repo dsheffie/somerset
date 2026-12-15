@@ -475,6 +475,14 @@ void mac_cuda_t::pseudo_command() {
       tickle = in_buf[2];
       response_header(PKT_PSEUDO, 0);
       break;
+    case 0x0a:   /* power down */
+      response_header(PKT_PSEUDO, 0);
+      board->power_off(false);
+      break;
+    case 0x11:   /* restart */
+      response_header(PKT_PSEUDO, 0);
+      board->power_off(true);
+      break;
     case 0x0b:   /* set power-up time */
     case 0x23:   /* toggle wakeup */
     case 0x26:   /* output to PB0 */

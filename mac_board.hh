@@ -253,6 +253,11 @@ public:
   std::function<void(int, uint8_t)> serial_out;
   void serial_in(int ch, uint8_t v);
   void nvram_save() const;
+  /* Cuda's restart / power-down pseudo commands: the run stops (s->brk) and
+   * the caller saves NVRAM, so a relaunch with the same --nvram is the
+   * restart (Rhapsody's installer sets boot-device, then restarts) */
+  bool power_request = false;
+  void power_off(bool restart);
 
   /* after each execPPC: run the device events due (DingusPPC's
    * ppc_exec_inner / process_events).  insn = an instruction completed;
@@ -366,6 +371,16 @@ private:
   };
   pci_host_t bandit{0xf2000000u}, chaos{0xf0000000u};
   uint32_t gc_base = 0;   /* Grand Central's BAR 0: 0 until the ROM maps it */
+  /* Grand Central board register 1: PRSNT pulled up, no factory test, video
+   * out, fast SCSI.  load_rom sets 0x0800 for the Apple Network Server ROM:
+   * its Open Firmware goes little-endian when that bit is clear (an ANS strap,
+   * by what the ROM does; not checked on hardware). */
+  uint16_t board_reg1 = 0xc13f;
+  /* the Apple Network Server (load_rom): no Chaos/Control video bus at
+   * 0xf0000000 and a second PCI bridge (Hammerhead MOTHERBOARD_ID); with VCI0
+   * reported, its OF runs install-kaos, whose FCode the ANS ROM lacks, and the
+   * failed load leaves the config words compiled into the half-made node */
+  bool ans = false;
   uint8_t s66_clut[256][3] = {{0}};
   mac_pci_dev_t bandit_dev, gc_dev, control_dev;
   /* Control (mac_control.cc, DingusPPC's ControlVideo): 4MB of VRAM in both

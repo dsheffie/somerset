@@ -186,7 +186,8 @@ private:
   uint16_t field_ptr = 0;
   /* CdromDrive / BlockStorageDevice */
   const bool hd;
-  const uint32_t BLOCK_SIZE, CACHE_BLOCKS;
+  /* the CD's logical block size: MODE SELECT's block descriptor sets it (512 or 2048) */
+  uint32_t BLOCK_SIZE, CACHE_BLOCKS;
   FILE *img = nullptr;
   uint64_t size_bytes = 0, size_blocks = 0, cur_fpos = 0;
   uint32_t remain_size = 0, write_size = 0;

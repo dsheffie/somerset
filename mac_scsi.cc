@@ -641,8 +641,18 @@ void scsi_disk_t::process_command() {
     }
     xfer_len = param_len;
     memset(data_buf, 0, 512);
-    post_xfer_action = []() {
+    post_xfer_action = [this]() {
       fprintf(stderr, "MAC: CD-ROM mode select: received mode parameter list\n");
+      /* a block descriptor (AIX sets 512-byte blocks): its block length; the
+       * cache keeps its byte size */
+      if(not hd and data_buf[3] >= 8) {
+	const uint32_t len = (static_cast<uint32_t>(data_buf[9]) << 16) | (data_buf[10] << 8) | data_buf[11];
+	if(len == 512 or len == 2048) {
+	  CACHE_BLOCKS = CACHE_BLOCKS * BLOCK_SIZE / len;
+	  BLOCK_SIZE = len;
+	  size_blocks = size_bytes / BLOCK_SIZE;
+	}
+      }
     };
     switch_phase(PH_DATA_OUT);
     return;
@@ -1595,6 +1605,14 @@ void sc53c94_t::exec_command() {
       sequencer();
       break;
     case CMD_MSG_ACCEPTED:
+      /* an initiator command with no target connected: illegal command (53C94
+       * data manual; AIX's driver checks for it in its chip self-test) */
+      if(bus->current_phase() == PH_BUS_FREE) {
+	cmd_fifo_pos = 0;
+	int_status = INTSTAT_ICMD;
+	update_irq();
+	return;
+      }
       if(not bus->test_ctrl_lines(SCSI_CTRL_ATN)) {
 	bus->release_ctrl_line(my_bus_id, SCSI_CTRL_ACK);
       }

@@ -107,11 +107,11 @@ int main(int argc, char *argv[]) {
       std::cerr << "ISS: cannot open hard disk image " << hd << "\n";
       return 1;
     }
+    /* both ports to stdout: A is Open Firmware's ttya, B AIX's console */
     s->mac->serial_out = [](int ch, uint8_t v) {
-      if(ch == 0) {
-	fputc(v, stdout);
-	fflush(stdout);
-      }
+      (void)ch;
+      fputc(v, stdout);
+      fflush(stdout);
     };
     if(not nvram.empty() and not s->mac->nvram_open(nvram)) {
       std::cerr << "ISS: cannot read NVRAM image " << nvram << "\n";

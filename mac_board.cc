@@ -73,6 +73,10 @@ mac_board_t::mac_board_t(state_t *s) : s(s) {
       serial_out(ch, v);
     }
   };
+  /* IRQs: SCCA 0x0f, SCCB 0x10 */
+  escc->irq = [this](int ch, bool level) {
+    gc_irq(1u << (ch == 0 ? 0x0f : 0x10), level);
+  };
   floppy_dma = new mac_dbdma_t(this, 1u << 0x01);
   mesh_dma = new mac_dbdma_t(this, 1u << 0x0a);
   mesh_dma->dev = mesh;
@@ -185,6 +189,12 @@ void mac_board_t::nvram_save() const {
   fclose(fp);
 }
 
+void mac_board_t::power_off(bool restart) {
+  fprintf(stderr, "MAC: Cuda %s: stopping\n", restart ? "restart" : "power down");
+  power_request = true;
+  s->brk = true;
+}
+
 bool mac_board_t::load_rom(const std::string &path) {
   FILE *fp = fopen(path.c_str(), "rb");
   if(fp == nullptr) {
@@ -200,6 +210,11 @@ bool mac_board_t::load_rom(const std::string &path) {
     a += n;
   }
   fclose(fp);
+  /* the ROM checksum (the first word): Apple Network Server ROM 1.1.22 */
+  if(__builtin_bswap32(s->mem.get<uint32_t>(0xffc00000u)) == 0x962f6c13u) {
+    board_reg1 |= 0x0800;
+    ans = true;
+  }
   return a == 0u;   /* exactly 4MB: wrapped to 0 */
 }
 
@@ -366,7 +381,7 @@ uint64_t mac_board_t::hh_ld(uint32_t off, uint32_t size) {
     switch(off)
       {
       case 0x00: r = (3u << 4) | (1u << 3) | 1u; break;   /* CPU_ID: RISC, extended, TNT */
-      case 0x20: r = (4u << 5) | (1u << 4); break;        /* MOTHERBOARD_ID: VCI0, burst ROM */
+      case 0x20: r = ((ans ? 2u : 4u) << 5) | (1u << 4); break;   /* MOTHERBOARD_ID: VCI0 (ANS: PCI2), burst ROM */
       case 0x30: r = 3u << 5; break;                      /* CPU_SPEED: 50 MHz bus */
       case 0x90: r = hh_arb_config; break;
       case 0xb0: r = (1u << 1) << 3; break;               /* WHO_AM_I: primary CPU */
@@ -672,7 +687,7 @@ uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
     if(dev >= 0xa) {
       uint16_t r = 0;
       if(dev == 0xa) {
-	r = 0xc13f;   /* board register 1: PRSNT pulled up, no factory test, video out, fast SCSI */
+	r = board_reg1;
       }
       else if(dev == 0xb) {
 	r = dac_ld((off >> 4) & 0x1f);
@@ -976,7 +991,7 @@ int mac_board_t::acc_region(uint32_t pa) const {
   if(pa - bandit.base < 0x1000000u) {
     return ACC_BANDIT;
   }
-  if(pa - chaos.base < 0x1000000u) {
+  if(not ans and pa - chaos.base < 0x1000000u) {
     return ACC_CHAOS;
   }
   return ACC_UNMAPPED;
@@ -1004,7 +1019,7 @@ uint64_t mac_board_t::ld(uint32_t pa, uint32_t size) {
   if(pa - bandit.base < 0x1000000u) {
     return pci_host_ld(bandit, pa - bandit.base, size);
   }
-  if(pa - chaos.base < 0x1000000u) {
+  if(not ans and pa - chaos.base < 0x1000000u) {
     return pci_host_ld(chaos, pa - chaos.base, size);
   }
   const uint64_t ones = (size == 8) ? ~0ull : ((1ull << (8 * size)) - 1);
@@ -1038,7 +1053,7 @@ void mac_board_t::st(uint32_t pa, uint32_t size, uint64_t v) {
     pci_host_st(bandit, pa - bandit.base, size, v);
     return;
   }
-  if(pa - chaos.base < 0x1000000u) {
+  if(not ans and pa - chaos.base < 0x1000000u) {
     pci_host_st(chaos, pa - chaos.base, size, v);
     return;
   }
@@ -1176,6 +1191,13 @@ void mac_board_t::input_step() {
 	escc->rx_push(0, static_cast<uint8_t>(*p));
       }
       escc->rx_push(0, '\r');
+    }
+    else if(c == "serialb") {
+      /* a line typed on the printer port, channel B (AIX's console), then return */
+      for(const char *p = arg; *p; p++) {
+	escc->rx_push(1, static_cast<uint8_t>(*p));
+      }
+      escc->rx_push(1, '\r');
     }
     else if(c == "pos") {
       int x, y;
