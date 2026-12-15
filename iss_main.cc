@@ -28,7 +28,7 @@ namespace globals {
 
 int main(int argc, char *argv[]) {
   namespace po = boost::program_options;
-  std::string filename, pctrace, mac_rom, bintrace, dumpva, watchpa, watchva, watchpc, cdr, hd, input, fbdump, nvram;
+  std::string savepa, filename, pctrace, mac_rom, bintrace, dumpva, dumppa, watchpa, watchva, watchpc, cdr, hd, input, fbdump, nvram;
   uint64_t max_icnt = ~0ULL;
   uint64_t stop_rec = ~0ULL, n_rec = 0;
   bool user = false, sys = false, trace = false, dump = false;
@@ -56,6 +56,8 @@ int main(int argc, char *argv[]) {
       ("watchpc", po::value<std::string>(&watchpc), "before these PCs execute (hex, comma separated), report r1, r2, LR and 20(r1)")
       ("stoprec", po::value<uint64_t>(&stop_rec), "stop before --bintrace record N (the trace-diff index)")
       ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
+      ("dumppa", po::value<std::string>(&dumppa), "at exit, print the words at these physical addresses (hex, comma separated)")
+      ("savepa", po::value<std::string>(&savepa), "at exit, write physical memory START,LEN (hex) to FILE: START,LEN,FILE")
       ("dumpva", po::value<std::string>(&dumpva), "at exit, translate these data addresses (hex, comma separated) and print the words");
     po::variables_map vm;
     /* the guest's arguments may also follow the options (after --, for ones
@@ -182,6 +184,27 @@ int main(int argc, char *argv[]) {
     }
     debug_va(s, static_cast<uint32_t>(std::stoul(dumpva.substr(p, e - p), nullptr, 16)));
     p = e + 1;
+  }
+  for(size_t p = 0; p < dumppa.size(); ) {
+    size_t e = dumppa.find(',', p);
+    if(e == std::string::npos) {
+      e = dumppa.size();
+    }
+    debug_pa(s, static_cast<uint32_t>(std::stoul(dumppa.substr(p, e - p), nullptr, 16)));
+    p = e + 1;
+  }
+  if(not savepa.empty()) {
+    const size_t c1 = savepa.find(','), c2 = savepa.find(',', c1 + 1);
+    const uint32_t start = static_cast<uint32_t>(std::stoul(savepa.substr(0, c1), nullptr, 16));
+    const uint32_t len = static_cast<uint32_t>(std::stoul(savepa.substr(c1 + 1, c2 - c1 - 1), nullptr, 16));
+    FILE *fp = fopen(savepa.substr(c2 + 1).c_str(), "wb");
+    if(fp) {
+      for(uint32_t i = 0; i < len; i++) {
+	const uint8_t b = s->mem.get<uint8_t>(start + i);
+	fwrite(&b, 1, 1, fp);
+      }
+      fclose(fp);
+    }
   }
   std::cerr << "ISS: " << s->icnt << " insns, exit code " << s->exit_code
 	    << (s->error_mode ? " (error mode)" : "") << "\n";

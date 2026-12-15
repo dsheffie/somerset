@@ -368,6 +368,11 @@ void debug_va(state_t *s, uint32_t va) {
   }
 }
 
+/* --dumppa: the word at a physical address */
+void debug_pa(state_t *s, uint32_t pa) {
+  std::cerr << std::hex << "pa " << pa << " = " << phys_ld<uint32_t>(s, pa) << std::dec << "\n";
+}
+
 /* the instruction at pc, if its fetch would not fault (an ISI is not an
  * instruction started, for --bintrace) */
 bool fetch_insn_word(state_t *s, uint32_t &inst) {
@@ -1498,6 +1503,11 @@ static void exec_one(state_t *s) {
       }
       std::cerr << std::hex << "WATCHPC pc " << s->pc << " r1 " << s->gpr(1) << " r2 " << s->gpr(2)
 		<< " lr " << s->lr() << " 20(r1) " << w << std::dec << " icnt " << s->icnt << "\n";
+      std::cerr << std::hex << "WATCHPC gprs";
+      for(int r = 0; r < 32; r++) {
+	std::cerr << " " << s->gpr(r);
+      }
+      std::cerr << std::dec << "\n";
     }
   }
   const uint32_t insn = phys_ld<uint32_t>(s, xlate(s, fetch_ea(s), acc_t::fetch));

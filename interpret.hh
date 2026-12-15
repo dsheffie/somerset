@@ -234,6 +234,7 @@ bool irq_next(const state_t *s);
 /* the instruction at s->pc (translated when MSR[IR]); 0 when its fetch faults */
 bool fetch_insn_word(state_t *s, uint32_t &inst);
 void debug_va(state_t *s, uint32_t va);
+void debug_pa(state_t *s, uint32_t pa);
 uint32_t get_insn_word(state_t *s);
 /* --user: one Linux ppc32 syscall (sc at s->pc; the caller advances pc) */
 void emu_syscall(state_t *s);
