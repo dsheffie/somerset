@@ -3263,12 +3263,26 @@ module exec(clk,
    wire [`M_WIDTH-1:0] w_agu_sum = t_mem_srcA + w_mem_off;
    /* dcbz: word imm[4:2] (core.sv's sequencer) of the 32-byte block; below the
     * page offset, so off the DTLB path */
-   wire [`M_WIDTH-1:0] w_agu = mem_uq.ppc[`PPC_DCBZ] ? {w_agu_sum[`M_WIDTH-1:5], mem_uq.imm[4:2], 2'b00} : w_agu_sum;
+   wire [`M_WIDTH-1:0] w_agu_ea = mem_uq.ppc[`PPC_DCBZ] ? {w_agu_sum[`M_WIDTH-1:5], mem_uq.imm[4:2], 2'b00} : w_agu_sum;
+   /* MSR[LE] (uop.ppc PPC_LE, PEM 3.1.4): an access of n bytes goes to
+    * EA ^ (8 - n), a doubleword as is; one not naturally aligned, and any access
+    * of lmw/stmw or a string op (PPC_LEX), takes the alignment exception with
+    * DAR = the EA as computed (interpret.cc le_ea) */
+   wire w_le_b = (mem_uq.op == LB) | (mem_uq.op == LBU) | (mem_uq.op == SB);
+   wire w_le_h = (mem_uq.op == LH) | (mem_uq.op == LHU) | (mem_uq.op == SH);
+   wire w_le_w = (mem_uq.op == LW) | (mem_uq.op == SW) | (mem_uq.op == LWC1) | (mem_uq.op == SWC1);
+   wire w_le_d = (mem_uq.op == LDC1) | (mem_uq.op == SDC1);
+   wire w_le_mis = (w_le_h & w_agu_ea[0]) | (w_le_w & (w_agu_ea[1:0] != 2'd0)) | (w_le_d & (w_agu_ea[2:0] != 3'd0));
+   wire w_le_fault = mem_uq.ppc[`PPC_LE] & (w_le_b | w_le_h | w_le_w | w_le_d) &
+		     (w_le_mis | mem_uq.ppc[`PPC_LEX]);
+   wire [2:0] w_le_x = w_le_b ? 3'd7 : w_le_h ? 3'd6 : w_le_w ? 3'd4 : 3'd0;
+   wire [`M_WIDTH-1:0] w_agu = (mem_uq.ppc[`PPC_LE] & !w_le_fault) ?
+			      {w_agu_ea[`M_WIDTH-1:3], w_agu_ea[2:0] ^ w_le_x} : w_agu_ea;
    /* somerset: a store that crosses the 16-byte line: two commits (the l1d's
     * split_hi), after the first drains */
-   wire w_split_st = ((mem_uq.op == SW) & (w_agu[3:0] > 4'd12)) |
-		     ((mem_uq.op == SDC1) & (w_agu[3:0] > 4'd8)) |
-		     ((mem_uq.op == SH) & (w_agu[3:0] == 4'd15));
+   wire w_split_st = !w_le_fault & (((mem_uq.op == SW) & (w_agu[3:0] > 4'd12)) |
+				    ((mem_uq.op == SDC1) & (w_agu[3:0] > 4'd8)) |
+				    ((mem_uq.op == SH) & (w_agu[3:0] == 4'd15)));
 
 
    /* mfc1's FP source is the registered FP read r_fp_rd_srcB (aligned with mem_uq).
@@ -3814,9 +3828,9 @@ module exec(clk,
    assign w_agu_la = w_agu;
    /* somerset: a load that crosses a 16-byte line (words past offset 12,
     * halfwords at 15) */
-   wire w_split_ld = ((mem_uq.op == LW) & (w_agu[3:0] > 4'd12)) |
-		     ((mem_uq.op == LDC1) & (w_agu[3:0] > 4'd8)) |
-		     (((mem_uq.op == LH) | (mem_uq.op == LHU)) & (w_agu[3:0] == 4'd15));
+   wire w_split_ld = !w_le_fault & (((mem_uq.op == LW) & (w_agu[3:0] > 4'd12)) |
+				    ((mem_uq.op == LDC1) & (w_agu[3:0] > 4'd8)) |
+				    (((mem_uq.op == LH) | (mem_uq.op == LHU)) & (w_agu[3:0] == 4'd15)));
    assign w_cached = (mem_uq.asi[7:4] != 4'h2) & asi_is_memory(mem_uq.asi);
    assign w_mapped = (mem_uq.asi[7:2] == 6'b000010);
    assign w_seg = 2'd0;
@@ -3957,6 +3971,10 @@ module exec(clk,
 	    begin
 	    end
 	endcase // case (mem_uq.op)
+	if(w_le_fault)
+	  begin
+	     t_mem_tail.bad_addr = 1'b1;
+	  end
 	/* somerset: a load that crosses the 16-byte line runs as two aligned-word
 	 * halves from its LSU entry: LWL at EA, then (replayed with the first
 	 * half's bytes) LWR at EA + 3.  A crossing halfword is the top half of

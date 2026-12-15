@@ -85,6 +85,7 @@ module l1i(clk,
 	   mmu_ctx,
 	   tlb_flush,
 	   psr_s,
+	   msr_le,
 	   page_walk_req_valid,
 	   page_walk_req_va,
 	   page_walk_rsp_valid,
@@ -101,6 +102,9 @@ module l1i(clk,
    input logic [`SRMMU_CTX_BITS-1:0] mmu_ctx;
    input logic tlb_flush;   /* clear the itlb (mmu.sv: a ctrl/ctpr write) */
    input logic psr_s;
+   /* MSR[LE] (the 604's "PowerPC little-endian"): the instruction at pc is the
+    * word at pc ^ 4 */
+   input logic msr_le;
    output logic page_walk_req_valid;
    output logic [31:0] page_walk_req_va;
    input logic page_walk_rsp_valid;
@@ -915,10 +919,16 @@ endfunction
    
    wire w_hit0 = r_valid_out0 & (r_tag_out0 == w_tlb_pc[(`PA_WIDTH-1):TAG_LSB]);
    wire w_hit1 = r_valid_out1 & (r_tag_out1 == w_tlb_pc[(`PA_WIDTH-1):TAG_LSB]);
+   /* MSR[LE]: swap the words of each doubleword (the data and its predecode),
+    * so every slot below is the instruction at its logical pc */
+   wire [L1I_CL_LEN_BITS-1:0] w_array_raw = w_hit1 ? r_array_out1 : r_array_out0;
+   wire [(4*WORDS_PER_CL)-1:0] w_jump_raw = w_hit1 ? r_jump_out1 : r_jump_out0;
    always_comb
      begin
-	t_array_out = w_hit1 ? r_array_out1 : r_array_out0;
-	t_jump_out = w_hit1 ? r_jump_out1 : r_jump_out0;
+	t_array_out = msr_le ? {w_array_raw[95:64], w_array_raw[127:96], w_array_raw[31:0], w_array_raw[63:32]} :
+		      w_array_raw;
+	t_jump_out = msr_le ? {w_jump_raw[11:8], w_jump_raw[15:12], w_jump_raw[3:0], w_jump_raw[7:4]} :
+		     w_jump_raw;
      end
    //always@(negedge clk)
    //begin
@@ -1597,7 +1607,7 @@ endfunction
     * or an mtctr, is not counted here: at worst a mispredict. */
    /* (the line and slot from their sources, not the fetch block's t_jump_out /
     * t_array_out / t_insn_idx: that block consumes t_pred_fin) */
-   wire [15:0] w_ctr_jump = w_hit1 ? r_jump_out1 : r_jump_out0;
+   wire [15:0] w_ctr_jump = t_jump_out;
    wire [LG_WORDS_PER_CL-1:0] w_ctr_idx = r_cache_pc[WORD_STOP-1:WORD_START];
    always_comb
      begin
@@ -1610,7 +1620,7 @@ endfunction
 	       begin
 		  t_ctr_is1 = ((2'(k) == (w_ctr_idx + 2'd1)) && (select_pd(w_ctr_jump, w_ctr_idx) == 4'd2)) ?
 			      w_ctr_eq2 : w_ctr_eq1;
-		  t_ctr_w = select_cl32(w_hit1 ? r_array_out1 : r_array_out0, 2'(k));
+		  t_ctr_w = select_cl32(t_array_out, 2'(k));
 		  t_pred_fin[k] = t_ctr_w[22] ? t_ctr_is1 : !t_ctr_is1;
 	       end
 	  end

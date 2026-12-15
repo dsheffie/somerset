@@ -1235,6 +1235,7 @@ module core_l1d_l1i(clk,
 	      .mmu_ctx(w_mmu_ctx),
 	      .tlb_flush(w_tlb_flush),
 	      .psr_s(!w_oea_msr[14]),   /* supervisor: !MSR[PR] */
+	      .msr_le(oea & w_oea_msr[0]),
 	      .page_walk_req_valid(w_itlb_walk_req),
 	      .page_walk_req_va(w_itlb_walk_va),
 	      .page_walk_rsp_valid(w_mmu_l1i_rsp_valid),

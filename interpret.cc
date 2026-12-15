@@ -277,8 +277,30 @@ static uint32_t xlate(state_t *s, uint32_t ea, acc_t acc) {
 static inline bool watch_hit(const state_t *s, uint32_t ea, uint32_t n) {
   return ((ea ^ s->watch_va) & ~3u) == 0 or (((ea + n - 1) ^ s->watch_va) & ~3u) == 0;
 }
+[[noreturn]] static void align_fault(state_t *s, uint32_t ea, uint32_t insn);
+/* the executing instruction (execPPC): an LE alignment fault's DSISR */
+static uint32_t g_insn = 0;
+/* MSR[LE], the 604's "PowerPC little-endian" (PEM 3.1.4): an access of n < 8
+ * bytes goes to ea ^ (8 - n) inside its doubleword, with no byte swap, and one
+ * that is not naturally aligned takes the alignment exception (DAR = the
+ * instruction's EA, before the munge) */
+template <typename T>
+static uint32_t le_ea(state_t *s, uint32_t ea) {
+  if(not (s->msr & MSR_LE)) {
+    return ea;
+  }
+  if(ea & (sizeof(T) - 1)) {
+    align_fault(s, ea, g_insn);
+  }
+  return (sizeof(T) < 8) ? (ea ^ static_cast<uint32_t>(8 - sizeof(T))) : ea;
+}
+/* the fetch address: in LE mode the two words of a doubleword swap */
+static inline uint32_t fetch_ea(const state_t *s) {
+  return (s->msr & MSR_LE) ? (s->pc ^ 4u) : s->pc;
+}
 template <typename T>
 static T ld_mem(state_t *s, uint32_t ea) {
+  ea = le_ea<T>(s, ea);
   const uint32_t pa = xlate(s, ea, acc_t::load);
   if((ea & 0xfffu) + sizeof(T) <= 0x1000u) {
     const T v = phys_ld<T>(s, pa);
@@ -302,6 +324,7 @@ static T ld_mem(state_t *s, uint32_t ea) {
 }
 template <typename T>
 static void st_mem(state_t *s, uint32_t ea, T v) {
+  ea = le_ea<T>(s, ea);
   const uint32_t pa = xlate(s, ea, acc_t::store);
   if(watch_hit(s, ea, sizeof(T))) {
     std::cerr << std::hex << "WATCHVA st ea " << ea << " pa " << pa << " size " << sizeof(T) << " val "
@@ -327,7 +350,7 @@ static uint64_t tb_now(state_t *s) {
 
 uint32_t get_insn_word(state_t *s) {
   try {
-    return phys_ld<uint32_t>(s, xlate(s, s->pc, acc_t::fetch));
+    return phys_ld<uint32_t>(s, xlate(s, fetch_ea(s), acc_t::fetch));
   }
   catch(ppc_exc_t &) {
     return 0;
@@ -349,7 +372,7 @@ void debug_va(state_t *s, uint32_t va) {
  * instruction started, for --bintrace) */
 bool fetch_insn_word(state_t *s, uint32_t &inst) {
   try {
-    inst = phys_ld<uint32_t>(s, xlate(s, s->pc, acc_t::fetch));
+    inst = phys_ld<uint32_t>(s, xlate(s, fetch_ea(s), acc_t::fetch));
     return true;
   }
   catch(ppc_exc_t &) {
@@ -1084,6 +1107,9 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
     }
     case 533: case 597: {   /* lswx lswi */
       uint32_t ea = (xo == 597) ? a0 : (a0 + vb);
+      if(s->msr & MSR_LE) {   /* string ops are illegal in LE mode: alignment */
+	align_fault(s, ea, insn);
+      }
       uint32_t n = (xo == 597) ? ((rb == 0) ? 32 : rb) : (s->xer() & XER_BC_MASK);
       uint32_t r = rd;
       uint32_t word = 0, k = 0;
@@ -1103,6 +1129,9 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
     }
     case 661: case 725: {   /* stswx stswi */
       uint32_t ea = (xo == 725) ? a0 : (a0 + vb);
+      if(s->msr & MSR_LE) {
+	align_fault(s, ea, insn);
+      }
       uint32_t n = (xo == 725) ? ((rb == 0) ? 32 : rb) : (s->xer() & XER_BC_MASK);
       uint32_t r = rd, k = 0;
       while(n != 0) {
@@ -1193,9 +1222,6 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
 	case 83:  s->gpr(rd) = s->msr; break;                     /* mfmsr */
 	case 146:                                                 /* mtmsr */
 	  s->msr = vs & MSR_MTMSR_MASK;
-	  if(s->msr & MSR_LE) {
-	    halt_unsupported(s, "little-endian mode", s->msr);
-	  }
 	  break;
 	case 210: s->sr[(insn >> 16) & 15] = vs; break;           /* mtsr */
 	case 242: s->sr[vb >> 28] = vs; break;                    /* mtsrin */
@@ -1287,9 +1313,6 @@ static bool exec_x19(state_t *s, uint32_t insn, uint32_t *npc) {
       }
       need_sup(s);
       s->msr = (s->msr & ~MSR_SRR1_MASK) | (s->srr1 & MSR_SRR1_MASK);
-      if(s->msr & MSR_LE) {
-	halt_unsupported(s, "little-endian mode", s->msr);
-      }
       *npc = s->srr0 & ~3u;
       return true;
     default:
@@ -1477,7 +1500,8 @@ static void exec_one(state_t *s) {
 		<< " lr " << s->lr() << " 20(r1) " << w << std::dec << " icnt " << s->icnt << "\n";
     }
   }
-  const uint32_t insn = phys_ld<uint32_t>(s, xlate(s, s->pc, acc_t::fetch));
+  const uint32_t insn = phys_ld<uint32_t>(s, xlate(s, fetch_ea(s), acc_t::fetch));
+  g_insn = insn;
   uint32_t npc = s->pc + 4;
   const uint32_t opcd = insn >> 26;
   const uint32_t rd = (insn >> 21) & 31, ra = (insn >> 16) & 31;
@@ -1640,6 +1664,9 @@ static void exec_one(state_t *s) {
 	break;
       }
       uint32_t ea = a0 + simm;
+      if(s->msr & MSR_LE) {   /* multiple ops in LE mode: alignment */
+	align_fault(s, ea, insn);
+      }
       for(uint32_t r = rd; r < 32; r++, ea += 4) {
 	s->gpr(r) = ld_mem<uint32_t>(s, ea);
       }
@@ -1647,6 +1674,9 @@ static void exec_one(state_t *s) {
     }
     case 47: {  /* stmw */
       uint32_t ea = a0 + simm;
+      if(s->msr & MSR_LE) {
+	align_fault(s, ea, insn);
+      }
       for(uint32_t r = rd; r < 32; r++, ea += 4) {
 	st_mem<uint32_t>(s, ea, s->gpr(r));
       }

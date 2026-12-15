@@ -321,6 +321,12 @@ typedef enum logic [8:0]
 /* stfiwx: SWC1 stores the FPR's low word as is (else SWC1 is stfs, which
  * narrows the double, fp_ppc.vh) */
 `define PPC_FRAW 11
+/* MSR[LE] at decode: the access goes to EA ^ (8 - size) (a doubleword as is),
+ * and one not naturally aligned takes the alignment exception (exec.sv) */
+`define PPC_LE 12
+/* MSR[LE] and lmw/stmw or a string op: the alignment exception at its first
+ * access */
+`define PPC_LEX 13
 /* XER's renamed files (uop.xsrc / uop.xdst index) */
 `define XCA 0
 `define XSO 1
@@ -450,7 +456,7 @@ typedef struct packed {
    logic [1:0] 		    xdst_valid;
    logic [1:0][`LG_XER_PRF_ENTRIES-1:0] xsrc;
    logic [1:0][`LG_XER_PRF_ENTRIES-1:0] xdst;
-   logic [11:0] 		    ppc;               /* PPC: PPC_* bits */
+   logic [13:0] 		    ppc;               /* PPC: PPC_* bits */
    logic 		    crack0;            /* uop0 of a cracked instruction: not an architectural retirement */
    logic 			    is_call;           /* SPARC call / jmpl rd=%o7 (return stack push) */
    logic 			    is_ret;            /* SPARC ret / retl: jmpl %i7+8 / %o7+8, rd %g0 */

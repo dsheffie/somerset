@@ -26,6 +26,7 @@ module decode_ppc(
 		  oea,
 		  msr_pr,
 		  msr_fp,
+		  msr_le,
 		  irq,
 		  irq_ext,
 		  xflush,
@@ -56,6 +57,7 @@ module decode_ppc(
    input logic			oea;
    input logic			msr_pr;
    input logic			msr_fp;
+   input logic			msr_le;   /* MSR[LE]: uop.ppc PPC_LE / PPC_LEX */
    input logic			irq;
    input logic			irq_ext;   /* the interrupt is the external one (else the decrementer) */
    input logic			xflush;
@@ -200,7 +202,7 @@ module decode_ppc(
    logic			t_rec;        /* record form: CR0 from the result */
    logic			t_int, t_mem, t_store, t_br, t_ser, t_call, t_ret;
    logic [4:0]			t_cond;
-   logic [11:0]			t_ppc;
+   logic [13:0]			t_ppc;
    logic			t_crack;
    logic			t_ea_upd;     /* store with update: dual-dispatched (uop.ea_upd) */
    logic			t_multi;
@@ -242,7 +244,7 @@ module decode_ppc(
 	t_call = 1'b0;
 	t_ret = 1'b0;
 	t_cond = 5'd0;
-	t_ppc = 12'd0;
+	t_ppc = 14'd0;
 	t_crack = 1'b0;
 	t_ea_upd = 1'b0;
 	t_multi = 1'b0;
@@ -1546,6 +1548,8 @@ module decode_ppc(
 	uop.fdst = t_rec ? 4'd0 : t_fdst;
 	uop.ppc = t_ppc;
 	uop.ppc[`PPC_REC] = t_rec;
+	uop.ppc[`PPC_LE] = oea & msr_le;
+	uop.ppc[`PPC_LEX] = oea & msr_le & t_multi & !t_ppc[`PPC_DCBZ];
 	uop.cond = t_cond;
 	uop.imm = t_imm32[15:0];
 	uop.jmp_imm = w_imm_hi;
@@ -1586,7 +1590,9 @@ module decode_ppc(
 	     uop.flags_dst_valid = 1'b0;
 	     uop.xsrc_valid = 2'd0;
 	     uop.xdst_valid = 2'd0;
-	     uop.ppc = 12'd0;
+	     uop.ppc = 14'd0;
+	     uop.ppc[`PPC_LE] = oea & msr_le;
+	     uop.ppc[`PPC_LEX] = oea & msr_le;
 	     uop.imm = s_imm;
 	     uop.jmp_imm = 'd0;
 	     uop.is_int = s_int;
@@ -1615,6 +1621,7 @@ module decode_ppc(
 	uop_b.flags_dst_valid = t_b_rec;
 	uop_b.fdst = 4'd0;
 	uop_b.ppc[`PPC_REC] = t_b_rec;
+	uop_b.ppc[`PPC_LE] = oea & msr_le;
 	uop_b.imm = t_b_imm32[15:0];
 	uop_b.jmp_imm = w_b_imm_hi;
 	uop_b.pc = pc;
