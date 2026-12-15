@@ -719,7 +719,8 @@ module core(clk,
    /* a load with update whose rB is its rD (decode_ppc.sv): uop0 rA += rB
     * (crack0), uop1 the load from 0(rA).  The pair is one instruction: the add
     * retires only with the load complete, and a load that faults or must
-    * replay is taken at the add -- unretired, so rA is not updated */
+    * replay is taken at the add -- unretired, so rA is not updated.  Every
+    * other load with update (uop0 the load, uop1 rA += d/rB) pairs the same way */
    logic 		       t_upd_pair;
    wire 		       w_rp_head;
 
@@ -4258,9 +4259,23 @@ module core(clk,
 	t_upd_pair = t_rob_head.crack0 && (t_rob_head.opcode == S_ADD) &&
 		     (r_rob_next_head_ptr != r_rob_tail_ptr) && is_load(opcode_t'(t_rob_next_head.opcode)) &&
 		     !t_rob_next_head.crack0;
-	/* the add does not retire before its load is even in the ROB (in order,
-	 * it is the next entry, so this waits only on allocation) */
-	if(t_rob_head.crack0 && (t_rob_head.opcode == S_ADD) && (r_rob_next_head_ptr == r_rob_tail_ptr))
+	/* the common order (rB != rD, and every D-form lhau/lwzu/lfdu...): uop0 the
+	 * load (crack0), uop1 rA += d.  Retired as one too: alone, the load left its
+	 * add at the head, so each update load took two retire cycles, and a snoop
+	 * mark on the add replayed the whole instruction (the load again) at the
+	 * shared pc.  A string op's steps after its S_ADD base never end in S_ADD,
+	 * and lmw's end in a load, so this matches only the decode crack. */
+	if(t_rob_head.crack0 && is_load(opcode_t'(t_rob_head.opcode)) &&
+	   (r_rob_next_head_ptr != r_rob_tail_ptr) && (t_rob_next_head.opcode == S_ADD) &&
+	   !t_rob_next_head.crack0)
+	  begin
+	     t_upd_pair = 1'b1;
+	  end
+	/* uop0 does not retire before uop1 is even in the ROB (in order, it is the
+	 * next entry, so this waits only on allocation; an lmw step waits for its
+	 * next step the same way) */
+	if(t_rob_head.crack0 && ((t_rob_head.opcode == S_ADD) | is_load(opcode_t'(t_rob_head.opcode))) &&
+	   (r_rob_next_head_ptr == r_rob_tail_ptr))
 	  begin
 	     t_rob_head_complete = 1'b0;
 	  end

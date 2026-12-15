@@ -297,6 +297,19 @@ user_mmu:
 	CHECK 5, 0x1000, 54
 	MTMSR MSR_ME | MSR_IR | MSR_DR
 
+	/* 55-59: lwzu into the same unmapped page: DSI, and neither rA nor rD is
+	 * written (cracked load-first: the pair retires as one, core.sv t_upd_pair) */
+	EXPECT 1f
+	LI32 3, 0x30002000
+	li 5, 0x55
+	lwzu 5, 0x1000(3)
+	FAIL 55
+1:	CHECK 27, 0x30003000, 56
+	CHECK 26, 0x40000000, 57
+	CHECK 3, 0x30002000, 58
+	CHECK 5, 0x55, 59
+	MTMSR MSR_ME | MSR_IR | MSR_DR
+
 	/* tlbie / tlbsync run in supervisor state */
 	LI32 3, 0x30001000
 	tlbie 3
