@@ -3080,10 +3080,12 @@ module exec(clk,
 	    end
 	  P_BCLR, P_BCCTR:
 	    begin
-	       t_take_br = w_p_cr_ok;
-	       t_pc = `M_WIDTH'(t_take_br ? w_p_reg_target : w_p_pc4);
+	       /* a decrementing bclr (cond[1] clear): CTR in srcA, LR in srcB,
+	        * the result the decremented CTR */
+	       t_take_br = w_p_ctr_ok & w_p_cr_ok;
+	       t_pc = `M_WIDTH'(t_take_br ? (int_uop.cond[1] ? w_p_reg_target : {t_srcB[31:2], 2'b00}) : w_p_pc4);
 	       t_mispred_br = int_uop.br_pred ? (t_pc != int_uop.pred_target) : t_take_br;
-	       t_result = `M_WIDTH'(w_p_pc4);   /* LR */
+	       t_result = int_uop.cond[1] ? `M_WIDTH'(w_p_pc4) : `M_WIDTH'(w_p_ctr);   /* LR, or CTR */
 	       t_wr_int_prf = int_uop.dst_valid;
 	       t_alu_valid = 1'b1;
 	    end

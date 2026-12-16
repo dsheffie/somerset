@@ -863,6 +863,22 @@ module core(clk,
    
    
    logic 		     t_fold_uop, t_fold_uop2;
+`ifdef VERILATOR
+   /* a folded b retires as taken to pred_target: fetch must have steered it */
+   always_ff@(posedge clk)
+     begin
+	if(!reset & t_alloc & t_fold_uop & (t_uop.op == P_B) & !t_uop.br_pred)
+	  begin
+	     $display("folded b at %x was not steered by fetch", t_uop.pc);
+	     $fatal;
+	  end
+	if(!reset & t_alloc_two & t_fold_uop2 & (t_uop2.op == P_B) & !t_uop2.br_pred)
+	  begin
+	     $display("folded b at %x was not steered by fetch", t_uop2.pc);
+	     $fatal;
+	  end
+     end // always_ff
+`endif
    
    
    logic 		     t_clr_dq;
@@ -2400,11 +2416,16 @@ module core(clk,
 
 
 	
+	/* a direct b / ba (no link) is resolved by the front end (predecode 10,
+	 * l1i.sv t_br_target): fold it, as r9999 folds J.  bl / bla write LR, so
+	 * they still issue. */
 	t_fold_uop = (t_uop.op == NOP |
-		      t_uop.op == II);
+		      t_uop.op == II |
+		      ((t_uop.op == P_B) & !t_uop.dst_valid));
 
 	t_fold_uop2 = (t_uop2.op == NOP |
-		      t_uop2.op == II);
+		      t_uop2.op == II |
+		      ((t_uop2.op == P_B) & !t_uop2.dst_valid));
 	
 	n_ds_done = r_ds_done;
 	n_flush_req_l1d = 1'b0;
@@ -3383,7 +3404,8 @@ module core(clk,
 	t_rob_tail.pc = t_alloc_uop.pc;
 	/* default to sequential next-PC so a serializing op restarts at pc+4;
 	 * branches overwrite this with the resolved target at completion (~1963). */
-	t_rob_tail.target_pc = t_alloc_uop.pc + 'd4;
+	t_rob_tail.target_pc = ((t_alloc_uop.op == P_B) & !t_alloc_uop.dst_valid) ? t_alloc_uop.pred_target :
+			       (t_alloc_uop.pc + 'd4);
 
 	t_rob_tail.is_call = t_alloc_uop.is_call;
 	t_rob_tail.is_ret = t_alloc_uop.is_ret;
@@ -3432,7 +3454,8 @@ module core(clk,
 	t_rob_next_tail.srcA_arch = t_uop2.srcA;
 	t_rob_next_tail.post_restart = r_post_restart_arm & ~t_alloc;
 	t_rob_next_tail.pc = t_alloc_uop2.pc;
-	t_rob_next_tail.target_pc = t_alloc_uop2.pc + 'd4;
+	t_rob_next_tail.target_pc = ((t_alloc_uop2.op == P_B) & !t_alloc_uop2.dst_valid) ? t_alloc_uop2.pred_target :
+				    (t_alloc_uop2.pc + 'd4);
 	t_rob_next_tail.opcode = t_alloc_uop2.op;
 	t_rob_next_tail.align_dsisr = t_alloc_uop2.align_dsisr;
 	t_rob_next_tail.is_call = t_alloc_uop2.is_call;
@@ -3515,6 +3538,10 @@ module core(clk,
 		       t_rob_tail.data = `MEM_WIDTH'(t_uop.imm[7:0]);   /* the decode trap type */
 		       t_rob_tail.mmu = t_uop.mmu;   /* an instruction_access_exception's FSR */
 		    end
+		  else if(t_uop.op == P_B)
+		    begin
+		       t_rob_tail.take_br = 1'b1;
+		    end
 	       end
 	     
 	  end // if (t_alloc)
@@ -3570,6 +3597,10 @@ module core(clk,
 		       t_rob_next_tail.is_ii = 1'b1;
 		       t_rob_next_tail.data = `MEM_WIDTH'(t_uop2.imm[7:0]);
 		       t_rob_next_tail.mmu = t_uop2.mmu;
+		    end
+		  else if(t_uop2.op == P_B)
+		    begin
+		       t_rob_next_tail.take_br = 1'b1;
 		    end
 	       end // if (t_fold_uop2)
 	  end // if (t_alloc_two)

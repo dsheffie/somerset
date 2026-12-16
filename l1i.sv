@@ -494,7 +494,7 @@ endfunction
    logic 		  t_update_spec_hist2;
    
    logic [31:0] 	  t_insn_data, t_insn_data2;
-   logic [`M_WIDTH-1:0]   t_simm;
+   logic [`M_WIDTH-1:0]   t_simm, t_br_target;
    logic 		  t_is_call, t_is_ret;
    logic [2:0] 		  t_branch_cnt;
    logic [4:0] 		  t_branch_marker, t_spec_branch_marker;
@@ -1054,7 +1054,8 @@ endfunction
 	/* b's LI (opcode 18) or bc's BD, as t_simm */
 	t_gb_simm1 = (t_insn_data2[31:26] == 6'd18) ? {{(`M_WIDTH-26){t_insn_data2[25]}}, t_insn_data2[25:2], 2'd0} :
 		     {{(`M_WIDTH-16){t_insn_data2[15]}}, t_insn_data2[15:2], 2'd0};
-	t_gb_target1 = t_gb_pc1 + t_gb_simm1;
+	/* AA (insn[1]): an absolute target, LI / BD alone */
+	t_gb_target1 = (t_insn_data2[1] ? 'd0 : t_gb_pc1) + t_gb_simm1;
 	t_gb_ok1 = (t_insn_idx != 2'd3) & (t_pd == 4'd0) & !fq_full2 &
 		   ((t_gb_pd1 == 4'd10) | (is_cond_pd(t_gb_pd1) & t_pred_fin[t_insn_idx + 2'd1]));
 
@@ -1067,6 +1068,8 @@ endfunction
 	/* somerset PowerPC: b/bl's LI (opcode 18) or bc's BD, from the branch's own pc */
 	t_simm = (t_insn_data[31:26] == 6'd18) ? {{(`M_WIDTH-26){t_insn_data[25]}}, t_insn_data[25:2], 2'd0} :
 		 {{(`M_WIDTH-16){t_insn_data[15]}}, t_insn_data[15:2], 2'd0};
+	/* the direct target: pc + LI / BD, or (AA, insn[1]) LI / BD alone */
+	t_br_target = (t_insn_data[1] ? 'd0 : r_cache_pc) + t_simm;
 	t_clear_fq = 1'b0;
 	t_push_insn = 1'b0;
 	t_push_insn2 = 1'b0;
@@ -1207,7 +1210,7 @@ endfunction
 			 t_is_cflow = 1'b1;
 			 t_take_br = 1'b1;
 			 t_is_call = 1'b1;
-			 n_pc = r_cache_pc + t_simm;
+			 n_pc = t_br_target;
 			 n_req = 1'b0;
 		      end
 		    else if(t_pd == 4'd10)
@@ -1220,14 +1223,14 @@ endfunction
 			  * unit checks only the direction, so it retired.) */
 			 t_is_cflow = 1'b1;
 			 t_take_br = 1'b1;
-			 n_pc = r_cache_pc + t_simm;
+			 n_pc = t_br_target;
 			 n_req = 1'b0;
 		      end
 		    else if(is_cond_pd(t_pd) && t_pht_out[1])
 		      begin
 			 t_is_cflow = 1'b1;
 			 t_take_br = 1'b1;
-			 n_pc = r_cache_pc + t_simm;
+			 n_pc = t_br_target;
 			 n_req = 1'b0;
 			 //if(t_insn_idx != 'd3 && !fq_full2)
 			 //begin

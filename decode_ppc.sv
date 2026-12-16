@@ -17,8 +17,12 @@
  * The case arms only set the t_* shape below; uop and uop_b are assembled from
  * it at the end.
  *
- * Anything not handled here (FP, decrementing bclr, bcl with a decrement)
- * is op II.  Without --system (oea)
+ * Anything not handled here (FP, bcctr with a CTR decrement -- an invalid
+ * form) is op II.  bcl and bclrl with a decrement (they write CTR and LR) are
+ * sequenced (t_dlk, core.sv's string-op sequencer, seq_k): LR's new value is
+ * set by an add before the branch, which is the last step.
+ *
+ * The rest * is op II.  Without --system (oea)
  * an II -- sc too -- halts the core in error mode at it; with it, an II
  * carries its exception (uop.vh EXC_*) and core.sv vectors. */
 
@@ -207,6 +211,9 @@ module decode_ppc(
    logic			t_ea_upd;     /* store with update: dual-dispatched (uop.ea_upd) */
    logic			t_multi;
    logic			t_str, t_str_st, t_str_x;   /* string op: store form, count from XER */
+   /* decrement-and-link (bdnzl, bdnzlrl, ...): sequenced, t_dlk_last the branch step */
+   logic			t_dlk;
+   logic [5:0]			t_dlk_last;
    /* FP: which of srcA/srcB/srcC/dst name FPRs (arch index = the FPR number),
     * and a compute op for the FP queue */
    logic			t_fp_srcA_v, t_fp_srcB_v, t_fp_srcC_v, t_fp_dst_v, t_fp;
@@ -249,6 +256,8 @@ module decode_ppc(
 	t_ea_upd = 1'b0;
 	t_multi = 1'b0;
 	t_str = 1'b0;
+	t_dlk = 1'b0;
+	t_dlk_last = 6'd0;
 	t_str_st = 1'b0;
 	t_str_x = 1'b0;
 	t_fp_srcA_v = 1'b0;
@@ -347,10 +356,26 @@ module decode_ppc(
 		    t_dst = w_rd;
 		    t_dst_v = 1'b1;
 		 end
-	       6'd16: /* bc: a decrementing bcl writes CTR and LR (not in the first cut) */
+	       6'd16: /* bc */
 		 begin
-		    if(!(!rd[2] & rc))
+		    if(!rd[2] & rc & (seq_k == 6'd0))
 		      begin
+			 /* a decrementing bcl (bdnzl, bdzl, ...), step 0: LR = pc + 4;
+			  * step 1 is the decrementing bc below, with no link */
+			 t_dlk = 1'b1;
+			 t_dlk_last = 6'd1;
+			 t_op = S_ADD;
+			 t_int = 1'b1;
+			 t_srcA = 'd0;   /* the zero register */
+			 t_srcA_v = 1'b1;
+			 t_imm32 = pc[31:0] + 32'd4;
+			 t_dst = AR_LR;
+			 t_dst_v = 1'b1;
+		      end
+		    else
+		      begin
+			 t_dlk = !rd[2] & rc;
+			 t_dlk_last = 6'd1;
 			 t_op = P_BC;
 			 t_int = 1'b1;
 			 t_br = 1'b1;
@@ -358,7 +383,7 @@ module decode_ppc(
 			 t_cond = {1'b0, rd[4:1]};
 			 t_ppc[`PPC_BI] = ra[1:0];
 			 t_ppc[`PPC_AA] = insn[1];
-			 t_ppc[`PPC_LK] = rc;
+			 t_ppc[`PPC_LK] = rc & rd[2];   /* a decrementing bcl linked in step 0 */
 			 t_fsrc_v = !rd[4];
 			 t_fsrc = {1'b0, ra[4:2]};
 			 if(!rd[2])
@@ -401,7 +426,23 @@ module decode_ppc(
 			 t_fdst_v = 1'b1;
 			 t_fdst = {1'b0, crfd};
 		      end
-		    else if(((xo == 10'd16) || (xo == 10'd528)) && rd[2]) /* bclr bcctr, no decrement */
+		    else if((xo == 10'd16) && !rd[2] && rc && (seq_k != 6'd2))
+		      begin
+			 /* a decrementing bclrl (bdnzlrl, ...): step 0 T0 = LR (the
+			  * target), step 1 LR = pc + 4, step 2 the decrementing bclr
+			  * below with its target from T0 */
+			 t_dlk = 1'b1;
+			 t_dlk_last = 6'd2;
+			 t_op = S_ADD;
+			 t_int = 1'b1;
+			 t_srcA = (seq_k == 6'd0) ? AR_LR : 'd0;
+			 t_srcA_v = 1'b1;
+			 t_imm32 = (seq_k == 6'd0) ? 32'd0 : (pc[31:0] + 32'd4);
+			 t_dst = (seq_k == 6'd0) ? AR_T0 : AR_LR;
+			 t_dst_v = 1'b1;
+		      end
+		    else if((((xo == 10'd16) || (xo == 10'd528)) && rd[2]) ||
+			    ((xo == 10'd16) && !rd[2])) /* bclr bcctr; bclr may decrement (bdzlr, AIX strncpy) */
 		      begin
 			 t_op = (xo == 10'd16) ? P_BCLR : P_BCCTR;
 			 t_int = 1'b1;
@@ -417,8 +458,23 @@ module decode_ppc(
 			 t_dst = AR_LR;
 			 t_dst_v = rc;
 			 t_call = rc;
+			 if(!rd[2])
+			   begin
+			      /* decrementing bclr: CTR in srcA (exec's w_p_ctr), the
+			       * target LR in srcB (bclrl's step 2: the old LR, in T0),
+			       * the decremented CTR written back, no link */
+			      t_dlk = rc;
+			      t_dlk_last = 6'd2;
+			      t_srcA = AR_CTR;
+			      t_srcB = rc ? AR_T0 : AR_LR;
+			      t_srcB_v = 1'b1;
+			      t_dst = AR_CTR;
+			      t_dst_v = 1'b1;
+			      t_ppc[`PPC_LK] = 1'b0;
+			      t_call = 1'b0;
+			   end
 			 /* blr: BO = 1z1zz (branch always), no link */
-			 t_ret = (xo == 10'd16) & rd[4] & !rc;
+			 t_ret = (xo == 10'd16) & rd[4] & rd[2] & !rc;
 		      end
 		    else if(t_crlog && (rd[4:2] == ra[4:2]) && (rd[4:2] == rb[4:2])) /* one field only */
 		      begin
@@ -1333,6 +1389,7 @@ module decode_ppc(
 	     t_crack = 1'b0;
 	     t_multi = 1'b0;
 	     t_str = 1'b0;
+	     t_dlk = 1'b0;
 	     t_fp_srcA_v = 1'b0;
 	     t_fp_srcB_v = 1'b0;
 	     t_fp_srcC_v = 1'b0;
@@ -1557,7 +1614,9 @@ module decode_ppc(
 	uop.align_dsisr = w_align_dsisr;
 	uop.pred_target = insn_pred_target;
 	uop.bpu_idx = bpu_idx;
-	uop.br_pred = (t_op == P_B) ? 1'b1 : insn_pred;
+	/* what fetch did (l1i.sv t_insn.pred): a b it did not steer is then a
+	 * mispredict in exec, not a retired fall-through */
+	uop.br_pred = insn_pred;
 	uop.is_br = t_br;
 	uop.is_call = t_call;
 	uop.is_ret = t_ret;
@@ -1634,9 +1693,9 @@ module decode_ppc(
 	uop_b.asi = (oea && !msr_pr) ? 8'h0b : 8'h0a;
 
 	crack = t_crack;
-	multi = t_multi;
-	str = t_str;
-	str_last = t_str && (seq_k == (w_str_nw + {3'd0, w_str_tlen}));
+	multi = t_multi | t_dlk;
+	str = t_str | t_dlk;
+	str_last = t_dlk ? (seq_k == t_dlk_last) : (t_str && (seq_k == (w_str_nw + {3'd0, w_str_tlen})));
 	str_drain = t_str && t_str_x;
      end // always_comb
 
