@@ -16,6 +16,7 @@ class sc53c94_t;
 class mesh_t;
 class mac_swim3_t;
 class mac_escc_t;
+class mac_mace_t;
 
 /* ppc_iss --mac: an Old World Power Macintosh 8600 (the TNT family: Hammerhead
  * memory controller, Bandit PCI, Grand Central I/O, Chaos/control video) booting
@@ -341,6 +342,15 @@ private:
   bool cb_active = false;
   bool exec_timer = false;
   uint64_t max_cycles = 0;
+public:
+  /* the guest time of one instruction, 1 << icnt_shift ns (DingusPPC's
+   * icnt_factor, 4 by default: 62.5 MIPS).  Rhapsody calibrates the timebase
+   * against VIA timer 1 over a 1.25M-iteration loop (DetermineClockSpeeds);
+   * at 16 ns per instruction that is 180 ms, the 16-bit VIA count wraps, and
+   * the kernel concludes a ~16x faster timebase -- every timeout runs ~16x
+   * long.  2 (4 ns, a ~250 MHz 604e) keeps the loop under one VIA wrap */
+  uint32_t icnt_shift = 4;
+private:
   mac_timer_t event_timer;   /* the 11ms host event poll */
   mac_timer_t *top() const;
   uint64_t process_timers();
@@ -466,6 +476,9 @@ private:
   mac_swim3_t *swim3;
   mac_escc_t *escc;
   mac_dbdma_t *floppy_dma;
+  /* MACE Ethernet: registers only (mac_mace.hh); DMA channels 2 (transmit), 3 (receive) */
+  mac_mace_t *mace;
+  mac_dbdma_t *enet_tx_dma, *enet_rx_dma;
 
   /* device accesses by region, [region][0 load, 1 store], for sizing the
    * SoC's ARM window (report()); a doubleword counts once */

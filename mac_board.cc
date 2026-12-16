@@ -8,6 +8,7 @@
 #include "mac_board.hh"
 #include "mac_scsi.hh"
 #include "mac_swim3.hh"
+#include "mac_mace.hh"
 #include "mac_escc.hh"
 #include "interpret.hh"
 
@@ -83,6 +84,15 @@ mac_board_t::mac_board_t(state_t *s) : s(s) {
   curio_dma = new mac_dbdma_t(this, 1u << 0x00);
   curio_dma->dev = curio;
   curio->channel = curio_dma;
+  /* grandcentral.cpp: MACE on both Ethernet channels, IRQs 0x02 and 0x03 */
+  mace = new mac_mace_t();
+  enet_tx_dma = new mac_dbdma_t(this, 1u << 0x02);
+  enet_tx_dma->dev = mace;
+  mace->tx_drq = [this]() {
+    enet_tx_dma->set_stat(0x20);
+  };
+  enet_rx_dma = new mac_dbdma_t(this, 1u << 0x03);
+  enet_rx_dma->dev = mace;
   curio->drq_cb = [this](uint8_t drq) {
     curio_dma->set_stat(static_cast<uint8_t>((drq & 1) << 5));
   };
@@ -100,6 +110,9 @@ mac_board_t::~mac_board_t() {
   }
   delete curio_dma;
   delete mesh_dma;
+  delete enet_tx_dma;
+  delete enet_rx_dma;
+  delete mace;
   delete curio;
   delete swim3;
   delete escc;
@@ -219,14 +232,14 @@ bool mac_board_t::load_rom(const std::string &path) {
 }
 
 /* ---- the event scheduler (DingusPPC's TimerManager and process_events) ----
- * An access inside an instruction sees the time before it (icnt * 16 ns); the
+ * An access inside an instruction sees the time before it (icnt << icnt_shift ns); the
  * events run after an instruction when the count before it reaches
  * max_cycles, or when a timer was added or cancelled during it (outside a
  * timer callback), at the time after it.  A synchronous exception does not
  * count, runs no events, and zeroes max_cycles (DingusPPC longjmps out of its
  * inner loop, whose local that is). */
 uint64_t mac_board_t::now() const {
-  return s->icnt << 4;
+  return s->icnt << icnt_shift;
 }
 
 void mac_board_t::add_timer(mac_timer_t &t, uint64_t timeout, uint64_t interval, std::function<void()> cb) {
@@ -290,7 +303,7 @@ uint64_t mac_board_t::process_timers() {
 uint64_t mac_board_t::process_events() {
   const uint64_t next = process_timers();
   exec_timer = false;
-  return ((next ? next : now() + 500000ull) >> 4) + 1;
+  return ((next ? next : now() + 500000ull) >> icnt_shift) + 1;
 }
 
 void mac_board_t::after_insn(bool insn, bool sync_exc) {
@@ -662,6 +675,9 @@ uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
     if(dev == 0) {
       return curio->read((off >> 4) & 0xf);
     }
+    if(dev == 1) {
+      return mace->read((off >> 4) & 0x1f);
+    }
     if(dev == 8) {
       return mesh->read((off >> 4) & 0xf);
     }
@@ -721,6 +737,12 @@ uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
     if(ch == 1) {
       return floppy_dma->reg_read(off & 0xff, size);
     }
+    if(ch == 2) {
+      return enet_tx_dma->reg_read(off & 0xff, size);
+    }
+    if(ch == 3) {
+      return enet_rx_dma->reg_read(off & 0xff, size);
+    }
     if(ch == 0xa) {
       return mesh_dma->reg_read(off & 0xff, size);
     }
@@ -748,6 +770,10 @@ void mac_board_t::gc_st(uint32_t off, uint32_t size, uint64_t v) {
     }
     if(dev == 0) {
       curio->write((off >> 4) & 0xf, static_cast<uint8_t>(v));
+      return;
+    }
+    if(dev == 1) {
+      mace->write((off >> 4) & 0x1f, static_cast<uint8_t>(v));
       return;
     }
     if(dev == 8) {
@@ -804,6 +830,14 @@ void mac_board_t::gc_st(uint32_t off, uint32_t size, uint64_t v) {
     }
     if(ch == 1) {
       floppy_dma->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
+      return;
+    }
+    if(ch == 2) {
+      enet_tx_dma->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
+      return;
+    }
+    if(ch == 3) {
+      enet_rx_dma->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
       return;
     }
     if(ch == 0xa) {

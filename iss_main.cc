@@ -7,6 +7,7 @@
 #include <boost/program_options.hpp>
 
 #include "interpret.hh"
+#include "gdb_stub.hh"
 #include "loadelf.hh"
 #include "disassemble.hh"
 #include "helper.hh"
@@ -29,7 +30,9 @@ namespace globals {
 int main(int argc, char *argv[]) {
   namespace po = boost::program_options;
   std::string savepa, filename, pctrace, mac_rom, bintrace, dumpva, dumppa, watchpa, watchva, watchpc, cdr, hd, input, fbdump, nvram;
+  uint32_t icnt_shift = 4;
   uint64_t max_icnt = ~0ULL;
+  int gdb_port = 0;
   uint64_t stop_rec = ~0ULL, n_rec = 0;
   bool user = false, sys = false, trace = false, dump = false;
   std::vector<std::string> args;
@@ -44,7 +47,9 @@ int main(int argc, char *argv[]) {
       ("cdr", po::value<std::string>(&cdr), "--mac: a CD-ROM image on the external SCSI bus (ID 3)")
       ("hd", po::value<std::string>(&hd), "--mac: a hard disk image (written in place) on the external SCSI bus (ID 0)")
       ("nvram", po::value<std::string>(&nvram), "--mac: the 8KB NVRAM image: read at start if it exists, written at exit")
+      ("icnt-shift", po::value<uint32_t>(&icnt_shift), "--mac: one instruction takes 1 << N ns of guest time (default 4, as DingusPPC; 2 for Rhapsody's timebase calibration)")
       ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input (mac_board.cc input_step; may be a FIFO)")
+      ("gdb", po::value<int>(&gdb_port), "wait for gdb (target remote :PORT) on this localhost port before the first instruction")
       ("maxicnt,m", po::value<uint64_t>(&max_icnt), "max instructions to execute")
       ("user,u", po::bool_switch(&user), "linux ppc32 user-mode syscall emulation")
       ("system,s", po::bool_switch(&sys), "full system: OEA state, exceptions, MMU, the minimal board's UART and sim-control devices")
@@ -95,6 +100,7 @@ int main(int argc, char *argv[]) {
     s->msr = MSR_IP;
     s->dec = 0xffffffffu;
     s->mac = new mac_board_t(s);
+    s->mac->icnt_shift = icnt_shift;
     if(not s->mac->load_rom(mac_rom)) {
       std::cerr << "ISS: " << mac_rom << " is not a 4MB ROM image\n";
       return 1;
@@ -143,8 +149,15 @@ int main(int argc, char *argv[]) {
   FILE *pcfp = pctrace.empty() ? nullptr : fopen(pctrace.c_str(), "w");
   FILE *btfp = bintrace.empty() ? nullptr : fopen(bintrace.c_str(), "wb");
   initCapstone();
+  gdb_stub_t *gdb = gdb_port ? new gdb_stub_t(s, gdb_port) : nullptr;
 
   while(not s->brk and s->icnt < max_icnt) {
+    if(gdb and gdb->check(s->pc)) {
+      gdb->stopped(0);
+      if(s->brk) {
+	break;
+      }
+    }
     if(pcfp) {
       fprintf(pcfp, "%08x\n", s->pc);
     }
@@ -205,6 +218,10 @@ int main(int argc, char *argv[]) {
       }
       fclose(fp);
     }
+  }
+  if(gdb) {
+    gdb->exited(s->exit_code);
+    delete gdb;
   }
   std::cerr << "ISS: " << s->icnt << " insns, exit code " << s->exit_code
 	    << (s->error_mode ? " (error mode)" : "") << "\n";

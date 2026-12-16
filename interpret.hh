@@ -236,6 +236,9 @@ bool fetch_insn_word(state_t *s, uint32_t &inst);
 void debug_va(state_t *s, uint32_t va);
 void debug_pa(state_t *s, uint32_t pa);
 uint32_t get_insn_word(state_t *s);
+/* the gdb stub's memory access: false = faults or is a device */
+bool dbg_rd8(state_t *s, uint32_t va, uint8_t &v);
+bool dbg_wr8(state_t *s, uint32_t va, uint8_t v);
 /* --user: one Linux ppc32 syscall (sc at s->pc; the caller advances pc) */
 void emu_syscall(state_t *s);
 /* --user: may syscall num write guest memory (emu_syscall's sc_wr), or end

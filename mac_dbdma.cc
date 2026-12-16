@@ -62,6 +62,14 @@ void mac_dbdma_t::interpret_cmd() {
       return;
     }
     finish_cmd();
+    /* still in progress: its w (wait) condition holds, so the channel stalls
+     * on this command until a status change (reg_write) -- DEVIATION from
+     * DingusPPC, whose interpret_cmd refetches and reruns the command: an
+     * OUTPUT with w set (Rhapsody's MaceEnet transmit) recursed until the
+     * host stack overflowed */
+    if(cmd_in_progress) {
+      return;
+    }
   }
   if(snoop_wait(cmd_ptr, 16)) {
     return;
@@ -191,13 +199,24 @@ void mac_dbdma_t::xfer_quad(bool store) {
       }
     }
     else {
-      fprintf(stderr, "MAC: DBDMA STORE_QUAD to %08x not modeled\n", addr);
+      /* a device register (dbdma.cpp: the MMIO write gets the argument
+       * byte-swapped to the CPU's view).  Rhapsody's MESH driver issues MESH
+       * commands from a channel program this way */
+      const uint32_t v = (size == 4) ? __builtin_bswap32(arg) :
+	(size == 2) ? __builtin_bswap16(static_cast<uint16_t>(arg)) : (arg & 0xffu);
+      board->st(addr, size, v);
     }
   }
   else {
     uint32_t v = 0;
-    for(uint32_t i = 0; i < size; i++) {
-      v |= static_cast<uint32_t>(board->dma_rd8(addr + i)) << (8 * i);
+    if(board->dma_writable(addr)) {
+      for(uint32_t i = 0; i < size; i++) {
+	v |= static_cast<uint32_t>(board->dma_rd8(addr + i)) << (8 * i);
+      }
+    }
+    else {
+      /* a device register, as dbdma.cpp: the MMIO read's value unswapped */
+      v = static_cast<uint32_t>(board->ld(addr, size));
     }
     if(cur_writable) {
       wr32(board, cur_addr + 8, v);
@@ -278,6 +297,10 @@ void mac_dbdma_t::reg_write(uint32_t off, uint32_t size, uint32_t v) {
       const uint16_t data = static_cast<uint16_t>(v);
       if(mask & 0xff) {
 	ch_stat = static_cast<uint16_t>((ch_stat & ~(mask & 0xff)) | (data & mask & 0xff));
+	/* a command stalled on its wait condition may now go on */
+	if(is_active() and cmd_in_progress and queue_len == 0 and not (ch_stat & CH_STAT_PAUSE)) {
+	  interpret_until_blocked();
+	}
       }
       if(mask & CH_STAT_FLUSH) {
 	if((data & CH_STAT_FLUSH) and (cur_cmd == INPUT_MORE or cur_cmd == INPUT_LAST) and is_active()) {

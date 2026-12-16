@@ -218,6 +218,9 @@ void scsi_phys_dev_t::notify(int notif, int param) {
 }
 
 void scsi_phys_dev_t::switch_phase(int new_phase) {
+  if(g_scsi_dbg) {
+    fprintf(stderr, "SCSI: id %d phase %d -> %d\n", scsi_id, cur_phase, new_phase);
+  }
   cur_phase = new_phase;
   bus->switch_phase(scsi_id, cur_phase);
   prepare_xfer();
@@ -328,6 +331,10 @@ int scsi_phys_dev_t::xfer_data() {
       if(bus->pull_data(initiator_id, msg_buf, 1)) {
 	if(not (msg_buf[0] & 0x80)) {   /* not IDENTIFY */
 	  process_message();
+	}
+	if(g_scsi_dbg) {
+	  fprintf(stderr, "SCSI: id %d msg out %02x %02x %02x %02x %02x\n", scsi_id,
+		  msg_buf[0], msg_buf[1], msg_buf[2], msg_buf[3], msg_buf[4]);
 	}
 	if(last_selection_has_attention) {
 	  last_selection_message = msg_buf[0];
@@ -1385,7 +1392,7 @@ void scsi_disk_t::illegal_request(uint8_t a, uint8_t aq, bool is_cdb) {
 enum {
   CMD_NOP = 0x00, CMD_CLEAR_FIFO = 0x01, CMD_RESET_DEVICE = 0x02, CMD_RESET_BUS = 0x03,
   CMD_DMA_STOP = 0x04, CMD_XFER = 0x10, CMD_COMPLETE_STEPS = 0x11, CMD_MSG_ACCEPTED = 0x12,
-  CMD_XFER_PAD_BYTES = 0x18, CMD_RESET_ATN = 0x1b, CMD_SELECT_NO_ATN = 0x41,
+  CMD_XFER_PAD_BYTES = 0x18, CMD_SET_ATN = 0x1a, CMD_RESET_ATN = 0x1b, CMD_SELECT_NO_ATN = 0x41,
   CMD_SELECT_WITH_ATN = 0x42, CMD_SELECT_WITH_ATN_AND_STOP = 0x43, CMD_ENA_SEL_RESEL = 0x44,
   CMD_OPCODE = 0x7f, CMD_ISDMA = 0x80,
   STAT_PHASE_MASK = 0x07, STAT_GCV = 0x08, STAT_TC = 0x10, STAT_PE = 0x20, STAT_GE = 0x40,
@@ -1618,6 +1625,13 @@ void sc53c94_t::exec_command() {
       }
       if(is_initiator) {
 	bus->target_next_step();
+	/* 53C94: bus service once the target asks for the next byte or phase
+	 * (a bus free has already raised disconnect) */
+	if(bus->current_phase() != PH_BUS_FREE) {
+	  update_phase_latch();
+	  int_status = INTSTAT_SR;
+	  update_irq();
+	}
       }
       exec_next_command();
       break;
@@ -1635,6 +1649,12 @@ void sc53c94_t::exec_command() {
 	update_irq();
 	exec_next_command();
       }
+      break;
+    case CMD_SET_ATN:
+      /* 53C94: assert ATN, no interrupt.  NetBSD's ncr53c9x sets it after a
+       * select-with-ATN-and-stop to send its SDTR extended message */
+      bus->assert_ctrl_line(my_bus_id, SCSI_CTRL_ATN);
+      exec_next_command();
       break;
     case CMD_RESET_ATN:
       bus->release_ctrl_line(my_bus_id, SCSI_CTRL_ATN);
@@ -1795,6 +1815,14 @@ void sc53c94_t::sequencer() {
 	if(drq_cb) {
 	  drq_cb(1);
 	}
+	/* Not in DingusPPC: DREQ restarts a channel already parked on this
+	 * select's OUTPUT.  NetBSD's ncr53c9x writes the DMA select before
+	 * dbdma_start, so the channel offered the identify + CDB bytes while
+	 * the chip was still arbitrating, was refused, and waited; without
+	 * this the select never finishes (esp0 timeouts, no cd0) */
+	if(channel and channel->dma_is_ready()) {
+	  channel->xfer_retry();
+	}
       }
       else {
 	bus->target_xfer_data();
@@ -1806,6 +1834,13 @@ void sc53c94_t::sequencer() {
 	  if(cmd_steps) {
 	    bus->target_next_step();
 	  }
+	  /* a Transfer Information in MESSAGE OUT ends only once the target has
+	   * the bytes: with DMA they can come later, when the channel starts
+	   * (NetBSD's ncr53c9x issues the command before dbdma_start) */
+	  if(cur_cmd == CMD_XFER) {
+	    cur_state = SQ_XFER_END;
+	    sequencer();
+	  }
 	}
       }
       break;
@@ -1815,9 +1850,24 @@ void sc53c94_t::sequencer() {
 	if(drq_cb) {
 	  drq_cb(1);
 	}
+	/* as SQ_SEND_MSG: restart a parked OUTPUT */
+	if(channel and channel->dma_is_ready()) {
+	  channel->xfer_retry();
+	}
       }
       else {
 	bus->target_xfer_data();
+	/* a Transfer Information in the COMMAND phase (NetBSD's ncr53c9x sends
+	 * the CDB this way after an SDTR): the target took the CDB and has
+	 * moved on itself, so no target_next_step as in SQ_XFER_END */
+	if(cur_cmd == CMD_XFER) {
+	  is_dma_xfer = false;
+	  cur_state = SQ_IDLE;
+	  update_phase_latch();
+	  int_status = INTSTAT_SR;
+	  update_irq();
+	  exec_next_command();
+	}
       }
       break;
     case SQ_CMD_COMPLETE:
@@ -1857,12 +1907,27 @@ void sc53c94_t::sequencer() {
 	    sequencer();
 	  }
 	  break;
-	case PH_MESSAGE_IN:
+	case PH_COMMAND:
+	  cur_state = SQ_SEND_CMD;
+	  sequencer();
+	  break;
 	case PH_MESSAGE_OUT:
-	  cur_state = (cur_bus_phase == PH_MESSAGE_OUT) ? SQ_SEND_MSG : SQ_RCV_MESSAGE;
+	  /* SQ_SEND_MSG goes on to SQ_XFER_END once the bytes are sent */
+	  cur_state = SQ_SEND_MSG;
 	  sequencer();
-	  cur_state = SQ_XFER_END;
+	  break;
+	case PH_MESSAGE_IN:
+	  /* 53C94: Transfer Information in MESSAGE IN takes one byte and ends
+	   * with function complete, ACK still asserted until Message Accepted
+	   * (NetBSD's ncr53c9x reads an SDTR reply byte by byte this way) */
+	  cur_state = SQ_RCV_MESSAGE;
 	  sequencer();
+	  is_dma_xfer = false;
+	  cur_state = SQ_IDLE;
+	  update_phase_latch();
+	  int_status = INTSTAT_SO;
+	  update_irq();
+	  exec_next_command();
 	  break;
 	default:
 	  fprintf(stderr, "MAC: 53C94 unsupported phase %d in XFER_BEGIN\n", cur_bus_phase);
@@ -2121,6 +2186,9 @@ void mesh_t::reset(bool hard) {
 }
 
 uint8_t mesh_t::read(uint8_t reg) {
+  if(g_scsi_dbg) {
+    fprintf(stderr, "SCSI: %llu MESH rd r%x (int_stat %02x exc %02x)\n", static_cast<unsigned long long>(board->now()), reg, int_stat, exception);
+  }
   switch(reg)
     {
     case 0: return xfer_count & 0xffu;
@@ -2144,6 +2212,9 @@ uint8_t mesh_t::read(uint8_t reg) {
 }
 
 void mesh_t::write(uint8_t reg, uint8_t v) {
+  if(g_scsi_dbg) {
+    fprintf(stderr, "SCSI: %llu MESH wr r%x = %02x\n", static_cast<unsigned long long>(board->now()), reg, v);
+  }
   switch(reg)
     {
     case 0: xfer_count = (xfer_count & ~0xffu) | v; break;
