@@ -590,6 +590,15 @@ void mac_cuda_t::mouse_pos(int &x, int &y) {
 }
 
 void mac_cuda_t::mouse_target(int x, int y) {
+  if(mouse_rel) {
+    if(mouse_hx >= 0) {
+      mouse_dx += x - mouse_hx;
+      mouse_dy += y - mouse_hy;
+    }
+    mouse_hx = x;
+    mouse_hy = y;
+    return;
+  }
   mouse_tx = x;
   mouse_ty = y;
   mouse_steer = true;
@@ -633,6 +642,13 @@ bool mac_cuda_t::mouse_reg0(const adb_dev_t &d) {
     };
     dx = step(mouse_tx - x);
     dy = step(mouse_ty - y);
+  }
+  else if(mouse_rel) {
+    /* at most 8 counts a report: small moves keep the guest's acceleration low */
+    dx = std::max(-8, std::min(8, mouse_dx));
+    dy = std::max(-8, std::min(8, mouse_dy));
+    mouse_dx -= dx;
+    mouse_dy -= dy;
   }
   if(not (dx or dy or mouse_changed)) {
     return false;

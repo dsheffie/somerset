@@ -62,6 +62,10 @@ public:
   void mouse_button(bool down);
   void key_event(uint8_t code, bool up);
   void mouse_pos(int &x, int &y);
+  /* kansas_arm --mouse-rel: a guest without RawMouse (Rhapsody) -- the host
+   * pointer's motion goes out as ADB moves, open loop (the guest's own
+   * acceleration applies) */
+  bool mouse_rel = false;
 
 private:
   mac_board_t *board;
@@ -113,6 +117,7 @@ private:
   int adb_out_count = 0;
   bool mouse_steer = false, mouse_changed = false;
   int mouse_tx = 0, mouse_ty = 0;
+  int mouse_hx = -1, mouse_hy = -1, mouse_dx = 0, mouse_dy = 0;   /* mouse_rel */
   uint8_t mouse_buttons = 0;
   std::deque<uint8_t> kbd_events;
   bool mouse_reg0(const adb_dev_t &d);
@@ -276,6 +281,9 @@ public:
   }
   void host_mouse(int x, int y) {
     cuda->mouse_target(x, y);
+  }
+  void host_mouse_rel(bool rel) {
+    cuda->mouse_rel = rel;
   }
   void host_button(bool down) {
     cuda->mouse_button(down);
