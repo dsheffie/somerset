@@ -83,6 +83,13 @@
  * Column-0 `define: the Makefile greps it into -DFP_FLUSH_TO_ZERO for the ISS. */
 `define FP_FLUSH_TO_ZERO 1
 
+/* PPC_750: a 750 G3 instead of the 604e -- its PVR (0x00080202, DD2.2) and
+ * SPRs L2CR (no L2 model: a global invalidate is done at once), ICTC and
+ * THRM1-3 (a valid threshold compares at once, never exceeded).  What an 8600
+ * with a G3 upgrade card is, and what Mac OS X 10.3+ (XPostFacto) needs.
+ * Column-0 `define: the Makefile greps it into -DPPC_750 for the ISS. */
+//`define PPC_750 1
+
 /* ENABLE_MIPS4: the MIPS IV (R5000/R10000) instructions; on by itself for an R4400
  * with MIPS IV bolted on (the cmov silicon builds), and implied by ENABLE_R10000.
  *

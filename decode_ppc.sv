@@ -150,8 +150,14 @@ module decode_ppc(
 				((w_spr >= 10'd952) & (w_spr <= 10'd959)) |
 				(w_spr == 10'd1008) | (w_spr == 10'd1009) | (w_spr == 10'd1010) |
 				(w_spr == 10'd1013) | (w_spr == 10'd1023);
-   wire				w_spr_mf_ok = w_spr_any | (w_spr == 10'd268) | (w_spr == 10'd269);
-   wire				w_spr_mt_ok = w_spr_any | (w_spr == 10'd284) | (w_spr == 10'd285);
+`ifdef PPC_750
+   /* the 750's own: L2CR, ICTC, THRM1-3 */
+   wire				w_spr_750 = (w_spr == 10'd1017) | ((w_spr >= 10'd1019) & (w_spr <= 10'd1022));
+`else
+   wire				w_spr_750 = 1'b0;
+`endif
+   wire				w_spr_mf_ok = w_spr_any | w_spr_750 | (w_spr == 10'd268) | (w_spr == 10'd269);
+   wire				w_spr_mt_ok = w_spr_any | w_spr_750 | (w_spr == 10'd284) | (w_spr == 10'd285);
    /* every FP instruction, loads and stores included (interpret.cc is_fp_insn) */
    wire				w_fp_insn = ((opcd >= 6'd48) & (opcd <= 6'd55)) | (opcd == 6'd59) | (opcd == 6'd63) |
 				((opcd == 6'd31) & ((xo == 10'd535) | (xo == 10'd567) | (xo == 10'd599) |

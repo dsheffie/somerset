@@ -1,5 +1,9 @@
 UNAME_S = $(shell uname -s)
 
+# plain `make` builds ooo_core: the machine.vh dependency rule below comes before
+# `all` and would otherwise make its first object (top.o) the default goal
+.DEFAULT_GOAL := all
+
 OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_control.o mac_swim3.o mac_mace.o mac_escc.o fp_iss.o disassemble.o helper.o sparse_mem.o
 
 SV_SRC = core_l1d_l1i.sv core.sv free_fifo.sv mmu_ppc.sv tlb.sv exec.sv decode_ppc.sv mul.sv fpu.sv fpu_fma.sv fpu_f2i.sv fpu_i2f.sv fpu_f2f.sv fp_regfile.sv find_first_set.sv uni_divider.sv l1d.sv l1i.sv machine.vh rob.vh uop.vh fp_ppc.vh fp_nan.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv ppa32.sv rf4r2w.sv reg_ram1rw.sv l2.sv predecode.sv
@@ -56,13 +60,17 @@ endif
 ifneq ($(shell grep -c '^`define FP_FLUSH_TO_ZERO' machine.vh),0)
 CXXFLAGS += -DFP_FLUSH_TO_ZERO
 endif
+# PPC_750: the checker ISS reports the 750 G3's PVR and SPRs, as the RTL does
+ifneq ($(shell grep -c '^`define PPC_750' machine.vh),0)
+CXXFLAGS += -DPPC_750
+endif
 # NO_FPU (no FPU): the checker ISS hard-wires PSR.EF to 0 as the RTL does
 ifneq ($(shell grep -c '^`define NO_FPU' machine.vh)$(findstring +define+NO_FPU,$(VFLAGS_EXTRA)),0)
 CXXFLAGS += -DNO_FPU
 endif
 # those flags come from a grep, not an #include, and they change state_t's layout: every
-# C++ object that uses state_t must rebuild when machine.vh does
-$(filter-out verilated.o verilated_vcd_c.o,$(OBJ)): machine.vh
+# C++ object that uses state_t must rebuild when machine.vh does (ppc_iss's own too)
+$(filter-out verilated.o verilated_vcd_c.o,$(OBJ)) iss_main.o gdb_stub.o: machine.vh
 
 # STORE_CHECK=1: the co-sim store check (l1d.sv wr_log vs the ISS's store stream, top.cc)
 ifeq ($(STORE_CHECK),1)

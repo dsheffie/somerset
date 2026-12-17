@@ -607,7 +607,7 @@ static bool oea_spr(state_t *s, uint32_t spr, bool mt, uint32_t rd) {
       return true;
     case 287:             /* PVR: read only */
       if(not mt) {
-	s->gpr(rd) = PVR_604E;
+	s->gpr(rd) = PVR_CPU;
       }
       return true;
     case 1008: reg = &s->hid0; break;
@@ -615,6 +615,29 @@ static bool oea_spr(state_t *s, uint32_t spr, bool mt, uint32_t rd) {
     case 1010: reg = &s->iabr; break;
     case 1013: reg = &s->dabr; break;
     case 1023: reg = &s->pir; break;
+#ifdef PPC_750
+    case 1017:            /* L2CR: no L2 model; a global invalidate (L2I) is
+			   * done at once, so L2IP (bit 31) always reads 0 */
+      if(mt) {
+	s->l2cr = v & ~1u;
+      }
+      else {
+	s->gpr(rd) = s->l2cr;
+      }
+      return true;
+    case 1019: reg = &s->ictc; break;
+    case 1020: case 1021: /* THRM1/2: a valid (V) threshold compares at once,
+			   * the junction never past it: TIV set, TIN clear */
+      if(mt) {
+	s->thrm[spr - 1020] = v & ~(THRM_TIN | THRM_TIV);
+      }
+      else {
+	const uint32_t t = s->thrm[spr - 1020];
+	s->gpr(rd) = (t & THRM_V) ? (t | THRM_TIV) : t;
+      }
+      return true;
+    case 1022: reg = &s->thrm[2]; break;
+#endif
     case 952: case 953: case 954: case 955: case 956: case 957: case 958: case 959:
       reg = &pmu[spr - 952];
       break;

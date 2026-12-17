@@ -73,8 +73,17 @@ enum arch_reg : uint32_t {
 /* the MSR bits mtmsr writes */
 #define MSR_MTMSR_MASK (MSR_SRR1_MASK | MSR_ILE | MSR_POW)
 
-/* 604e PVR (version 9, revision 2.2) */
-#define PVR_604E 0x00090202u
+/* the PVR: a 604e (version 9, revision 2.2), or with PPC_750 (machine.vh,
+ * grepped by the Makefile) a 750 G3 (version 8, revision 2.2) */
+#ifdef PPC_750
+#define PVR_CPU 0x00080202u
+#else
+#define PVR_CPU 0x00090202u
+#endif
+/* PPC_750's THRM1/THRM2 bits (750 UM 2.1.2.x): TIN, TIV, V */
+#define THRM_TIN (1u << 31)
+#define THRM_TIV (1u << 30)
+#define THRM_V   (1u << 0)
 
 /* --system platform: the minimal board (SOMERSET_PLAN.md).  RAM from PA 0;
  * a 16550 UART (byte registers, no shift); a sim-control register whose
@@ -135,6 +144,9 @@ public:
   uint32_t ibat[4][2] = {{0}};   /* [n][0] = upper, [n][1] = lower */
   uint32_t dbat[4][2] = {{0}};
   uint32_t hid0 = 0, hid1 = 0, pir = 0, ear = 0, iabr = 0, dabr = 0;
+#ifdef PPC_750
+  uint32_t l2cr = 0, ictc = 0, thrm[3] = {0, 0, 0};
+#endif
   /* timebase and decrementer: one tick per instruction (and exception);
    * none with tb_ext, the Kansas SoC checker's: the RTL clocks them from its
    * cycle counter (machine.vh TB_CYCLES), and top.cc takes their values and

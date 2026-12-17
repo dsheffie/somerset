@@ -111,7 +111,11 @@ user_code3:
 	mfspr 4, SPRG3
 	CHECK 4, 0x33333333, 32
 	mfspr 4, PVR
-	CHECK 4, 0x00090202, 33
+#ifdef PPC_750
+	CHECK 4, 0x00080202, 33		/* 750 G3 DD2.2 (machine.vh PPC_750) */
+#else
+	CHECK 4, 0x00090202, 33		/* 604e */
+#endif
 	LI32 3, 0x12340000
 	mtspr DAR, 3
 	mfspr 4, DAR

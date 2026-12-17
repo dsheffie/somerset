@@ -2178,7 +2178,12 @@ module core(clk,
    localparam MSR_ME = 12;
    localparam MSR_IP = 6;
    localparam MSR_ILE = 16;
-   localparam logic [31:0] PVR_604E = 32'h00090202;
+   /* the PVR: a 604e (version 9, revision 2.2) or a 750 G3 (machine.vh PPC_750) */
+`ifdef PPC_750
+   localparam logic [31:0] PVR_CPU = 32'h00080202;
+`else
+   localparam logic [31:0] PVR_CPU = 32'h00090202;
+`endif
 
    logic [31:0] r_msr, n_msr;
    logic [31:0] r_srr0, n_srr0, r_srr1, n_srr1;
@@ -2189,6 +2194,11 @@ module core(clk,
    logic [7:0][31:0] r_oea_pmu, n_oea_pmu;
    logic [31:0] r_hid0, n_hid0, r_hid1, n_hid1, r_pir, n_pir, r_ear, n_ear;
    logic [31:0] r_iabr, n_iabr, r_dabr, n_dabr;
+`ifdef PPC_750
+   /* L2CR: L2IP (bit 31) is never stored, a global invalidate is done at once;
+    * THRM1/2 read TIV (bit 1) set when V (bit 31) is, TIN (bit 0) clear */
+   logic [31:0] r_l2cr, n_l2cr, r_ictc, n_ictc, r_thrm1, n_thrm1, r_thrm2, n_thrm2, r_thrm3, n_thrm3;
+`endif
    logic [63:0] r_tb, n_tb;
    logic [31:0] r_dec, n_dec;
    logic 	r_dec_pending, n_dec_pending;
@@ -2275,7 +2285,14 @@ module core(clk,
 	       12'd268: w_oea_rdata = w_tb_next[31:0];
 	       12'd269: w_oea_rdata = w_tb_next[63:32];
 	       12'd282: w_oea_rdata = r_ear;
-	       12'd287: w_oea_rdata = PVR_604E;
+	       12'd287: w_oea_rdata = PVR_CPU;
+`ifdef PPC_750
+	       12'd1017: w_oea_rdata = r_l2cr;
+	       12'd1019: w_oea_rdata = r_ictc;
+	       12'd1020: w_oea_rdata = r_thrm1 | {1'b0, r_thrm1[0], 30'd0};
+	       12'd1021: w_oea_rdata = r_thrm2 | {1'b0, r_thrm2[0], 30'd0};
+	       12'd1022: w_oea_rdata = r_thrm3;
+`endif
 	       12'd1008: w_oea_rdata = r_hid0;
 	       12'd1009: w_oea_rdata = r_hid1;
 	       12'd1010: w_oea_rdata = r_iabr;
@@ -4766,6 +4783,13 @@ module core(clk,
 	n_ear = r_ear;
 	n_iabr = r_iabr;
 	n_dabr = r_dabr;
+`ifdef PPC_750
+	n_l2cr = r_l2cr;
+	n_ictc = r_ictc;
+	n_thrm1 = r_thrm1;
+	n_thrm2 = r_thrm2;
+	n_thrm3 = r_thrm3;
+`endif
 	n_dec_pending = r_dec_pending;
 	/* the ticks: one per instruction retired, one per exception (or one per
 	 * TB_DIV of them); with TB_CYCLES, one per TB_DIV cycles */
@@ -4848,6 +4872,13 @@ module core(clk,
 		    12'd1010: n_iabr = w_oea_wdata;
 		    12'd1013: n_dabr = w_oea_wdata;
 		    12'd1023: n_pir = w_oea_wdata;
+`ifdef PPC_750
+		    12'd1017: n_l2cr = {w_oea_wdata[31:1], 1'b0};
+		    12'd1019: n_ictc = w_oea_wdata;
+		    12'd1020: n_thrm1 = {2'b00, w_oea_wdata[29:0]};
+		    12'd1021: n_thrm2 = {2'b00, w_oea_wdata[29:0]};
+		    12'd1022: n_thrm3 = w_oea_wdata;
+`endif
 		    default:
 		      begin
 			 /* DEC and TB at retirement; a PVR write is ignored */
@@ -4905,6 +4936,13 @@ module core(clk,
 	     r_ear <= 32'd0;
 	     r_iabr <= 32'd0;
 	     r_dabr <= 32'd0;
+`ifdef PPC_750
+	     r_l2cr <= 32'd0;
+	     r_ictc <= 32'd0;
+	     r_thrm1 <= 32'd0;
+	     r_thrm2 <= 32'd0;
+	     r_thrm3 <= 32'd0;
+`endif
 	     r_tb <= 64'd0;
 	     r_tb_pre <= 4'd0;
 	     r_dec <= `PPC_RESET_DEC;
@@ -4958,6 +4996,13 @@ module core(clk,
 	     r_ear <= n_ear;
 	     r_iabr <= n_iabr;
 	     r_dabr <= n_dabr;
+`ifdef PPC_750
+	     r_l2cr <= n_l2cr;
+	     r_ictc <= n_ictc;
+	     r_thrm1 <= n_thrm1;
+	     r_thrm2 <= n_thrm2;
+	     r_thrm3 <= n_thrm3;
+`endif
 	     r_tb <= n_tb;
 	     r_tb_pre <= n_tb_pre;
 	     r_dec <= n_dec;
