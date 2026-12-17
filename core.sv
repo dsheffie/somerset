@@ -4409,8 +4409,9 @@ module core(clk,
      begin
 	/* uop1 takes the bank_sel parity, uop2 the opposite (the two renamed dsts
 	 * differ even within one bank); bank chosen by is_mem.  A store with
-	 * update's dst (rA) is written by its int half: the ALU bank. */
-	if(t_uop.is_mem & !t_uop.ea_upd)
+	 * update's dst (rA) is written by its int half: the ALU bank.  The branch
+	 * queue's CTR write (is_bru with a dst: bdnz ...) uses the MEM bank's port. */
+	if((t_uop.is_mem & !t_uop.ea_upd) | t_uop.is_bru)
 	  begin
 	     t_gpr_ffs      = r_bank_sel ? w_ffs_mem_even : w_ffs_mem_odd;
 	     t_gpr_ffs_full = r_bank_sel ? w_mem_even_full : w_mem_odd_full;
@@ -4422,7 +4423,7 @@ module core(clk,
 	     t_gpr_ffs_full = r_bank_sel ? w_alu_even_full : w_alu_odd_full;
 	     t_gpr_pool     = {1'b0, ~r_bank_sel};
 	  end
-	if(t_uop2.is_mem & !t_uop2.ea_upd)
+	if((t_uop2.is_mem & !t_uop2.ea_upd) | t_uop2.is_bru)
 	  begin
 	     t_gpr_ffs2      = r_bank_sel ? w_ffs_mem_odd : w_ffs_mem_even;
 	     t_gpr_ffs2_full = r_bank_sel ? w_mem_odd_full : w_mem_even_full;

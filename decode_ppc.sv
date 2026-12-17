@@ -211,6 +211,7 @@ module decode_ppc(
    logic [1:0]			t_xsrc_v, t_xdst_v;   /* XER files read / written, [XCA] [XSO] */
    logic			t_rec;        /* record form: CR0 from the result */
    logic			t_int, t_mem, t_store, t_br, t_ser, t_call, t_ret;
+   logic			t_bru_ctr;   /* bc decrementing CTR, no link: the branch queue */
    logic [4:0]			t_cond;
    logic [13:0]			t_ppc;
    logic			t_crack;
@@ -253,6 +254,7 @@ module decode_ppc(
 	t_mem = 1'b0;
 	t_store = 1'b0;
 	t_br = 1'b0;
+	t_bru_ctr = 1'b0;
 	t_ser = 1'b0;
 	t_call = 1'b0;
 	t_ret = 1'b0;
@@ -398,6 +400,7 @@ module decode_ppc(
 			      t_srcA_v = 1'b1;
 			      t_dst = AR_CTR;
 			      t_dst_v = 1'b1;
+			      t_bru_ctr = !rc;
 			   end
 			 else if(rc)
 			   begin
@@ -1626,9 +1629,12 @@ module decode_ppc(
 	uop.is_br = t_br;
 	uop.is_call = t_call;
 	uop.is_ret = t_ret;
-	/* b and bc with no link, no CTR decrement: no GPR source or destination */
-	uop.is_bru = t_br && !t_dst_v && !t_srcA_v;
-	uop.is_int = t_int && !(t_br && !t_dst_v && !t_srcA_v);
+	/* b and bc with no link, no CTR decrement: no GPR source or destination.
+	 * bc decrementing CTR without a link (bdnz ...): CTR in srcA and dst, read
+	 * and written by the branch queue (its own PRF read port; the MEM bank's
+	 * write port when no load answers), so it takes no ALU slot */
+	uop.is_bru = t_br && ((!t_dst_v && !t_srcA_v) || t_bru_ctr);
+	uop.is_int = t_int && !(t_br && ((!t_dst_v && !t_srcA_v) || t_bru_ctr));
 	uop.is_mem = t_mem;
 	uop.is_store = t_store;
 	uop.ea_upd = t_ea_upd;

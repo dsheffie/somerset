@@ -227,13 +227,22 @@ module exec(clk,
     * loads plus SC/SCD/MFC1/DMFC1 set dst_valid=(rt!='d0)), which is the point --
     * it makes the invariant STRUCTURAL instead of resting on ~68 per-arm guards,
     * two of which were already found missing this month. */
-   /* the load response */
-   wire [`LG_PRF_ENTRIES-1:0] mem_rsp_dst_ptr = mem_rsp_dst_ptr_in;
-   wire mem_rsp_dst_valid = mem_rsp_dst_valid_in;
-   wire mem_rsp_fp_dst = mem_rsp_fp_dst_in;
+   /* the branch queue's CTR stage (bdnz ...: r_brc, below): it reads CTR on the
+    * PRF's 6th read port (w_brc_rd) and writes the decremented CTR on the MEM
+    * bank's write port in a cycle with no load response (t_brc_fire) */
+   logic r_brc_valid;
+   uop_t r_brc;
+   logic t_brc_fire;
+   logic [`M_WIDTH-1:0] w_brc_rd;
+   wire [31:0] w_brc_ctr = w_brc_rd[31:0] - 32'd1;
+   /* the load response, or the branch queue's CTR write */
+   wire [`LG_PRF_ENTRIES-1:0] mem_rsp_dst_ptr = mem_rsp_dst_valid_in ? mem_rsp_dst_ptr_in : r_brc.dst;
+   wire mem_rsp_dst_valid = mem_rsp_dst_valid_in | t_brc_fire;
+   wire mem_rsp_fp_dst = mem_rsp_dst_valid_in & mem_rsp_fp_dst_in;
    wire w_mem_rsp_int_valid = mem_rsp_dst_valid & ~mem_rsp_fp_dst &
 			      (mem_rsp_dst_ptr != 'd0);
-   wire [`M_WIDTH-1:0] w_mem_rsp_int_data = mem_rsp_load_data[`M_WIDTH-1:0];
+   wire [`M_WIDTH-1:0] w_mem_rsp_int_data = mem_rsp_dst_valid_in ? mem_rsp_load_data[`M_WIDTH-1:0] :
+					    `M_WIDTH'(w_brc_ctr);
    
 
 
@@ -2619,8 +2628,15 @@ module exec(clk,
 		       (r_br_uq_head_ptr[`LG_BR_UQ_ENTRIES-1:0] == r_br_uq_tail_ptr[`LG_BR_UQ_ENTRIES-1:0]);
 	br_uq = r_br_uq[r_br_uq_head_ptr[`LG_BR_UQ_ENTRIES-1:0]];
 	t_push_br = (uq_push && uq_uop.is_bru) || (uq_push_two && uq_uop_two.is_bru);
-	t_pop_br_uq = !t_br_uq_empty && !t_flash_clear && !w_fp_cmpl_valid &&
-		      (!br_uq.flags_src_valid || !r_icc_inflight[br_uq.icc_src]);
+	/* a CTR branch (srcA_valid) also waits for its CTR, and pops into r_brc; the
+	 * queue holds while r_brc is busy */
+	t_pop_br_uq = !t_br_uq_empty && !t_flash_clear && !w_fp_cmpl_valid && !r_brc_valid &&
+		      (!br_uq.flags_src_valid || !r_icc_inflight[br_uq.icc_src]) &&
+		      (!br_uq.srcA_valid || !r_prf_inflight[br_uq.srcA]);
+	/* r_brc resolves (w_brc_rd holds its CTR) and completes when the MEM bank's
+	 * write port and ROB port 2 are free.  Not stopped by t_flash_clear: like a
+	 * popped FP op it must complete for the drain */
+	t_brc_fire = r_brc_valid && !mem_rsp_dst_valid_in && !w_fp_cmpl_valid;
 	if(t_push_br)
 	  begin
 	     n_br_uq_tail_ptr = r_br_uq_tail_ptr + 'd1;
@@ -2653,6 +2669,30 @@ module exec(clk,
 	  end
      end // always_ff@ (posedge clk)
 
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_brc_valid <= 1'b0;
+	  end
+	else if(t_pop_br_uq && br_uq.srcA_valid)
+	  begin
+	     r_brc_valid <= 1'b1;
+	  end
+	else if(t_brc_fire)
+	  begin
+	     r_brc_valid <= 1'b0;
+	  end
+     end // always_ff@ (posedge clk)
+
+   always_ff@(posedge clk)
+     begin
+	if(t_pop_br_uq && br_uq.srcA_valid)
+	  begin
+	     r_brc <= br_uq;
+	  end
+     end // always_ff@ (posedge clk)
+
    /* ops sitting in the queue, for the core's fault-drain flash clear (t_clr_mask) */
    always_ff@(posedge clk)
      begin
@@ -2681,6 +2721,15 @@ module exec(clk,
    wire [31:0] w_br_imm = {br_uq.jmp_imm[15:0], br_uq.imm};
    wire [31:0] w_br_pc4 = br_uq.pc[31:0] + 32'd4;
    wire [31:0] w_br_target = (br_uq.ppc[`PPC_AA] ? 32'd0 : br_uq.pc[31:0]) + w_br_imm;
+   /* a CTR branch in r_brc: as the ALU's P_BC (w_p_ctr_ok, w_p_cr_ok) */
+   wire [3:0]  w_brc_icc = r_icc_prf[r_brc.icc_src];
+   wire        w_brc_cr_ok = r_brc.cond[3] | (w_brc_icc[2'd3 - r_brc.ppc[`PPC_BI]] == r_brc.cond[2]);
+   wire        w_brc_ctr_ok = r_brc.cond[1] | ((w_brc_ctr != 32'd0) ^ r_brc.cond[0]);
+   wire        w_brc_take = w_brc_ctr_ok & w_brc_cr_ok;
+   wire [31:0] w_brc_imm = {r_brc.jmp_imm[15:0], r_brc.imm};
+   wire [31:0] w_brc_pc4 = r_brc.pc[31:0] + 32'd4;
+   wire [31:0] w_brc_target = (r_brc.ppc[`PPC_AA] ? 32'd0 : r_brc.pc[31:0]) + w_brc_imm;
+   wire        w_br_cmpl = t_pop_br_uq && !br_uq.srcA_valid;
 
    // ---- FP completion, else the branch queue -> ROB port 2 ----
    always_ff@(posedge clk)
@@ -2696,12 +2745,23 @@ module exec(clk,
 	      * r_rob_inflight bit -- otherwise the drain's r_rob_inflight==0 exit never fires
 	      * and the machine deadlocks.  Matches mipscore (FP complete has no ds_done gate).
 	      * The branch queue does not pop during a drain (t_flash_clear). */
-	     complete_valid_2 <= w_fp_cmpl_valid || t_pop_br_uq;
+	     complete_valid_2 <= w_fp_cmpl_valid || w_br_cmpl || t_brc_fire;
 	  end
      end // always_ff@ (posedge clk)
    always_ff@(posedge clk)
      begin
-	if(t_pop_br_uq)
+	if(t_brc_fire)
+	  begin
+	     complete_bundle_2.rob_ptr <= r_brc.rob_ptr;
+	     complete_bundle_2.complete <= 1'b1;
+	     complete_bundle_2.faulted <= (r_brc.br_pred != w_brc_take);
+	     complete_bundle_2.restart_pc <= `M_WIDTH'(w_brc_take ? w_brc_target : w_brc_pc4);
+	     complete_bundle_2.take_br <= w_brc_take;
+	     complete_bundle_2.br_unit <= 1'b1;
+	     complete_bundle_2.fp_flags <= '0;
+	     complete_bundle_2.data <= 64'(w_brc_ctr);   /* the new CTR (the retire check) */
+	  end
+	else if(w_br_cmpl)
 	  begin
 	     complete_bundle_2.rob_ptr <= br_uq.rob_ptr;
 	     complete_bundle_2.complete <= 1'b1;
@@ -4272,6 +4332,7 @@ module exec(clk,
 `else
 	   .rdptr4('d0),
 `endif
+	   .rdptr5(r_brc_valid ? r_brc.srcA : br_uq.srcA),
 	   .wrptr0(t_iwb_dst),
 	   .wrptr1(mem_rsp_dst_ptr),
 	   .wen0(t_iwb),
@@ -4282,7 +4343,8 @@ module exec(clk,
 	   .rd1(w_srcB),
 	   .rd2(w_mem_srcA),
 	   .rd3(w_mem_srcB),
-	   .rd4(w_mem_srcC)
+	   .rd4(w_mem_srcC),
+	   .rd5(w_brc_rd)
 	   );
 
    
