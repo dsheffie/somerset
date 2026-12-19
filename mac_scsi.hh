@@ -291,7 +291,7 @@ public:
   uint8_t read(uint8_t reg);
   void write(uint8_t reg, uint8_t v);
   std::function<void(uint8_t)> drq_cb;
-  mac_dbdma_t *channel = nullptr;
+  mac_dma_chan_t *channel = nullptr;
   /* debug: hold a rising interrupt this long (ns), as a slow bus would (the
    * NeXTSTEP ESP deadlock came from an interrupt a few us late) */
   uint64_t irq_delay_ns = 0;

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <set>
 #include "mac_board.hh"
+#include "dbdma_rtl.hh"
 #include "mac_scsi.hh"
 #include "mac_swim3.hh"
 #include "mac_mace.hh"
@@ -94,7 +95,7 @@ mac_board_t::mac_board_t(state_t *s) : s(s) {
   enet_rx_dma = new mac_dbdma_t(this, 1u << 0x03);
   enet_rx_dma->dev = mace;
   curio->drq_cb = [this](uint8_t drq) {
-    curio_dma->set_stat(static_cast<uint8_t>((drq & 1) << 5));
+    curio->channel->set_stat(static_cast<uint8_t>((drq & 1) << 5));
   };
   /* main.cpp: the host event poll, every 11ms from time zero */
   add_timer(event_timer, 11000000ull, 11000000ull, [this]() {
@@ -109,6 +110,7 @@ mac_board_t::~mac_board_t() {
     delete[] ctl_vram;
   }
   delete curio_dma;
+  delete curio_rtl;
   delete mesh_dma;
   delete enet_tx_dma;
   delete enet_rx_dma;
@@ -734,7 +736,7 @@ uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
       return snd_out_dma->reg_read(off & 0xff, size);
     }
     if(ch == 0) {
-      return curio_dma->reg_read(off & 0xff, size);
+      return curio_rtl ? curio_rtl->reg_read(off & 0xff, size) : curio_dma->reg_read(off & 0xff, size);
     }
     if(ch == 1) {
       return floppy_dma->reg_read(off & 0xff, size);
@@ -830,7 +832,12 @@ void mac_board_t::gc_st(uint32_t off, uint32_t size, uint64_t v) {
       return;
     }
     if(ch == 0) {
-      curio_dma->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
+      if(curio_rtl) {
+	curio_rtl->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
+      }
+      else {
+	curio_dma->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
+      }
       return;
     }
     if(ch == 1) {
@@ -1281,4 +1288,10 @@ uint32_t mac_board_t::gc_mask_dbg() const {
 
 uint32_t mac_board_t::gc_events_dbg() const {
   return gc_int_events;
+}
+
+bool mac_board_t::curio_dma_rtl(const dbdma_hw_t &hw) {
+  curio_rtl = new dbdma_rtl_t(this, curio, 1u << 0x00, hw);
+  curio->channel = curio_rtl;
+  return curio_rtl->handoff(curio_dma->regs());
 }

@@ -173,10 +173,34 @@ struct mac_pci_dev_t {
   void cfg_write(uint32_t reg, uint32_t v);
 };
 
+/* what a device holds as its DBDMA channel: the reference engine
+ * (mac_dbdma_t) or the ARM side of the RTL one, dbdma_rtl_t
+ * (dbdma_rtl.hh).  set_stat: the device status bits [7:0] (Curio DREQ =
+ * bit 5); dma_is_ready: the channel wants data; xfer_retry: data appeared */
+class mac_dma_chan_t {
+public:
+  virtual ~mac_dma_chan_t() {}
+  virtual void set_stat(uint8_t v) = 0;
+  virtual bool dma_is_ready() const = 0;
+  virtual void xfer_retry() = 0;
+};
+
+struct dbdma_hw_t;
+class dbdma_rtl_t;
+
+/* a channel register (little-endian) as the CPU's access of size bytes sees it */
+static inline uint32_t dbdma_reg_lanes(uint32_t r, uint32_t off, uint32_t size) {
+  if((off & 3) or size != 4) {
+    const uint32_t v = r >> ((off & 3) * 8);
+    return (size == 2) ? __builtin_bswap16(static_cast<uint16_t>(v)) : (size == 1) ? (v & 0xffu) : __builtin_bswap32(v);
+  }
+  return __builtin_bswap32(r);
+}
+
 /* a DBDMA channel (DingusPPC's DMAChannel, ported as is): the registers, the
  * command interpreter.  No device on the other end yet: an OUTPUT command's
  * data waits for pull() (the sound drain), an INPUT's for nothing */
-class mac_dbdma_t {
+class mac_dbdma_t : public mac_dma_chan_t {
 public:
   mac_dbdma_t(mac_board_t *b, uint32_t irq_bit) : board(b), irq_bit(irq_bit) {}
   std::function<void()> start_cb, stop_cb;
@@ -189,12 +213,20 @@ public:
   bool pull(uint32_t len);
   /* the device on the other end (DingusPPC's DmaDevice), if any */
   mac_dma_dev_t *dev = nullptr;
-  bool dma_is_ready() const {
+  bool dma_is_ready() const override {
     return is_active() and xfer_dir != 0 and cur_cmd < 6;
   }
-  void xfer_retry();
-  void set_stat(uint8_t v) {
+  void xfer_retry() override;
+  void set_stat(uint8_t v) override {
     ch_stat = static_cast<uint16_t>((ch_stat & 0xff00u) | v);
+  }
+  /* the registers, for the testbench's --ff (dbdma_rtl_t::handoff) */
+  struct regs_t {
+    uint16_t stat;
+    uint32_t cmd_ptr, int_select, branch_select, wait_select;
+  };
+  regs_t regs() const {
+    return {ch_stat, cmd_ptr, int_select, branch_select, wait_select};
   }
 
 private:
@@ -286,6 +318,11 @@ public:
     cuda->mouse_rel = rel;
   }
   void scsi_irq_delay(uint64_t ns);
+  /* Curio's DBDMA channel is RTL (kansas dbdma_engine.sv), run through hw: the
+   * caller steps curio_rtl between window records (dbdma_rtl.hh).  false: the
+   * channel is active (it changes hands only when idle) */
+  bool curio_dma_rtl(const dbdma_hw_t &hw);
+  dbdma_rtl_t *curio_rtl = nullptr;
   uint32_t gc_mask_dbg() const;
   uint32_t gc_events_dbg() const;
   uint32_t dbg_post_ack = 0;   /* SCSI_DBG: print this many device loads after a 53C94 ack */

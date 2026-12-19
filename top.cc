@@ -6,6 +6,7 @@
 #ifdef KANSAS_SOC
 #include "mac_board.hh"
 #include "win_service.h"
+#include "dbdma_rtl.hh"
 #include "sysboard.hh"
 #endif
 #include <cstring>
@@ -137,7 +138,7 @@ static const uint32_t ROM_PA = 0xffc00000u;     /* where the board loads the ROM
 static const uint32_t RAM_SIZE = 0x10000000u;   /* machine.vh PPC_RAM_TOP: DDR 0 up */
 /* --sys: the minimal board instead of the Mac (Linux, sysboard.hh) */
 static sysboard_t *g_sysb = nullptr;
-static const uint32_t STG_SIZE = 4u << 20;
+static const uint32_t STG_SIZE = 16u << 20;
 static uint8_t *g_stg = nullptr;
 static win_svc_t g_win;
 static int g_l1_st = 0;   /* lane 1: 0 idle, 1 answer, 2 wait for valid to drop */
@@ -224,8 +225,40 @@ static void snoop_sample() {
   }
 }
 
+/* Curio's DBDMA channel in RTL (dbdma_engine.sv, dbdma_rtl.hh): like a queued
+ * DMA line above, while it is busy no window record is served and the
+ * interrupt is held, and the window's held load is NACKed for its snoops */
+static dbdma_rtl_t *g_dma_rtl = nullptr;
+static bool dma_rtl_busy() {
+  return g_dma_rtl and g_dma_rtl->busy();
+}
+static dbdma_hw_t dma_rtl_hw() {
+  dbdma_hw_t hw;
+  hw.cmd = [](uint32_t data, uint32_t cmd) {
+    g_tb->dma_cmd_data = data;
+    g_tb->dma_cmd = cmd;
+  };
+  hw.stat = [](int i) -> uint32_t {
+    switch(i)
+      {
+      case 0: return g_tb->dma_stat0;
+      case 1: return g_tb->dma_stat1;
+      case 2: return g_tb->dma_stat2;
+      case 3: return g_tb->dma_stat3;
+      case 4: return g_tb->dma_stat4;
+      default: return g_tb->dma_stat5;
+      }
+  };
+  hw.in = g_stg + DMA_STG_IN;
+  hw.out = g_stg + DMA_STG_OUT;
+  return hw;
+}
+
 /* lane 0: the byte at a DDR offset */
 static uint8_t *ddr_byte(uint32_t a) {
+  if((a - WIN_STG_PA) < STG_SIZE) {
+    return g_stg + (a - WIN_STG_PA);
+  }
   if(a < RAM_SIZE) {
     return s->mem.mem + a;
   }
@@ -663,6 +696,7 @@ int main(int argc, char **argv) {
   std::string mac_rom, cdr, hd, input, fbdump, nvram;
   uint64_t ff_icnt = 0;
   uint32_t nack_every = 0;
+  bool dma_model = false;
   uint32_t snoop_every = 0, snoop_line = 0x820;
   uint64_t max_cycle = 1UL << 34, max_icnt = 1UL << 40, mem_lat = 2, heartbeat = 1UL << 36;
   try {
@@ -692,6 +726,7 @@ int main(int argc, char **argv) {
       ("snoop-every", po::value<uint32_t>(&snoop_every), "debug: snoop (WBINV) --snoop-line every N cycles, as kansas_arm's mouse steering does")
       ("snoop-line", po::value<uint32_t>(&snoop_line), "debug: the line --snoop-every snoops (default 0x820, the Mac's RawMouse)")
       ("nack-every", po::value<uint32_t>(&nack_every), "debug: NACK every Nth held window load (the L2 re-issues it), as a DMA's snoop does")
+      ("dma-model", po::bool_switch(&dma_model), "--mac: Curio's DBDMA channel is the board model's (mac_dbdma.cc), not the RTL's")
       ("ff", po::value<uint64_t>(&ff_icnt), "run this many instructions on the ISS first, then resume the RTL from there (--mac, or -s with a kernel)")
 #endif
       ("vcd", po::value<std::string>(&vcd), "debug: dump a VCD window to this file (needs a --trace model: make VFLAGS_EXTRA=--trace)")
@@ -964,6 +999,8 @@ int main(int argc, char **argv) {
   tb->snoop_req_addr = 0;
   tb->dma_inval_req = 0;
   tb->dma_inval_addr = 0;
+  tb->dma_cmd_data = 0;
+  tb->dma_cmd = 0;
 #else
   tb->mem_rsp_bad = 0;
 #endif
@@ -983,6 +1020,19 @@ int main(int argc, char **argv) {
     ++globals::cycle;
     clock_tb(tb.get());
   }
+#ifdef KANSAS_SOC
+  if(s->mac and not dma_model) {
+    if(not s->mac->curio_dma_rtl(dma_rtl_hw())) {
+      std::cerr << "Curio's DBDMA channel is active at the --ff point: choose another, or --dma-model\n";
+      return -1;
+    }
+    g_dma_rtl = s->mac->curio_rtl;
+    while(g_dma_rtl->busy()) {   /* the ISS's channel registers, after --ff */
+      g_dma_rtl->step();
+      clock_tb(tb.get());
+    }
+  }
+#endif
   for(int k = 0; k < 2; k++) {
     tb->resume = 1;
     tb->resume_pc = start_pc;
@@ -1044,7 +1094,7 @@ int main(int argc, char **argv) {
 #ifdef KANSAS_SOC
       /* the board's time is the instructions retired (16 ns each) */
       s->icnt = g_ff_base + insns_retired;
-      if(s->mac) {
+      if(s->mac and not dma_rtl_busy()) {
 	s->mac->after_insn(true, false);
 	if(s->icnt >= s->mac->input_wake) {
 	  s->mac->input_step();
@@ -1351,7 +1401,7 @@ int main(int argc, char **argv) {
 #ifdef KANSAS_SOC
     /* what the ARM tells the SoC: Grand Central's interrupt output, and
      * Control's frame buffer */
-    tb->ext_irq = s->ext_int and g_dma_lines.empty();
+    tb->ext_irq = s->ext_int and g_dma_lines.empty() and not dma_rtl_busy();
     tb->vram_base = s->mac ? s->mac->soc_vram_base() : 0;
     tb->vram_wide = s->mac ? s->mac->soc_vram_wide() : 0;
     /* negedge: lane 0, 16-byte lines of DDR; a VRAM load is uncached (the
@@ -1386,8 +1436,21 @@ int main(int argc, char **argv) {
 	g_dev_ld.push_back(rec);
       }
       tb->mem_rsp_valid = 1;
+      tb->eval();
+      if(tb->mem_req_dma and (tb->mem_req_opcode == 7) and enable_checker and (la < RAM_SIZE)) {
+	/* the DBDMA engine's store to guest memory: the checker's copy */
+	for(uint32_t b = 0; b < 16; b++) {
+	  if((m >> b) & 1) {
+	    ss->mem.set<uint8_t>(la + b, st[b]);
+	  }
+	}
+      }
     }
     lane1_step();
+    if(dma_rtl_busy()) {
+      g_dma_rtl->step();
+      last_retire = 0;
+    }
     /* the ARM (kansas_arm's snoop_line): while a snoop waits, the window's held
      * load is NACKed so the L2 can take it; --nack-every NACKs some anyway */
     {
@@ -1402,7 +1465,7 @@ int main(int argc, char **argv) {
 	  }
 	}
       }
-      if(g_snoop_req) {
+      if(g_snoop_req or dma_rtl_busy()) {
 	win_nack_held(&g_win, held);
       }
     }
@@ -1412,7 +1475,7 @@ int main(int argc, char **argv) {
       g_dma_lines.push_back(d);
     }
     /* the ARM: drain the capture ring into the board, once DMA has landed */
-    while(g_dma_lines.empty() and win_service_one(&g_win)) {
+    while(g_dma_lines.empty() and not dma_rtl_busy() and win_service_one(&g_win)) {
       last_retire = 0;
     }
     snoop_drive();
@@ -1555,6 +1618,13 @@ int main(int argc, char **argv) {
 	    << g_dma_lines.size() << " still queued)\n";
   if(s->mac) {
     s->mac->report();
+#ifdef KANSAS_SOC
+    if(g_dma_rtl) {
+      fprintf(stderr, "DBDMA engine: %llu commands, %llu bytes in, %llu out, %llu register quads\n",
+	      static_cast<unsigned long long>(g_dma_rtl->n_cmds), static_cast<unsigned long long>(g_dma_rtl->n_in),
+	      static_cast<unsigned long long>(g_dma_rtl->n_out), static_cast<unsigned long long>(g_dma_rtl->n_quads));
+    }
+#endif
     s->mac->nvram_save();
   }
   if(s->mac and not fbdump.empty()) {

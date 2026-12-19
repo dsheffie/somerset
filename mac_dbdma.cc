@@ -284,11 +284,7 @@ uint32_t mac_dbdma_t::reg_read(uint32_t off, uint32_t size) {
       fprintf(stderr, "MAC: DBDMA read of register %02x\n", off);
       break;
     }
-  if((off & 3) or size != 4) {
-    const uint32_t v = r >> ((off & 3) * 8);
-    return (size == 2) ? __builtin_bswap16(static_cast<uint16_t>(v)) : (size == 1) ? (v & 0xffu) : __builtin_bswap32(v);
-  }
-  return __builtin_bswap32(r);
+  return dbdma_reg_lanes(r, off, size);
 }
 
 void mac_dbdma_t::reg_write(uint32_t off, uint32_t size, uint32_t v) {
