@@ -5,6 +5,7 @@
  * way, the trace diff depends on the order of every timer and line change. */
 #include <cstdlib>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include "mac_scsi.hh"
 
@@ -529,11 +530,37 @@ bool scsi_disk_t::insert_image(const std::string &path) {
   return true;
 }
 
+/* The image is read and written in the emulator's main loop, so host storage
+ * that blocks stops every device while the guest's clock runs on (on the FPGA),
+ * and the guest blames the SCSI bus: a full SD card cost days as a "SCSI
+ * timeout".  Say so loudly, and never drop a failed transfer silently. */
+static void check_image_io(const char *op, int id, uint64_t fpos, size_t want, size_t got,
+			   std::chrono::steady_clock::time_point start) {
+  static const int64_t SLOW_IO_MS = 250;
+  static uint64_t n_slow = 0;
+  static int64_t worst_ms = 0;
+  const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::now() - start).count();
+  if(ms >= SLOW_IO_MS) {
+    n_slow++;
+    worst_ms = std::max(worst_ms, ms);
+    fprintf(stderr, "\n*** SLOW HOST I/O: SCSI id %d %s of %zu bytes at 0x%llx took %lld ms;"
+	    " all devices were stopped (%llu so far, worst %lld ms) ***\n",
+	    id, op, want, static_cast<unsigned long long>(fpos), static_cast<long long>(ms),
+	    static_cast<unsigned long long>(n_slow), static_cast<long long>(worst_ms));
+  }
+  if(got != want) {
+    fprintf(stderr, "\n*** HOST I/O FAILED: SCSI id %d %s at 0x%llx moved %zu of %zu bytes ***\n",
+	    id, op, static_cast<unsigned long long>(fpos), got, want);
+  }
+}
+
 void scsi_disk_t::fill_cache(int nblocks) {
   const uint32_t read_size = nblocks * BLOCK_SIZE;
-  fseek(img, static_cast<long>(cur_fpos), SEEK_SET);
-  const size_t n = fread(cache, 1, read_size, img);
-  (void)n;
+  const auto start = std::chrono::steady_clock::now();
+  const bool ok = fseek(img, static_cast<long>(cur_fpos), SEEK_SET) == 0;
+  const size_t n = ok ? fread(cache, 1, read_size, img) : 0;
+  check_image_io("read", scsi_id, cur_fpos, read_size, n, start);
   cur_fpos += read_size;
 }
 
@@ -606,9 +633,10 @@ int scsi_disk_t::write_more() {
 
 void scsi_disk_t::write_cache() {
   if(write_size) {
-    fseek(img, static_cast<long>(cur_fpos), SEEK_SET);
-    const size_t n = fwrite(cache, 1, write_size, img);
-    (void)n;
+    const auto start = std::chrono::steady_clock::now();
+    const bool ok = fseek(img, static_cast<long>(cur_fpos), SEEK_SET) == 0;
+    const size_t n = ok ? fwrite(cache, 1, write_size, img) : 0;
+    check_image_io("write", scsi_id, cur_fpos, write_size, n, start);
     cur_fpos += write_size;
     write_size = 0;
   }
