@@ -4,6 +4,7 @@
  * cmd_key (command << 4 | key), address, cmd_arg, res_count, xfer_stat. */
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <vector>
 #include "mac_board.hh"
 #include "mac_scsi.hh"
@@ -390,9 +391,10 @@ void mac_dbdma_t::xfer_from_device() {
   /* only what the device delivered goes back (DingusPPC copies the whole
    * buffer out and back: the same bytes, but under the RTL testbench the
    * untouched ones would land over the CPU's newer data) */
-  std::vector<uint8_t> buf(queue_len);
+  const uint32_t n = std::min(queue_len, static_cast<uint32_t>(dev->dma_max()));
+  std::vector<uint8_t> buf(n);
   const uint32_t addr = queue_addr;
-  const int got = dev->xfer_from(buf.data(), static_cast<int>(queue_len));
+  const int got = dev->xfer_from(buf.data(), static_cast<int>(n));
   for(uint32_t i = 0; i < static_cast<uint32_t>(got > 0 ? got : 0); i++) {
     board->dma_wr8(addr + i, buf[i]);
   }
@@ -409,7 +411,7 @@ void mac_dbdma_t::xfer_from_device() {
   if(not queue_len) {
     finish_cmd();
   }
-  else if(got) {
+  else if(got and dev->dma_max() > 0xffff) {   /* (a FIFO gives what it has) */
     fprintf(stderr, "MAC: DBDMA got unexpected amount of data in xfer_from_device\n");
   }
   interpret_until_blocked();
@@ -423,11 +425,12 @@ void mac_dbdma_t::xfer_to_device() {
   if(snoop_wait(queue_addr, queue_len)) {
     return;
   }
-  std::vector<uint8_t> buf(queue_len);
-  for(uint32_t i = 0; i < queue_len; i++) {
+  const uint32_t n = std::min(queue_len, static_cast<uint32_t>(dev->dma_max()));
+  std::vector<uint8_t> buf(n);
+  for(uint32_t i = 0; i < n; i++) {
     buf[i] = board->dma_rd8(queue_addr + i);
   }
-  const int got = dev->xfer_to(buf.data(), static_cast<int>(queue_len));
+  const int got = dev->xfer_to(buf.data(), static_cast<int>(n));
   queue_addr += got;
   res_count = static_cast<uint16_t>(res_count - got);
   queue_len -= got;

@@ -12,7 +12,7 @@ class mac_board_t;
 class mac_dma_dev_t;
 class scsi_bus_t;
 class scsi_disk_t;
-class sc53c94_t;
+class scsi_chip_t;
 class mesh_t;
 class mac_swim3_t;
 class mac_escc_t;
@@ -318,6 +318,9 @@ public:
     cuda->mouse_rel = rel;
   }
   void scsi_irq_delay(uint64_t ns);
+  /* Curio's 53C94 is the state machine (mac_53c94.hh); before the guest runs */
+  void scsi_fsm();
+  bool scsi_log_open(const std::string &path);
   /* Curio's DBDMA channel is RTL (kansas dbdma_engine.sv), run through hw: the
    * caller steps curio_rtl between window records (dbdma_rtl.hh).  false: the
    * channel is active (it changes hands only when idle) */
@@ -530,7 +533,7 @@ private:
   /* SCSI: Curio's 53C94 on the external bus (DMA channel 0), MESH on the
    * empty internal one (channel 10) */
   scsi_bus_t *scsi_curio_bus, *scsi_mesh_bus;
-  sc53c94_t *curio;
+  scsi_chip_t *curio;
   mesh_t *mesh;
   mac_dbdma_t *curio_dma, *mesh_dma;
   scsi_disk_t *cdrom = nullptr;

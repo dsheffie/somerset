@@ -62,6 +62,10 @@ public:
     (void)buf;
     return len;
   }
+  /* the most it moves at a time: the channel offers no more */
+  virtual int dma_max() const {
+    return 1 << 24;
+  }
 };
 
 /* ScsiPhysDevice (and ScsiPhysInterface) */
@@ -79,6 +83,13 @@ public:
   virtual bool allow_phase_change();
   virtual bool has_data() {
     return data_size != 0;
+  }
+  /* bytes it gives (DATA IN) or takes (DATA OUT) before it needs its image */
+  int gives() const {
+    return data_size;
+  }
+  int wants() const {
+    return incoming_size - data_size;
   }
   virtual int xfer_data();
   virtual int send_data(uint8_t *dst, int count);
@@ -151,6 +162,9 @@ public:
   bool pull_data(int id, uint8_t *dst, int size);
   bool push_data(int id, const uint8_t *src, int size);
   int target_xfer_data();
+  scsi_phys_dev_t *target() {
+    return devices[target_id];
+  }
   void target_next_step();
   /* the last TRACE_N bus events, always on: read with gdb (p bus->trace_buf,
    * trace_pos) when a disk wedges.  kind: 'P' phase (a = new phase),
@@ -178,6 +192,15 @@ public:
     for(uint32_t i = trace_pos > TRACE_N ? trace_pos - TRACE_N : 0; i < trace_pos; i++) {
       const trace_t &e = trace_buf[i % TRACE_N];
       fprintf(stderr, "MAC: SCSI trace %u %c id %d a %02x b %02x\n", e.seq, e.kind, e.id, e.a, e.b);
+    }
+  }
+  /* --scsi-log: what the driver and the chip did, one line each, the guest
+   * time (ns) first.  R / W register value, I interrupt level, Q DREQ level,
+   * D / U bytes by DMA to / from memory, X id CDB, C DBDMA register value */
+  FILE *log = nullptr;
+  void log_ev(uint64_t t, char kind, uint32_t a, uint32_t b) {
+    if(log) {
+      fprintf(log, "%llu %c %x %x\n", static_cast<unsigned long long>(t), kind, a, b);
     }
   }
   void trace(char kind, int id, uint8_t a, uint8_t b) {
@@ -283,18 +306,26 @@ private:
   }
 };
 
-/* Sc53C94: Curio's SCSI cell.  irq: Grand Central's SCSI_CURIO input;
- * drq_cb: the DMA request into its channel's status */
-class sc53c94_t : public scsi_phys_dev_t, public mac_dma_dev_t {
+/* what the board holds as Curio's SCSI cell: sc53c94_t or ncr53c94_t
+ * (mac_53c94.hh).  drq_cb: the DMA request into its channel's status */
+class scsi_chip_t : public scsi_phys_dev_t, public mac_dma_dev_t {
 public:
-  sc53c94_t(mac_board_t *b, scsi_bus_t *bus_obj, uint32_t irq_bit);
-  uint8_t read(uint8_t reg);
-  void write(uint8_t reg, uint8_t v);
+  scsi_chip_t(mac_board_t *b, int id) : scsi_phys_dev_t(b, id) {}
+  virtual uint8_t read(uint8_t reg) = 0;
+  virtual void write(uint8_t reg, uint8_t v) = 0;
   std::function<void(uint8_t)> drq_cb;
   mac_dma_chan_t *channel = nullptr;
   /* debug: hold a rising interrupt this long (ns), as a slow bus would (the
-   * NeXTSTEP ESP deadlock came from an interrupt a few us late) */
+   * NeXTSTEP ESP deadlock came from an interrupt a few us late); sc53c94_t only */
   uint64_t irq_delay_ns = 0;
+};
+
+/* Sc53C94: Curio's SCSI cell.  irq: Grand Central's SCSI_CURIO input */
+class sc53c94_t : public scsi_chip_t {
+public:
+  sc53c94_t(mac_board_t *b, scsi_bus_t *bus_obj, uint32_t irq_bit);
+  uint8_t read(uint8_t reg) override;
+  void write(uint8_t reg, uint8_t v) override;
   void notify(int notif, int param) override;
   bool has_data() override {
     return data_fifo_pos != 0;

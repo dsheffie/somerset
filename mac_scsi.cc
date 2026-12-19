@@ -653,6 +653,13 @@ bool scsi_disk_t::write_more_data(int *dsize, uint8_t **dptr) {
 
 /* ScsiCdrom::process_command */
 void scsi_disk_t::process_command() {
+  if(bus->log) {
+    fprintf(bus->log, "%llu X %d", static_cast<unsigned long long>(board->now()), scsi_id);
+    for(int i = 0; i < 10; i++) {
+      fprintf(bus->log, " %02x", cmd_buf[i]);
+    }
+    fprintf(bus->log, "\n");
+  }
   if(g_scsi_dbg) {
     fprintf(stderr, "SCSI: id %d cmd", scsi_id);
     for(int i = 0; i < 10; i++) {
@@ -1463,7 +1470,7 @@ enum {
 };
 
 sc53c94_t::sc53c94_t(mac_board_t *b, scsi_bus_t *bus_obj, uint32_t irq_bit)
-  : scsi_phys_dev_t(b, 7), irq_bit(irq_bit) {
+  : scsi_chip_t(b, 7), irq_bit(irq_bit) {
   reset_device();
   bus_obj->register_device(7, this);
 }
@@ -1551,10 +1558,12 @@ uint8_t sc53c94_t::read(uint8_t reg) {
       fprintf(stderr, "MAC: 53C94 read of register %d\n", reg);
       break;
     }
+  bus->log_ev(board->now(), 'R', reg, value);
   return value;
 }
 
 void sc53c94_t::write(uint8_t reg, uint8_t v) {
+  bus->log_ev(board->now(), 'W', reg, v);
   switch(reg)
     {
     case 0: set_xfer_count = (set_xfer_count & ~0xffu) | v; break;
@@ -2114,6 +2123,7 @@ void sc53c94_t::set_irq_line(uint8_t new_irq) {
   if(new_irq != irq) {
     irq = new_irq;
     bus->trace('I', my_bus_id, new_irq, int_status);
+    bus->log_ev(board->now(), 'I', new_irq, int_status);
     status53 = static_cast<uint8_t>((status53 & ~STAT_INT) | (new_irq << 7));
     if(g_scsi_dbg) {
       fprintf(stderr, "SCSI: %llu 53C94 irq %d\n", static_cast<unsigned long long>(board->now()), new_irq);
@@ -2233,6 +2243,7 @@ int sc53c94_t::xfer_from(uint8_t *buf, int len) {
     if(not xfer_count) {
       status53 |= STAT_TC;
       cur_state = SQ_XFER_END;
+      bus->log_ev(board->now(), 'D', bytes_moved, 0);
       sequencer();
       return bytes_moved;
     }
@@ -2246,6 +2257,7 @@ int sc53c94_t::xfer_from(uint8_t *buf, int len) {
       sequencer();
     }
   }
+  bus->log_ev(board->now(), 'D', bytes_moved, xfer_count);
   return bytes_moved;
 }
 
@@ -2281,6 +2293,7 @@ int sc53c94_t::xfer_to(uint8_t *buf, int len) {
       sequencer();
     }
   }
+  bus->log_ev(board->now(), 'U', bytes_moved, xfer_count);
   return bytes_moved;
 }
 

@@ -35,7 +35,8 @@ int main(int argc, char *argv[]) {
   int gdb_port = 0;
   uint64_t stop_rec = ~0ULL, n_rec = 0;
   uint64_t scsi_irq_delay_ns = 0;
-  bool user = false, sys = false, trace = false, dump = false, mouse_rel = false;
+  std::string scsi_log;
+  bool user = false, sys = false, trace = false, dump = false, mouse_rel = false, scsi_fsm = false;
   std::vector<std::string> args;
   try {
     po::options_description desc("Options");
@@ -51,6 +52,8 @@ int main(int argc, char *argv[]) {
       ("icnt-shift", po::value<uint32_t>(&icnt_shift), "--mac: one instruction takes 1 << N ns of guest time (default 4, as DingusPPC; 2 for Rhapsody's timebase calibration)")
       ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input (mac_board.cc input_step; may be a FIFO)")
       ("scsi-irq-delay-ns", po::value<uint64_t>(&scsi_irq_delay_ns), "--mac debug: hold each rising 53C94 interrupt this many ns")
+      ("scsi-fsm", po::bool_switch(&scsi_fsm), "--mac: Curio's 53C94 is the state machine model (mac_53c94.hh), the RTL's reference")
+      ("scsi-log", po::value<std::string>(&scsi_log), "--mac debug: write the 53C94's register accesses, interrupts, DMA and the CDBs to this file (mac_scsi.hh log_ev)")
       ("mouse-rel", po::bool_switch(&mouse_rel), "--input: move sends the pointer's motion as ADB moves, open loop (a guest without the Mac OS RawMouse global, e.g. Rhapsody)")
       ("gdb", po::value<int>(&gdb_port), "wait for gdb (target remote :PORT) on this localhost port before the first instruction")
       ("maxicnt,m", po::value<uint64_t>(&max_icnt), "max instructions to execute")
@@ -127,7 +130,18 @@ int main(int argc, char *argv[]) {
       return 1;
     }
     s->mac->host_mouse_rel(mouse_rel);
+    if(scsi_fsm) {
+      if(scsi_irq_delay_ns) {
+	std::cerr << "ISS: --scsi-irq-delay-ns needs the other 53C94 model\n";
+	return 1;
+      }
+      s->mac->scsi_fsm();
+    }
     s->mac->scsi_irq_delay(scsi_irq_delay_ns);
+    if(not scsi_log.empty() and not s->mac->scsi_log_open(scsi_log)) {
+      std::cerr << "ISS: cannot open " << scsi_log << "\n";
+      return 1;
+    }
     if(not input.empty() and not s->mac->input_open(input)) {
       std::cerr << "ISS: cannot open input script " << input << "\n";
       return 1;

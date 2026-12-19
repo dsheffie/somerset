@@ -8,6 +8,7 @@
 #include "mac_board.hh"
 #include "dbdma_rtl.hh"
 #include "mac_scsi.hh"
+#include "mac_53c94.hh"
 #include "mac_swim3.hh"
 #include "mac_mace.hh"
 #include "mac_escc.hh"
@@ -95,6 +96,7 @@ mac_board_t::mac_board_t(state_t *s) : s(s) {
   enet_rx_dma = new mac_dbdma_t(this, 1u << 0x03);
   enet_rx_dma->dev = mace;
   curio->drq_cb = [this](uint8_t drq) {
+    scsi_curio_bus->log_ev(now(), 'Q', drq & 1, 0);
     curio->channel->set_stat(static_cast<uint8_t>((drq & 1) << 5));
   };
   /* main.cpp: the host event poll, every 11ms from time zero */
@@ -122,6 +124,9 @@ mac_board_t::~mac_board_t() {
   delete mesh;
   delete cdrom;
   delete hd;
+  if(scsi_curio_bus->log) {
+    fclose(scsi_curio_bus->log);
+  }
   delete scsi_curio_bus;
   delete scsi_mesh_bus;
 }
@@ -832,6 +837,7 @@ void mac_board_t::gc_st(uint32_t off, uint32_t size, uint64_t v) {
       return;
     }
     if(ch == 0) {
+      scsi_curio_bus->log_ev(now(), 'C', off & 0xff, static_cast<uint32_t>(v));
       if(curio_rtl) {
 	curio_rtl->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
       }
@@ -1280,6 +1286,20 @@ void mac_board_t::input_step() {
 
 void mac_board_t::scsi_irq_delay(uint64_t ns) {
   curio->irq_delay_ns = ns;
+}
+
+void mac_board_t::scsi_fsm() {
+  ncr53c94_t *c = new ncr53c94_t(this, scsi_curio_bus, 1u << 0x0c);
+  c->drq_cb = curio->drq_cb;
+  c->channel = curio->channel;
+  curio_dma->dev = c;
+  delete curio;
+  curio = c;
+}
+
+bool mac_board_t::scsi_log_open(const std::string &path) {
+  scsi_curio_bus->log = fopen(path.c_str(), "w");
+  return scsi_curio_bus->log != nullptr;
 }
 
 uint32_t mac_board_t::gc_mask_dbg() const {
