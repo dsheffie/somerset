@@ -283,6 +283,7 @@ uint64_t mac_board_t::process_timers() {
   mac_timer_t *t = top();
   while(t != nullptr and t->timeout <= tnow) {
     cancel_timer(*t);   /* cb_active is false: sets exec_timer, cleared below */
+    const uint64_t due = t->timeout;
     if(t->interval) {
       uint64_t nt = t->timeout + t->interval;
       if(nt <= tnow) {
@@ -293,6 +294,7 @@ uint64_t mac_board_t::process_timers() {
       queue.push_back(t);
     }
     cb_active = true;
+    cb_time = due;
     t->cb();
     cb_active = false;
     t = top();
@@ -748,6 +750,9 @@ uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
     }
   }
   else {
+    if(off >= 0x20 and off <= 0x2c and (gc_int_levels & (1u << 0x0c))) {
+      dbg_gc_reads++;
+    }
     switch(off)
       {
       case 0x20: return bswap_sz(gc_int_events & gc_int_mask, size);
@@ -1039,6 +1044,19 @@ uint64_t mac_board_t::ld(uint32_t pa, uint32_t size) {
     return (hi << 32) | ld(pa + 4, 4);
   }
   n_acc[acc_region(pa)][0]++;
+  if((gc_int_levels & (1u << 0x0c)) or dbg_since_ack) {
+    dbg_ld_pa[dbg_ld_n++ & 3] = pa;
+  }
+  if(dbg_post_ack) {
+    const uint32_t keep = dbg_post_ack - 1;
+    dbg_post_ack = 0;
+    n_acc[acc_region(pa)][0]--;
+    dbg_ld_n--;
+    const uint64_t v = ld(pa, size);
+    fprintf(stderr, "SCSI:   post-ack load pa %08x size %u = %llx pc %08x lr %08x\n", pa, size, static_cast<unsigned long long>(v), static_cast<uint32_t>(s->pc), static_cast<uint32_t>(s->lr()));
+    dbg_post_ack = keep;
+    return v;
+  }
   if((ctl_regs_base and pa - ctl_regs_base < 0x1000u) or
      (ctl_vram_base and pa - ctl_vram_base < 0x4000000u) or
      (ctl_io_base and pa - ctl_io_base < 4u)) {
@@ -1191,6 +1209,10 @@ void mac_board_t::input_step() {
       int x = 0, y = 0;
       sscanf(arg, "%d %d", &x, &y);
       cuda->mouse_target(x, y);
+      if(cuda->mouse_rel) {
+	/* open loop: no RawMouse to wait on */
+	continue;
+      }
       input_moving = true;
       input_move_deadline = s->icnt + MOVE_LIMIT;
       input_wake = s->icnt + MOVE_POLL;
@@ -1247,4 +1269,16 @@ void mac_board_t::input_step() {
       fprintf(stderr, "INPUT: unknown command '%s'\n", cmd);
     }
   }
+}
+
+void mac_board_t::scsi_irq_delay(uint64_t ns) {
+  curio->irq_delay_ns = ns;
+}
+
+uint32_t mac_board_t::gc_mask_dbg() const {
+  return gc_int_mask;
+}
+
+uint32_t mac_board_t::gc_events_dbg() const {
+  return gc_int_events;
 }

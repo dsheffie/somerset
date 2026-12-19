@@ -285,6 +285,14 @@ public:
   void host_mouse_rel(bool rel) {
     cuda->mouse_rel = rel;
   }
+  void scsi_irq_delay(uint64_t ns);
+  uint32_t gc_mask_dbg() const;
+  uint32_t gc_events_dbg() const;
+  uint32_t dbg_post_ack = 0;   /* SCSI_DBG: print this many device loads after a 53C94 ack */
+  bool dbg_since_ack = false;
+  uint64_t dbg_ld_n = 0;
+  uint32_t dbg_ld_pa[4] = {0};
+  uint64_t dbg_gc_reads = 0;   /* SCSI_DBG: GC interrupt-register reads while the 53C94 interrupt is up */
   void host_button(bool down) {
     cuda->mouse_button(down);
   }
@@ -332,8 +340,14 @@ public:
   /* the timers */
   uint64_t now() const;
   void add_timer(mac_timer_t &t, uint64_t timeout, uint64_t interval, std::function<void()> cb);
+  /* a callback schedules from its own timer's due time, not from now(): on
+   * the board (wall-clock time, timers run between window records) now() can
+   * be well past the due time, and a chain of deferred steps (bus free ->
+   * arbitrate -> done) would advance one step per mac_tick instead of
+   * completing on schedule.  kansas_arm only (sched_from_due): the ISS keeps
+   * DingusPPC's now()-relative re-arm, so the lockstep trace diff holds */
   void add_oneshot(mac_timer_t &t, uint64_t delay, std::function<void()> cb) {
-    add_timer(t, now() + delay, 0, cb);
+    add_timer(t, ((cb_active and sched_from_due) ? cb_time : now()) + delay, 0, cb);
   }
   void cancel_timer(mac_timer_t &t);
 
@@ -348,6 +362,10 @@ private:
   /* the event scheduler */
   std::vector<mac_timer_t *> queue;
   bool cb_active = false;
+  uint64_t cb_time = 0;   /* the due time of the timer whose callback is running */
+public:
+  bool sched_from_due = false;
+private:
   bool exec_timer = false;
   uint64_t max_cycles = 0;
 public:

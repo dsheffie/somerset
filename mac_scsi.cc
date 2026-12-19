@@ -85,11 +85,13 @@ int scsi_bus_t::switch_phase(int id, int new_phase) {
     default: break;
     }
   cur_phase = new_phase;
+  trace('P', id, static_cast<uint8_t>(new_phase), static_cast<uint8_t>(old_phase));
   change_bus_phase(id);
   return old_phase;
 }
 
 bool scsi_bus_t::begin_arbitration(int id) {
+  trace('A', id, static_cast<uint8_t>(cur_phase), 0);
   if(cur_phase == PH_BUS_FREE) {
     data_lines |= 1 << id;
     cur_phase = PH_ARBITRATION;
@@ -130,6 +132,11 @@ bool scsi_bus_t::begin_selection(int init_id, int targ_id, bool atn) {
     assert_ctrl_line(init_id, SCSI_CTRL_ATN);
   }
   initiator_id = init_id;
+  /* a select is answered only by confirm_selection: a target left over
+   * from the last connection must not make end_selection succeed (a
+   * Rhapsody disk wedged in STATUS took a new select that never timed out) */
+  target_id = -1;
+  trace('S', init_id, static_cast<uint8_t>(targ_id), 0);
   cur_phase = PH_SELECTION;
   change_bus_phase(init_id);
   return true;
@@ -137,6 +144,7 @@ bool scsi_bus_t::begin_selection(int init_id, int targ_id, bool atn) {
 
 void scsi_bus_t::confirm_selection(int targ_id) {
   target_id = targ_id;
+  trace('C', targ_id, 0, 0);
   if(initiator_id >= 0) {
     devices[initiator_id]->notify(CONFIRM_SEL, targ_id);
   }
@@ -183,12 +191,28 @@ void scsi_bus_t::disconnect(int dev_id) {
   release_ctrl_lines(dev_id);
   if(not (ctrl_lines & SCSI_CTRL_BSY) and not (ctrl_lines & SCSI_CTRL_SEL)) {
     cur_phase = PH_BUS_FREE;
+    trace('D', dev_id, PH_BUS_FREE, 0);
     change_bus_phase(dev_id);
+  }
+  else {
+    trace('D', dev_id, static_cast<uint8_t>(cur_phase), 1);
   }
 }
 
 /* ---- ScsiPhysDevice ---- */
 void scsi_phys_dev_t::notify(int notif, int param) {
+  /* Not in DingusPPC: a SCSI bus reset takes every target off the bus and
+   * ends its command (SCSI-2 6.2.2; MAME's nscsi_full_device resets to IDLE).
+   * Without it a disk wedged in a data phase holds BSY forever and the
+   * driver's bus-reset recovery cannot free it (Rhapsody DR2, Kansas FPGA) */
+  if(notif == BUS_PHASE_CHANGE and param == PH_RESET) {
+    if(bus_settle_timer.active) {
+      board->cancel_timer(bus_settle_timer);
+    }
+    cur_phase = PH_BUS_FREE;
+    bus->release_ctrl_lines(scsi_id);
+    return;
+  }
   if(notif != BUS_PHASE_CHANGE or param != PH_SELECTION) {
     return;
   }
@@ -1434,6 +1458,32 @@ void sc53c94_t::reset_device() {
 
 uint8_t sc53c94_t::read(uint8_t reg) {
   uint8_t value = 0;
+  /* SCSI_DBG: how the host found a pending interrupt (status polls, other
+   * chip reads, Grand Central reads) and how long it took */
+  if(g_scsi_dbg and irq) {
+    if(reg == 4) {
+      if(dbg_polls++ == 0) {
+	dbg_first_poll = board->now();
+      }
+    }
+    else if(reg == 5) {
+      fprintf(stderr, "SCSI: %llu 53C94 ack %llu ns after the irq: %llu status polls (first at +%llu), %llu other reads, %llu GC reads\n",
+	      static_cast<unsigned long long>(board->now()), static_cast<unsigned long long>(board->now() - dbg_irq_at),
+	      static_cast<unsigned long long>(dbg_polls),
+	      static_cast<unsigned long long>(dbg_polls ? dbg_first_poll - dbg_irq_at : 0),
+	      static_cast<unsigned long long>(dbg_other), static_cast<unsigned long long>(board->dbg_gc_reads));
+      fprintf(stderr, "SCSI:   %llu device loads meanwhile, last %08x %08x %08x %08x\n",
+	      static_cast<unsigned long long>(board->dbg_ld_n), board->dbg_ld_pa[(board->dbg_ld_n - 4) & 3],
+	      board->dbg_ld_pa[(board->dbg_ld_n - 3) & 3], board->dbg_ld_pa[(board->dbg_ld_n - 2) & 3],
+	      board->dbg_ld_pa[(board->dbg_ld_n - 1) & 3]);
+      board->dbg_post_ack = 6;
+      board->dbg_since_ack = true;
+      board->dbg_ld_n = 0;
+    }
+    else {
+      dbg_other++;
+    }
+  }
   switch(reg)
     {
     case 0: value = xfer_count & 0xffu; break;
@@ -1507,6 +1557,13 @@ void sc53c94_t::write(uint8_t reg, uint8_t v) {
 void sc53c94_t::update_command_reg(uint8_t cmd) {
   if(g_scsi_dbg) {
     fprintf(stderr, "SCSI: %llu 53C94 cmd %02x\n", static_cast<unsigned long long>(board->now()), cmd);
+    if(board->dbg_since_ack) {
+      fprintf(stderr, "SCSI:   %llu device loads since the ack, last %08x %08x %08x %08x\n",
+	      static_cast<unsigned long long>(board->dbg_ld_n), board->dbg_ld_pa[(board->dbg_ld_n - 4) & 3],
+	      board->dbg_ld_pa[(board->dbg_ld_n - 3) & 3], board->dbg_ld_pa[(board->dbg_ld_n - 2) & 3],
+	      board->dbg_ld_pa[(board->dbg_ld_n - 1) & 3]);
+      board->dbg_since_ack = false;
+    }
   }
   if(on_reset and (cmd & CMD_OPCODE) != CMD_NOP and (cmd & CMD_OPCODE) != CMD_CLEAR_FIFO) {
     fprintf(stderr, "MAC: 53C94 command register blocked after RESET\n");
@@ -1548,6 +1605,7 @@ void sc53c94_t::exec_command() {
     {0, 0, 0, 0},
   };
   const uint8_t cmd = cur_cmd = cmd_fifo[0] & CMD_OPCODE;
+  bus->trace('K', my_bus_id, cmd_fifo[0], 0);
   is_dma_cmd = (cmd_fifo[0] & CMD_ISDMA) != 0;
   if(is_dma_cmd) {
     if(config2 & CFG2_ENF) {
@@ -1574,11 +1632,20 @@ void sc53c94_t::exec_command() {
       exec_next_command();
       break;
     case CMD_RESET_DEVICE:
+      /* Not in DingusPPC: the reset also stops a sequence in progress (a
+       * select still waiting for bus free went on to arbitrate after it) */
+      if(seq_timer.active) {
+	board->cancel_timer(seq_timer);
+      }
+      cur_state = SQ_IDLE;
       reset_device();
       on_reset = true;
       update_irq();
       return;
     case CMD_RESET_BUS:
+      if(bus->test_ctrl_lines(SCSI_CTRL_BSY)) {
+	bus->freeze_trace();
+      }
       bus->assert_ctrl_line(my_bus_id, SCSI_CTRL_RST);
       if(my_timer.active) {
 	board->cancel_timer(my_timer);
@@ -1989,8 +2056,36 @@ void sc53c94_t::sequencer() {
 
 void sc53c94_t::update_irq() {
   const uint8_t new_irq = int_status != 0;
+  if(irq_delay_ns) {
+    if(new_irq and not irq) {
+      if(not irq_hold_timer.active) {
+	board->add_oneshot(irq_hold_timer, irq_delay_ns, [this]() {
+	    set_irq_line(int_status != 0);
+	  });
+      }
+      return;
+    }
+    if(not new_irq and irq_hold_timer.active) {
+      board->cancel_timer(irq_hold_timer);
+    }
+  }
+  set_irq_line(new_irq);
+}
+
+void sc53c94_t::set_irq_line(uint8_t new_irq) {
+  if(new_irq and not irq) {
+    dbg_irq_at = board->now();
+    dbg_polls = dbg_other = 0;
+    board->dbg_gc_reads = 0;
+    board->dbg_ld_n = 0;
+    if(g_scsi_dbg) {
+      fprintf(stderr, "SCSI: %llu 53C94 irq rises: GC mask %08x events %08x\n",
+	      static_cast<unsigned long long>(board->now()), board->gc_mask_dbg(), board->gc_events_dbg());
+    }
+  }
   if(new_irq != irq) {
     irq = new_irq;
+    bus->trace('I', my_bus_id, new_irq, int_status);
     status53 = static_cast<uint8_t>((status53 & ~STAT_INT) | (new_irq << 7));
     if(g_scsi_dbg) {
       fprintf(stderr, "SCSI: %llu 53C94 irq %d\n", static_cast<unsigned long long>(board->now()), new_irq);
@@ -2022,6 +2117,14 @@ void sc53c94_t::notify(int notif, int param) {
       }
       break;
     case BUS_PHASE_CHANGE:
+      /* the target left a DMA data phase with bytes still to move: nothing
+       * here raises bus service (MAME's INIT_XFR_WAIT_REQ does), so the
+       * channel and the driver wait (the Rhapsody FPGA hang?) */
+      if(cur_cmd == CMD_XFER and is_dma_cmd and cur_state != SQ_IDLE and xfer_count != 0
+	 and (cur_bus_phase == PH_DATA_IN or cur_bus_phase == PH_DATA_OUT) and param != cur_bus_phase) {
+	fprintf(stderr, "MAC: 53C94 phase %d -> %d in a DMA transfer, %u bytes left, state %u at %llu\n",
+		cur_bus_phase, param, xfer_count, cur_state, static_cast<unsigned long long>(board->now()));
+      }
       cur_bus_phase = param;
       if(param == PH_BUS_FREE) {
 	int_status = INTSTAT_DIS;

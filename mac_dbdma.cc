@@ -3,6 +3,7 @@
  * instruction.  Descriptors are 16 bytes, little-endian: req_count, cmd_bits,
  * cmd_key (command << 4 | key), address, cmd_arg, res_count, xfer_stat. */
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include "mac_board.hh"
 #include "mac_scsi.hh"
@@ -161,9 +162,15 @@ static bool sel_cond(uint8_t field, uint16_t stat, uint32_t sel) {
   return (field == 2) ? not c : c;
 }
 
+static const bool g_dbdma_dbg = getenv("SCSI_DBG") != nullptr;
+
 void mac_dbdma_t::finish_cmd() {
   bool branch_taken = false;
   const uint8_t cmd_bits = board->dma_rd8(cur_addr + 2);
+  if(g_dbdma_dbg and irq_bit == 1u) {
+    fprintf(stderr, "SCSI: %llu DBDMA curio finish cmd %u at %08x res %u stat %04x in_prog %d\n",
+	    static_cast<unsigned long long>(board->now()), cur_cmd, cur_addr, res_count, ch_stat, cmd_in_progress ? 1 : 0);
+  }
   if(cur_cmd < STOP) {
     if((cmd_bits & 3) and sel_cond(cmd_bits & 3, ch_stat, wait_select)) {
       return;   /* wait */
@@ -392,6 +399,13 @@ void mac_dbdma_t::xfer_from_device() {
   const int got = dev->xfer_from(buf.data(), static_cast<int>(queue_len));
   for(uint32_t i = 0; i < static_cast<uint32_t>(got > 0 ? got : 0); i++) {
     board->dma_wr8(addr + i, buf[i]);
+  }
+  if(g_dbdma_dbg and irq_bit == 1u and got > 0) {
+    uint32_t ck = 0;
+    for(int i = 0; i < got; i++) {
+      ck = ck * 31 + buf[i];
+    }
+    fprintf(stderr, "SCSI: DBDMA curio store %08x len %d ck %08x\n", addr, got, ck);
   }
   queue_addr += got;
   res_count = static_cast<uint16_t>(res_count - got);

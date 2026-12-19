@@ -152,6 +152,38 @@ public:
   bool push_data(int id, const uint8_t *src, int size);
   int target_xfer_data();
   void target_next_step();
+  /* the last TRACE_N bus events, always on: read with gdb (p bus->trace_buf,
+   * trace_pos) when a disk wedges.  kind: 'P' phase (a = new phase),
+   * 'A' arbitration, 'S' select (a = target), 'C' selection confirmed,
+   * 'D' disconnect (a = new phase), 'K' 53C94 command (a = opcode),
+   * 'I' 53C94 irq (a = level, b = int_status) */
+  struct trace_t {
+    uint32_t seq;
+    char kind;
+    int8_t id;
+    uint8_t a, b;
+  };
+  static const int TRACE_N = 256;
+  trace_t trace_buf[TRACE_N] = {};
+  uint32_t trace_pos = 0;
+  /* the first bus reset that finds the bus held prints the ring (stderr):
+   * the history before the driver's recovery overwrites it */
+  bool trace_frozen = false;
+  void freeze_trace() {
+    if(trace_frozen) {
+      return;
+    }
+    trace_frozen = true;
+    fprintf(stderr, "MAC: SCSI bus reset with the bus held: last %d bus events\n", TRACE_N);
+    for(uint32_t i = trace_pos > TRACE_N ? trace_pos - TRACE_N : 0; i < trace_pos; i++) {
+      const trace_t &e = trace_buf[i % TRACE_N];
+      fprintf(stderr, "MAC: SCSI trace %u %c id %d a %02x b %02x\n", e.seq, e.kind, e.id, e.a, e.b);
+    }
+  }
+  void trace(char kind, int id, uint8_t a, uint8_t b) {
+    trace_buf[trace_pos % TRACE_N] = {trace_pos, kind, static_cast<int8_t>(id), a, b};
+    trace_pos++;
+  }
 
 private:
   scsi_phys_dev_t *devices[SCSI_MAX_DEVS] = {nullptr};
@@ -260,6 +292,9 @@ public:
   void write(uint8_t reg, uint8_t v);
   std::function<void(uint8_t)> drq_cb;
   mac_dbdma_t *channel = nullptr;
+  /* debug: hold a rising interrupt this long (ns), as a slow bus would (the
+   * NeXTSTEP ESP deadlock came from an interrupt a few us late) */
+  uint64_t irq_delay_ns = 0;
   void notify(int notif, int param) override;
   bool has_data() override {
     return data_fifo_pos != 0;
@@ -276,7 +311,7 @@ private:
   static const int DATA_FIFO_MAX = 16;
   uint32_t irq_bit;
   uint8_t chip_id = 12, my_bus_id = 7;
-  mac_timer_t my_timer, seq_timer;
+  mac_timer_t my_timer, seq_timer, irq_hold_timer;
   uint8_t cmd_fifo[2] = {0};
   uint8_t data_fifo[DATA_FIFO_MAX] = {0};
   int cmd_fifo_pos = 0, data_fifo_pos = 0, bytes_out = 0;
@@ -295,6 +330,7 @@ private:
   int cur_bus_phase = 0;
   uint8_t cur_step = 0;
   uint8_t irq = 0;
+  uint64_t dbg_irq_at = 0, dbg_first_poll = 0, dbg_polls = 0, dbg_other = 0;   /* SCSI_DBG */
   void reset_device();
   void update_command_reg(uint8_t cmd);
   void update_phase_latch();
@@ -306,6 +342,7 @@ private:
   void seq_defer_state(uint64_t delay_ns);
   bool rcv_data53();
   void update_irq();
+  void set_irq_line(uint8_t new_irq);
 };
 
 /* ScsiBusController + MeshController (TNT: chip id 0xe2) */
