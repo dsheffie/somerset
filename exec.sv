@@ -1984,6 +1984,10 @@ module exec(clk,
    wire        w_f2f_denorm;
    wire        w_f2i_fr;
    logic        r_cvt_fr;
+   /* a float -> integer convert in fpu_f2i's second cycle */
+   logic        r_f2i_valid, r_f2i_fctiw, r_f2i_fpd;
+   logic [`LG_PRF_ENTRIES-1:0] r_f2i_dst;
+   logic [`LG_ROB_ENTRIES-1:0] r_f2i_rob;
    logic [`FPF_W-1:0] r_cvt_fcmp_fpf;
    logic        r_cvt_valid;
    logic        r_cvt_fpd;      /* it writes an FPR (not mtfsf / mtfsfi / mtfsb / mcrfs) */
@@ -2031,6 +2035,11 @@ module exec(clk,
    wire w_head_is_pds = (fp_uq.op == PF_DIV) || (fp_uq.op == PF_SQRT) || (fp_uq.op == PF_RES);
    wire w_iss_is_pds = (r_fp_iss_uop.op == PF_DIV) || (r_fp_iss_uop.op == PF_SQRT) ||
 		       (r_fp_iss_uop.op == PF_RES);
+   /* float -> integer takes one more cycle than the other single-cycle ops
+    * (fpu_f2i's stage register; r_f2i_*) */
+   wire w_head_is_f2i = (fp_uq.op == TRUNC_W_S) || (fp_uq.op == TRUNC_W_D) ||
+			(fp_uq.op == CVT_W_S)   || (fp_uq.op == CVT_W_D)   ||
+			(fp_uq.op == CVT_L_S)   || (fp_uq.op == CVT_L_D)   || (fp_uq.op == PF_FCTIW);
    /* convert and signop are single-cycle (bitvec dist 2, fpu bypassed) */
    wire w_head_is_sc = w_head_is_cvt | w_head_is_signop | w_head_is_fpscr | w_head_is_pfsc;
 `ifdef ENABLE_MIPS4
@@ -2054,9 +2063,9 @@ module exec(clk,
 		       (r_fp_iss_uop.op == SP_SQRT) || (r_fp_iss_uop.op == DP_SQRT) || w_iss_is_pds;
    wire w_head_is_madd = 1'b0;
 `endif
-   /* writeback distance from pop: convert 2, fpu FPU_LAT+1, madd 2*FPU_LAT+1 */
+   /* writeback distance from pop: float -> integer 3, the other single-cycle ops 2, fpu FPU_LAT+1, madd 2*FPU_LAT+1 */
    localparam LG_FP_WB = $clog2(FP_WB_BITS);
-   wire [LG_FP_WB-1:0] w_head_wb_dist = w_head_is_sc ? LG_FP_WB'(2) :
+   wire [LG_FP_WB-1:0] w_head_wb_dist = w_head_is_f2i ? LG_FP_WB'(3) : w_head_is_sc ? LG_FP_WB'(2) :
 				       w_head_is_madd ? LG_FP_WB'(2*`FPU_LAT+1) : LG_FP_WB'(`FPU_LAT+1);
    wire w_iss_is_sc  = w_iss_is_cvt  | w_iss_is_signop | w_iss_is_fpscr | w_iss_is_pfsc;
    /* abs.* clears the sign, neg.* flips it, mov.* copies; single zero-extends low 32 */
@@ -2371,7 +2380,8 @@ module exec(clk,
 			 : (r_fp_iss_uop.op == PF_FCTIW) ? (r_fp_iss_uop.imm[0] ? 2'b01 : w_fsr_rd)
 			 : r_fp_iss_uop.imm[2] ? w_fsr_rd
 			 : r_fp_iss_uop.imm[1:0];
-   fpu_f2i f2i0(.in(w_fp_srcA),
+   fpu_f2i f2i0(.clk(clk),
+		.in(w_fp_srcA),
 		.fmt(w_f2i_src_d | (r_fp_iss_uop.op == PF_FCTIW)),
 		.dst_long(w_f2i_dst_l),
 		.rm(w_f2i_rm),
@@ -2388,6 +2398,7 @@ module exec(clk,
 		.rm(w_fsr_rd),
 		.ns(w_fsr_ns),
 		.out(w_f2f_out), .denorm(w_f2f_denorm), .fflags(w_f2f_fflags), .fr());
+   wire w_iss_f2i2 = w_iss_is_f2i | (r_fp_iss_uop.op == PF_FCTIW);
    /* fsel: frA >= 0 (-0 too; a NaN is not) picks frC */
    wire w_fsel_ge0 = !ppc_is_nan(w_fp_srcA) && (!w_fp_srcA[63] || ppc_is_zero(w_fp_srcA));
    always_ff@(posedge clk)
@@ -2398,35 +2409,44 @@ module exec(clk,
 	  begin
 	     r_cvt_valid <= 1'b0;
 	     r_cvt_fcmp <= 1'b0;
+	     r_f2i_valid <= 1'b0;
 	  end
 	else
 	  begin
-	     r_cvt_valid <= r_fp_iss_valid & w_iss_is_sc;
+	     /* (r_fp_wb_bitvec gives the two their own cycles) */
+	     r_cvt_valid <= r_f2i_valid | (r_fp_iss_valid & w_iss_is_sc & ~w_iss_f2i2);
+	     r_f2i_valid <= r_fp_iss_valid & w_iss_f2i2;
 	     r_cvt_fcmp <= r_fp_iss_valid & (r_fp_iss_uop.op == PF_FCMP);
 	  end
      end
    always_ff@(posedge clk)
      begin
-	r_cvt_result <= (r_fp_iss_uop.op == PF_MFFS) ? {32'hfff80000, r_fcsr} :
-			(r_fp_iss_uop.op == PF_FCTIW) ? {32'hfff80000, w_f2i_out[31:0]} :
+	r_f2i_fctiw <= (r_fp_iss_uop.op == PF_FCTIW);
+	r_f2i_dst <= r_fp_iss_uop.dst;
+	r_f2i_rob <= r_fp_iss_uop.rob_ptr;
+	r_f2i_fpd <= r_fp_iss_uop.fp_dst_valid;
+     end // always_ff
+   always_ff@(posedge clk)
+     begin
+	r_cvt_result <= r_f2i_valid ? (r_f2i_fctiw ? {32'hfff80000, w_f2i_out[31:0]} : w_f2i_out) :
+			(r_fp_iss_uop.op == PF_MFFS) ? {32'hfff80000, r_fcsr} :
 			(r_fp_iss_uop.op == PF_FSEL) ? (w_fsel_ge0 ? w_fp_srcC : w_fp_srcB) :
 			(r_fp_iss_uop.op == PF_RSQE) ? ppc_rsqrte(w_fp_srcA) :
 			w_iss_is_signop ? w_signop_out :
-			w_iss_is_f2f    ? w_f2f_out :
-			w_iss_is_f2i    ? w_f2i_out : w_i2f_out;
+			w_iss_is_f2f    ? w_f2f_out : w_i2f_out;
 	/* frsqrte: a zero divides by zero (ZX); never inexact (FR, FI clear) */
-	r_cvt_fflags <= (w_iss_is_signop | w_iss_is_fpscr | (r_fp_iss_uop.op == PF_FSEL)) ? 5'd0 :
+	r_cvt_fflags <= r_f2i_valid ? w_f2i_fflags :
+			(w_iss_is_signop | w_iss_is_fpscr | (r_fp_iss_uop.op == PF_FSEL)) ? 5'd0 :
 			(r_fp_iss_uop.op == PF_RSQE) ? {1'b0, ppc_is_zero(w_fp_srcA), 3'd0} :
-			w_iss_is_f2f ? w_f2f_fflags :
-			(w_iss_is_f2i | (r_fp_iss_uop.op == PF_FCTIW)) ? w_f2i_fflags : w_i2f_fflags;
-	r_cvt_fr <= (r_fp_iss_uop.op == PF_RSQE) ? 1'b0 : w_f2i_fr;
+			w_iss_is_f2f ? w_f2f_fflags : w_i2f_fflags;
+	r_cvt_fr <= r_f2i_valid & w_f2i_fr;
 	r_cvt_cc <= w_fcmp[`FPF_W+3:`FPF_W];
 	r_cvt_fcmp_fpf <= w_fcmp[`FPF_W-1:0];
 	r_cvt_icc_dst <= r_fp_iss_uop.icc_dst;
-	r_cvt_denorm <= w_iss_is_f2f ? w_f2f_denorm : 1'b0;
-	r_cvt_dst    <= r_fp_iss_uop.dst;
-	r_cvt_rob    <= r_fp_iss_uop.rob_ptr;
-	r_cvt_fpd    <= r_fp_iss_uop.fp_dst_valid;
+	r_cvt_denorm <= (w_iss_is_f2f & ~r_f2i_valid) ? w_f2f_denorm : 1'b0;
+	r_cvt_dst    <= r_f2i_valid ? r_f2i_dst : r_fp_iss_uop.dst;
+	r_cvt_rob    <= r_f2i_valid ? r_f2i_rob : r_fp_iss_uop.rob_ptr;
+	r_cvt_fpd    <= r_f2i_valid ? r_f2i_fpd : r_fp_iss_uop.fp_dst_valid;
      end
 
    /* ---- the FPSCR ops (fp_iss.cc / interpret.cc exec_fp), and any serializing

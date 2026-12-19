@@ -5,8 +5,11 @@
 // Covers CVT.W/L (rm=FCSR.RM), TRUNC (RZ), ROUND (RN), CEIL (RP), FLOOR (RM).
 // Out-of-range / NaN / inf -> Invalid (V), the saturated value (SPARC);
 // non-integer source -> Inexact (I).
+// Two cycles: the operand is aligned in the first, rounded and range-checked in
+// the second (out, fflags and fr are combinational from the stage register).
 
-module fpu_f2i(in, fmt, dst_long, rm, out, fflags, fr);
+module fpu_f2i(clk, in, fmt, dst_long, rm, out, fflags, fr);
+   input  logic        clk;
    input  logic [63:0] in;
    input  logic        fmt;
    input  logic        dst_long;
@@ -45,31 +48,46 @@ module fpu_f2i(in, fmt, dst_long, rm, out, fflags, fr);
    wire [63:0] 	 w_intmag = tiny ? 64'd0 : fixed[SW-1:53];
    wire 	 w_guard  = tiny ? 1'b0 : fixed[52];
    wire 	 w_sticky = tiny ? ~is_zero : (|fixed[51:0]);
-   wire 	 w_lsb    = w_intmag[0];
+
+   // ---- stage register ----
+   logic [63:0]  r_intmag;
+   logic 	 r_guard, r_sticky, r_sign, r_is_nan, r_bad, r_dst_long;
+   logic [1:0] 	 r_rm;
+   always_ff@(posedge clk)
+     begin
+	r_intmag <= w_intmag;
+	r_guard <= w_guard;
+	r_sticky <= w_sticky;
+	r_sign <= sign;
+	r_is_nan <= is_nan;
+	r_bad <= is_nan | is_inf | huge;
+	r_dst_long <= dst_long;
+	r_rm <= rm;
+     end // always_ff
 
    // ---- rounding ----
-   wire 	 w_inexact = w_guard | w_sticky;
+   wire 	 w_inexact = r_guard | r_sticky;
    wire 	 w_round_up =
-		 (rm == 2'd0) ? (w_guard & (w_sticky | w_lsb)) :
-		 (rm == 2'd1) ? 1'b0 :
-		 (rm == 2'd2) ? (~sign & w_inexact) :
-		                ( sign & w_inexact);
-   wire [64:0] 	 mag_rnd = {1'b0, w_intmag} + {64'd0, w_round_up};
+		 (r_rm == 2'd0) ? (r_guard & (r_sticky | r_intmag[0])) :
+		 (r_rm == 2'd1) ? 1'b0 :
+		 (r_rm == 2'd2) ? (~r_sign & w_inexact) :
+		                  ( r_sign & w_inexact);
+   wire [64:0] 	 mag_rnd = {1'b0, r_intmag} + {64'd0, w_round_up};
 
    // ---- overflow (after rounding) ----
-   wire [63:0] 	 lim_pos = dst_long ? 64'h7fffffffffffffff : 64'h000000007fffffff;
-   wire [63:0] 	 lim_neg = dst_long ? 64'h8000000000000000 : 64'h0000000080000000;
-   wire 	 w_overflow = is_nan | is_inf | huge |
-		 (sign ? (mag_rnd > {1'b0, lim_neg}) : (mag_rnd > {1'b0, lim_pos}));
+   wire [63:0] 	 lim_pos = r_dst_long ? 64'h7fffffffffffffff : 64'h000000007fffffff;
+   wire [63:0] 	 lim_neg = r_dst_long ? 64'h8000000000000000 : 64'h0000000080000000;
+   wire 	 w_overflow = r_bad |
+		 (r_sign ? (mag_rnd > {1'b0, lim_neg}) : (mag_rnd > {1'b0, lim_pos}));
 
    // ---- pack ----
    wire [63:0] 	 mag = mag_rnd[63:0];
-   wire [63:0] 	 signed_res = sign ? (~mag + 64'd1) : mag;
-   wire [63:0] 	 val = dst_long ? signed_res : {32'd0, signed_res[31:0]};
+   wire [63:0] 	 signed_res = r_sign ? (~mag + 64'd1) : mag;
+   wire [63:0] 	 val = r_dst_long ? signed_res : {32'd0, signed_res[31:0]};
 
    /* SPARC fstoi/fdtoi: NaN and positive overflow give the largest int, negative
     * overflow the smallest (interpret.cc f2i) */
-   assign out    = !w_overflow ? val : (is_nan | !sign) ? lim_pos : lim_neg;
+   assign out    = !w_overflow ? val : (r_is_nan | !r_sign) ? lim_pos : lim_neg;
    assign fflags = {w_overflow, 1'b0, 1'b0, 1'b0, ~w_overflow & w_inexact};
    assign fr     = ~w_overflow & w_round_up;
 
