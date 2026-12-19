@@ -1232,7 +1232,7 @@ endfunction
       return e;
    endfunction
 
-   logic [N_LSU-1:0] t_sb_older, t_sb_match, t_sb_youngest, t_sb_unres;
+   logic [N_LSU-1:0] t_sb_row, t_sb_older, t_sb_match, t_sb_youngest, t_sb_unres;
    /* the slot's store has a PA in r_sb_pa: set by its address pass, cleared when
     * the pass bounced (BLK_TLB: the store is back in the LSU without one) or
     * faulted.  A load issued while an older store was in flight can reach port 2
@@ -1255,10 +1255,14 @@ endfunction
    always_comb
      begin
 	t_ld_mask2 = make_mask(r_req2);
+	t_sb_row = lsu_sb.matrix[r_req2.lsu_idx*N_LSU +: N_LSU];
 	t_sb_y = 'd0;
 	for(integer j = 0; j < N_LSU; j = j + 1)
 	  begin
-	     t_sb_older[j] = r_req2.lsu_older_st[j] & lsu_sb.live[j] & (lsu_sb.epoch[j] == r_req2.lsu_older_ep[j]);
+	     /* still the same older store: its bit in the load's LSU age-matrix row drops
+	      * when the slot is freed, and a reuse never sets it again (a 1-bit slot
+	      * epoch aliased after two reuses: the load could block on a younger store) */
+	     t_sb_older[j] = r_req2.lsu_older_st[j] & lsu_sb.live[j] & t_sb_row[j];
 	     t_sb_match[j] = t_sb_older[j] &
 			     (r_sb_pa[j][`PA_WIDTH-1:`LG_L1D_CL_LEN] == w_mapped_addr[`PA_WIDTH-1:`LG_L1D_CL_LEN]) &
 			     (|(r_sb_mask[j] & t_ld_mask2));
