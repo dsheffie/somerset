@@ -902,8 +902,9 @@ module decode_ppc(
 				  t_ppc[`PPC_RESV] = 1'b1;
 			       end
 			     /* stwcx.: serializing, so it allocates with r_resv final.  Held:
-			      * a store with update whose int half (P_STWCX) writes CR0 in
-			      * place; not held, core.sv drops the store half at allocation */
+			      * a store with update whose int half (P_STWCX) writes a
+			      * renamed CR0 (a fault must leave the old one); not held,
+			      * core.sv drops the store half at allocation */
 			     10'd150:
 			       begin
 				  t_op = SW;
@@ -920,6 +921,10 @@ module decode_ppc(
 				  t_int = 1'b1;
 				  t_ser = 1'b1;
 				  t_ppc[`PPC_RESV] = 1'b1;
+				  t_dst_v = 1'b1;   /* the flag writer's dummy register */
+				  t_xsrc_v[`XSO] = 1'b1;   /* SO */
+				  t_fdst_v = 1'b1;
+				  t_fdst = 4'd0;
 			       end
 			     /* dcbz: the lmw/stmw sequencer's eight word stores of zero (AR_ZERO)
 			      * over the DCBZ_BLOCK-byte block */

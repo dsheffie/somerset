@@ -790,6 +790,7 @@ module exec(clk,
 	 if(u.ea_upd)
 	   begin
 	      mem_copy.dst_valid = 1'b0;
+	      mem_copy.flags_dst_valid = 1'b0;
 	      mem_copy.is_int = 1'b0;
 	      mem_copy.ea_upd = 1'b0;
 	   end
@@ -3093,7 +3094,15 @@ module exec(clk,
 	       t_fault = t_trap;
 	       t_alu_valid = 1'b1;
 	    end
-	  P_MTCRF, P_CRLOG_SER, P_STWCX:
+	  P_STWCX:
+	    begin
+	       /* EQ: the store half went out; a faulting one never commits this CR0 */
+	       t_icc_out = {2'b00, int_uop.ea_upd, w_xso_in[1]};
+	       t_result = 'd0;
+	       t_wr_int_prf = int_uop.dst_valid;   /* the flag rides the dummy register's write */
+	       t_alu_valid = 1'b1;
+	    end
+	  P_MTCRF, P_CRLOG_SER:
 	    begin
 	       /* everything in place (t_cf_*, below) */
 	       t_alu_valid = 1'b1;
@@ -3244,11 +3253,6 @@ module exec(clk,
 			 t_cf_we[k] = int_uop.imm[7-k];
 			 t_cf_val[k] = 4'(t_srcA[31:0] >> (28 - 4*k));
 		      end
-		 end
-	       P_STWCX:
-		 begin
-		    t_cf_we[0] = 1'b1;
-		    t_cf_val[0] = {2'b00, int_uop.ea_upd, w_cso[1]};
 		 end
 	       P_CRLOG_SER:
 		 begin

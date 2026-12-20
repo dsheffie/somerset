@@ -1233,7 +1233,9 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
     }
     case 150: { /* stwcx. */
       const uint32_t ea = a0 + vb;
-      if(s->oea and (ea & 3)) {
+      /* without the reservation there is no access, so no alignment exception
+       * (as the RTL, which drops the store half) */
+      if(s->oea and s->resv_valid and (ea & 3)) {
 	align_fault(s, ea, insn);
 	return true;
       }

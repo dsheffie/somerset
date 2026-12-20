@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 CPU=$(grep -q '^`define PPC_750' ../../machine.vh && echo -DPPC_750)
 B=build; mkdir -p $B
 rc=0
-for t in ${@:-exc mmu}; do
+for t in ${@:-exc mmu stwcxf}; do
   clang -target powerpc-unknown-linux-gnu $CPU -I. -c $t.S -o $B/$t.o && ld.lld -static -e _start -Ttext=0 $B/$t.o -o $B/$t.elf || { echo "BUILD FAIL $t"; rc=1; continue; }
   timeout 60 ../../ppc_iss -s -f $B/$t.elf > $B/$t.out 2>&1
   r=$?
