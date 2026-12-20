@@ -708,14 +708,17 @@ extern "C" void bp_retire(int pc, int took, int fault, long long arch_hist, long
 }
 /* a DMA snoop took the reservation: the next stwcx. to retire fails, and the
  * ISS, which sees no snoops, is told */
-static bool g_resv_lost = false;
-static uint64_t g_resv_losses = 0, g_resv_at_retire = 0;
+static bool g_resv_lost = false, g_resv_lost_late = false;
+static uint64_t g_resv_losses = 0, g_resv_late = 0, g_resv_at_retire = 0;
 extern "C" void resv_snp_at_retire() {
   ++g_resv_at_retire;
 }
-extern "C" void resv_lost() {
+/* in_l1d: after it allocated, translated and reached the l1d (MEM_STCX) */
+extern "C" void resv_lost(int in_l1d) {
   g_resv_lost = true;
+  g_resv_lost_late = (in_l1d != 0);
   ++g_resv_losses;
+  g_resv_late += (in_l1d != 0);
 }
 extern "C" void pt_alloc(int rob_ptr) {
   pt::ev[rob_ptr & 63].clear();
@@ -808,6 +811,8 @@ int main(int argc, char **argv) {
   uint64_t ff_icnt = 0;
   uint32_t nack_every = 0;
   bool dma_model = false, gc_model = false, scsi_model = false;
+  uint32_t dma_every = 0, dma_line = 0x820;
+  bool dma_no_win = false;
   uint32_t snoop_every = 0, snoop_line = 0x820, win_lat = 0;
   uint64_t win_next = 0;
   uint64_t max_cycle = 1UL << 34, max_icnt = 1UL << 40, mem_lat = 2, heartbeat = 1UL << 36;
@@ -830,6 +835,11 @@ int main(int argc, char **argv) {
       ("bplog", po::value<std::string>(&bplog), "per-retired-branch predictor history log")
       ("snoop-every", po::value<uint32_t>(&snoop_every), "debug: snoop (WBINV) --snoop-line every N cycles, as kansas_arm's mouse steering does")
       ("snoop-line", po::value<uint32_t>(&snoop_line), "debug: the line --snoop-every snoops (default 0x820, the Mac's RawMouse)")
+#ifndef KANSAS_SOC
+      ("dma-every", po::value<uint32_t>(&dma_every), "debug: a device writes n << 16 to --dma-line, then n to the next line, every N cycles (PRE snoop, write, POST snoop; needs -c 0)")
+      ("dma-line", po::value<uint32_t>(&dma_line), "debug: the line --dma-every writes")
+      ("dma-no-win", po::bool_switch(&dma_no_win), "debug: --dma-every without dma_win (the fills from PRE to POST are not blocked)")
+#endif
 #ifdef KANSAS_SOC
       ("mac", po::value<std::string>(&mac_rom), "the Mac SoC: boot this 4MB Old World ROM (no ELF)")
       ("cdr", po::value<std::string>(&cdr), "--mac: a CD-ROM image (external SCSI ID 3)")
@@ -1194,6 +1204,12 @@ int main(int argc, char **argv) {
 #ifndef KANSAS_SOC
   bool snoop_busy = false;
   uint64_t n_snoops = 0;
+  /* --dma-every: dma_snoop_shim.sv's steps */
+  enum class dma_st {idle, pre, fwd, post};
+  dma_st dma_state = dma_st::idle;
+  bool dma_status = false;   /* writing the status line */
+  uint32_t dma_n = 0, dma_rnd = 1;
+  uint64_t dma_go = 0;
 #endif
 
   while(!Verilated::gotFinish() && (globals::cycle < max_cycle) && (insns_retired < max_icnt)) {
@@ -1271,6 +1287,7 @@ int main(int argc, char **argv) {
       }
       if(g_resv_lost and ((get_insn_word(ss) & 0xfc0007ffu) == 0x7c00012du)) {
 	ss->resv_valid = false;
+	ss->resv_lost_late = g_resv_lost_late;
 	g_resv_lost = false;
       }
       execPPC(ss);
@@ -1685,6 +1702,47 @@ int main(int argc, char **argv) {
       tb->snoop_req_addr = snoop_line & ~15u;
       snoop_busy = true;
     }
+    if(dma_every) {
+      const uint32_t la = (dma_line & ~15u) + (dma_status ? 16 : 0);
+      switch(dma_state)
+	{
+	case dma_st::idle:
+	  if(dma_status or ((globals::cycle % dma_every) == 0)) {
+	    dma_n += dma_status ? 0 : 1;
+	    tb->snoop_req_valid = 1;
+	    snoop_busy = true;
+	    dma_state = dma_st::pre;
+	  }
+	  break;
+	case dma_st::pre:
+	  if(not snoop_busy) {
+	    dma_rnd = dma_rnd * 1103515245u + 12345u;
+	    dma_go = globals::cycle + 1 + ((dma_rnd >> 16) & 127);
+	    dma_state = dma_st::fwd;
+	  }
+	  break;
+	case dma_st::fwd:
+	  if(globals::cycle >= dma_go) {
+	    perform_word_store(s, la, 0xf, __builtin_bswap32(dma_status ? dma_n : (dma_n << 16)));
+	    tb->snoop_req_valid = 1;
+	    snoop_busy = true;
+	    dma_state = dma_st::post;
+	  }
+	  break;
+	case dma_st::post:
+	  if(not snoop_busy) {
+	    dma_state = dma_st::idle;
+	    dma_status = not dma_status;
+	  }
+	  break;
+	default:
+	  break;
+	}
+      tb->snoop_req_wbinv = 1;
+      tb->snoop_req_addr = (dma_line & ~15u) + (dma_status ? 16 : 0);
+      tb->dma_win_valid = (dma_state != dma_st::idle) and not dma_no_win;
+      tb->dma_win_addr = tb->snoop_req_addr;
+    }
     if(globals::cycle >= g_irq_deadline) {
       tb->ext_irq = 1;
       g_irq_deadline = ~0ull;
@@ -1800,11 +1858,11 @@ int main(int argc, char **argv) {
     std::cout << "exceptions taken = " << n_exceptions << "\n";
   }
   if(g_resv_losses) {
-    std::cout << "stwcx. failed by a DMA snoop = " << g_resv_losses << " (" << g_resv_at_retire
-	      << " lwarx snooped before they retired)\n";
+    std::cout << "stwcx. failed by a DMA snoop = " << g_resv_losses << " (" << g_resv_late
+	      << " in the l1d; " << g_resv_at_retire << " lwarx snooped before they retired)\n";
   }
 #ifndef KANSAS_SOC
-  if(snoop_every) {
+  if(snoop_every or dma_every) {
     std::cout << "snoops = " << n_snoops << "\n";
   }
 #endif

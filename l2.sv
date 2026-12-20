@@ -56,6 +56,8 @@ module l2(clk,
 	  snoop_req_ack,
 	  snoop_req_wbinv,
 	  snoop_done,
+	  dma_win_valid,
+	  dma_win_addr,
 
 	  // stage B: back-invalidate probe to the L1D
 	  probe_req,
@@ -159,6 +161,11 @@ module l2(clk,
     * invisible (it only evicts), so it can be injected at random as a stress. */
    input logic 	       snoop_req_wbinv;
    output logic        snoop_done;   /* pulses when a snoop has fully completed */
+   /* a DMA write from the request of its first snoop to the done of its last: its
+    * line must not be refilled in between, or a store would put it back, old, over
+    * the DMA's data (formal/murphi/ppc_resv.m WIN = 2) */
+   input logic 	       dma_win_valid;
+   input logic [`PA_WIDTH-1:0] dma_win_addr;
    /* inclusive-l2-v2 stage B: before evicting a line the L1D may hold (pd) on behalf of an
     * L1I miss, back-invalidate it in the L1D.  probe_req/probe_addr are held until
     * probe_ack; a dirty L1D copy comes back on probe_data and is what gets written back. */
@@ -1036,10 +1043,15 @@ module l2(clk,
    wire 		  w_s0_fast = PIPE && w_l2_cacheable &&
 			  ((l1_mem_req_opcode == 6'd4) || (l1_mem_req_opcode == 6'd7));
    wire 		  w_pipe_empty = !r_s1_v && !r_s2_v;
+   /* hold a cacheable LW/SW to the line a DMA is writing (the other requesters wait
+    * behind it, the snoops do not).  A 64-byte DMA write snoops four lines, so
+    * compare 64-byte blocks; a partial match, a false hit only waits */
+   wire 		  w_win_blk = dma_win_valid && (l1_mem_req_addr[11:6] == dma_win_addr[11:6]) && w_l2_cacheable &&
+			  ((l1_mem_req_opcode == 6'd4) || (l1_mem_req_opcode == 6'd7));
    /* S0 may take the offered request: nothing waits for the state machine, and no
     * request in flight is to its set */
    wire 		  w_s0_ok = l1_mem_req_valid && w_s0_fast && (r_ho_n == 2'd0) && !t_p_slow &&
-			  !w_snp_absorb_req &&
+			  !w_snp_absorb_req && !w_win_blk &&
 			  !(r_s1_v && (r_s1.addr[LG_L2_LINES+3:4] == w_s0_set)) &&
 			  !(r_s2_v && (w_s2_set == w_s0_set)) &&
 			  !(r_fp && ((w_fp_set == w_s0_set) || (l1_mem_req_src == r_fp_src))) &&
@@ -1767,7 +1779,7 @@ module l2(clk,
 		 begin
 		    /* a fill is parked: take only another requester's cacheable LW/SW to
 		     * another set; everything else waits for the fill */
-		    if(l1_mem_req_valid && !r_def && w_l2_cacheable && !w_snp_absorb_req &&
+		    if(l1_mem_req_valid && !r_def && w_l2_cacheable && !w_snp_absorb_req && !w_win_blk &&
 		       ((l1_mem_req_opcode == 6'd4) || (l1_mem_req_opcode == 6'd7)) &&
 		       (l1_mem_req_src != r_fp_src) &&
 		       (l1_mem_req_addr[LG_L2_LINES+3:4] != w_fp_set))
@@ -1895,7 +1907,7 @@ module l2(clk,
 			 n_cache_hits = r_cache_hits + 64'd1;
 		      end
 		 end
-	       else if(l1_mem_req_valid)
+	       else if(l1_mem_req_valid && !w_win_blk)
 		 begin
 		    /* only an accepted request names the requester (a NACK retry keeps its own) */
 		    n_src = l1_mem_req_src;

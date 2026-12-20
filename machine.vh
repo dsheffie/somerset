@@ -649,6 +649,7 @@ typedef enum logic [5:0] {
    MEM_CAS  = 6'd10,   /* SPARC casa: old word back; data {swap, compare}: the swap value
                         * written if the old word equals compare (one l1d RMW, cached only:
                         * never sent to the memory side) */
+   MEM_STCX = 6'd13,   /* stwcx.: written if the reservation holds, 1 / 0 back (one l1d RMW) */
    /* somerset: the two halves of a load that crosses a 16-byte line (exec.sv's
     * LSU replays the entry): MIPS big-endian LWL at EA, then LWR at EA + 3 with
     * the first half's bytes in req.data -- each an aligned word access */

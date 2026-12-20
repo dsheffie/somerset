@@ -35,7 +35,7 @@ import "DPI-C" function void pt_alloc(input int rob_ptr);
 import "DPI-C" function void pt_retire(input int rob_ptr);
 `endif
 import "DPI-C" function void record_ds_restart(input int delay_cycles);
-import "DPI-C" function void resv_lost();
+import "DPI-C" function void resv_lost(input int in_l1d);
 import "DPI-C" function void resv_snp_at_retire();
 import "DPI-C" function int check_insn_bytes(input longint pc, input int data);
 /* the co-sim checker's copy of the FP retire RAT (top.cc: the FP register compare) */
@@ -129,6 +129,7 @@ module core(clk,
 	    core_mem_st_done_idx,
 	    snp_done,
 	    snp_line,
+	    resv_held,
 	    lsu_sb,
 	    restart_color,
 	    mem_color_busy,
@@ -315,6 +316,7 @@ module core(clk,
    input logic [`LG_MEM_SCHED_ENTRIES-1:0] core_mem_st_done_idx;
    input logic	 snp_done;                 /* a DMA snoop has completed (l2.sv snoop_done) */
    input logic [7:0] snp_line;             /* its line's PA[11:4] */
+   output logic	 resv_held;                /* the lwarx reservation (r_resv), for the l1d's stwcx. */
    output 	 lsu_sb_t lsu_sb;          /* LSU -> l1d store-buffer view */
    output logic	 restart_color;            /* current restart color (to the l1d) */
    input logic [1:0] mem_color_busy;       /* l1d: a memory op of color c is still in flight */
@@ -636,14 +638,15 @@ module core(clk,
    logic [`LG_ROB_ENTRIES-1:0] 		  t_ea_complete_ptr;
    /* lwarx / stwcx. (uop.ppc[PPC_RESV]): the reservation, set when a lwarx
     * retires and cleared when a stwcx. retires.  stwcx. is serializing, so it
-    * allocates with r_resv final; without it, its store half is dropped there.
+    * allocates after every lwarx; without r_resv its store half is dropped there,
+    * else the l1d looks at r_resv again in the pass that writes the store
+    * (MEM_STCX): the line must be in the l1d, so no snoop of it is under way.
     * The address is not compared (the ISS does not either), but a DMA snoop of
     * the line clears it: r_resv_line is the lwarx's line inside the page, a
     * partial match as r_ld_line's (a false hit only costs a retry).  r_hd_snp:
     * the line was snooped since the load at the ROB head got its data (the head
-    * is never replayed, see r_snp_replay).  A DMA write snoops before and after
-    * it, so one that ends before the stwcx. allocates is always seen; one that
-    * overlaps the stwcx. itself is not. */
+    * is never replayed, see r_snp_replay).  Between a DMA write's two snoops the
+    * L2 fills nothing of its line (l2.sv w_win_blk).  formal/murphi/ppc_resv.m. */
    logic 				  r_resv, n_resv;
    logic [7:0] 				  r_resv_line, n_resv_line;
    logic 				  r_hd_snp;
@@ -3676,6 +3679,7 @@ module core(clk,
 	r_resv <= reset ? 1'b0 : n_resv;
 	r_resv_line <= n_resv_line;
      end // always_ff
+   assign resv_held = r_resv;
 
 `ifdef VERILATOR
    /* the checker has no snoops: tell it that this stwcx. fails because of one */
@@ -3716,7 +3720,7 @@ module core(clk,
 		       !(t_retire & t_rob_head.resv[1]);
 	if(!reset && (r_state == ALLOC_FOR_SERIALIZE) && t_alloc && t_uop.ppc[`PPC_RESV] && r_resv_lost)
 	  begin
-	     resv_lost();
+	     resv_lost(0);
 	  end
      end // always_ff
 `endif
@@ -4478,8 +4482,9 @@ module core(clk,
 	/* uop1 takes the bank_sel parity, uop2 the opposite (the two renamed dsts
 	 * differ even within one bank); bank chosen by is_mem.  A store with
 	 * update's dst (rA) is written by its int half: the ALU bank.  The branch
-	 * queue's CTR write (is_bru with a dst: bdnz ...) uses the MEM bank's port. */
-	if((t_uop.is_mem & !t_uop.ea_upd) | t_uop.is_bru)
+	 * queue's CTR write (is_bru with a dst: bdnz ...) uses the MEM bank's port,
+	 * a stwcx.'s dst (the l1d's answer) too. */
+	if((t_uop.is_mem & (!t_uop.ea_upd | t_uop.ppc[`PPC_RESV])) | t_uop.is_bru)
 	  begin
 	     t_gpr_ffs      = r_bank_sel ? w_ffs_mem_even : w_ffs_mem_odd;
 	     t_gpr_ffs_full = r_bank_sel ? w_mem_even_full : w_mem_odd_full;
@@ -4491,7 +4496,7 @@ module core(clk,
 	     t_gpr_ffs_full = r_bank_sel ? w_alu_even_full : w_alu_odd_full;
 	     t_gpr_pool     = {1'b0, ~r_bank_sel};
 	  end
-	if((t_uop2.is_mem & !t_uop2.ea_upd) | t_uop2.is_bru)
+	if((t_uop2.is_mem & (!t_uop2.ea_upd | t_uop2.ppc[`PPC_RESV])) | t_uop2.is_bru)
 	  begin
 	     t_gpr_ffs2      = r_bank_sel ? w_ffs_mem_odd : w_ffs_mem_even;
 	     t_gpr_ffs2_full = r_bank_sel ? w_mem_odd_full : w_mem_even_full;

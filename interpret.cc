@@ -1245,6 +1245,10 @@ static bool exec_x31(state_t *s, uint32_t insn, uint32_t *npc) {
       if(ok) {
 	ST(uint32_t, ea, vs);
       }
+      else if(s->resv_lost_late) {
+	xlate(s, ea, acc_t::store);   /* the PTE's R and C, as the RTL's walk set them */
+      }
+      s->resv_lost_late = false;
       s->resv_valid = false;
       set_crf(s, 0, (ok ? 2 : 0) | ((s->xer() & XER_SO) ? 1 : 0));
       return true;

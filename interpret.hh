@@ -107,6 +107,8 @@ public:
   /* lwarx/stwcx. reservation */
   bool resv_valid = false;
   uint32_t resv_addr = 0;
+  /* the checker: the RTL's stwcx. lost it after translating (top.cc resv_lost) */
+  bool resv_lost_late = false;
 
   bool brk = false;           /* halted (exit syscall or error mode) */
   bool error_mode = false;

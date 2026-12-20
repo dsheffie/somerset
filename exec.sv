@@ -503,7 +503,7 @@ module exec(clk,
    logic [`LG_MEM_SCHED_ENTRIES:0] t_mem_cmt_ptr, t_mem_sd_ptr;
    uop_t t_picked_mem_uop;
    logic 	t_mem_issue, t_mem_issue_addr, t_mem_issue_cmt;
-   logic 	t_mem_uq_generic_load, t_mem_uq_plain_store, t_mem_uq_serial, t_mem_uq_old1, t_mem_uq_merge, t_mem_uq_mmureg;
+   logic 	t_mem_uq_generic_load, t_mem_uq_plain_store, t_mem_uq_serial, t_mem_uq_old1, t_mem_uq_merge, t_mem_uq_mmureg, t_mem_uq_stcx;
    /* the issued op, one stage on (AGU) */
    logic [`LG_MEM_SCHED_ENTRIES-1:0] r_mem_uq_lsu_idx;
    logic 	r_mem_uq_lsu_hold, r_mem_uq_commit, r_mem_uq_color;
@@ -789,7 +789,7 @@ module exec(clk,
 	 mem_copy = u;
 	 if(u.ea_upd)
 	   begin
-	      mem_copy.dst_valid = 1'b0;
+	      mem_copy.dst_valid = u.ppc[`PPC_RESV];   /* stwcx.: the l1d's answer */
 	      mem_copy.flags_dst_valid = 1'b0;
 	      mem_copy.is_int = 1'b0;
 	      mem_copy.ea_upd = 1'b0;
@@ -808,6 +808,15 @@ module exec(clk,
 	      int_copy.srcC_valid = 1'b0;
 	      int_copy.is_mem = 1'b0;
 	      int_copy.is_store = 1'b0;
+	      if(u.ppc[`PPC_RESV])
+		begin
+		   /* waits for the l1d's answer (the mem half's register) and
+		    * writes only CR0 */
+		   int_copy.srcA = u.dst;
+		   int_copy.srcA_valid = 1'b1;
+		   int_copy.srcB_valid = 1'b0;
+		   int_copy.dst = 'd0;
+		end
 	   end
       end
    endfunction // int_copy
@@ -3096,8 +3105,8 @@ module exec(clk,
 	    end
 	  P_STWCX:
 	    begin
-	       /* EQ: the store half went out; a faulting one never commits this CR0 */
-	       t_icc_out = {2'b00, int_uop.ea_upd, w_xso_in[1]};
+	       /* EQ: the l1d wrote the store; a faulting one never commits this CR0 */
+	       t_icc_out = {2'b00, int_uop.ea_upd & t_srcA[0], w_xso_in[1]};
 	       t_result = 'd0;
 	       t_wr_int_prf = int_uop.dst_valid;   /* the flag rides the dummy register's write */
 	       t_alu_valid = 1'b1;
@@ -3366,7 +3375,7 @@ module exec(clk,
 			      {w_agu_ea[`M_WIDTH-1:3], w_agu_ea[2:0] ^ w_le_x} : w_agu_ea;
    /* somerset: a store that crosses the 16-byte line: two commits (the l1d's
     * split_hi), after the first drains */
-   wire w_split_st = !w_le_fault & (((mem_uq.op == SW) & (w_agu[3:0] > 4'd12)) |
+   wire w_split_st = !w_le_fault & (((mem_uq.op == SW) & !mem_uq.ppc[`PPC_RESV] & (w_agu[3:0] > 4'd12)) |
 				    ((mem_uq.op == SDC1) & (w_agu[3:0] > 4'd8)) |
 				    ((mem_uq.op == SH) & (w_agu[3:0] == 4'd15)));
 
@@ -3548,17 +3557,20 @@ module exec(clk,
 	 * cache diagnostics) go the same way: held, oldest, performed by the l1d at
 	 * the ROB head (a store's data captured first) */
 	t_mem_uq_mmureg = !asi_is_memory(t_mem_uq.asi);
+	/* and stwcx.: the l1d decides and writes it in one pass, once every older
+	 * store is written */
+	t_mem_uq_stcx = t_mem_uq.ppc[`PPC_RESV] & is_lsu_store(t_mem_uq.op);
 	t_mem_uq_generic_load = (t_mem_uq.op == LW) |
 				(t_mem_uq.op == LB) | (t_mem_uq.op == LBU) |
 				(t_mem_uq.op == LH) | (t_mem_uq.op == LHU) |
 				(t_mem_uq.op == LWC1) |
-				(t_mem_uq.op == LDC1) | t_mem_uq_merge | t_mem_uq_mmureg;
-	t_mem_uq_plain_store = is_lsu_store(t_mem_uq.op) & !t_mem_uq_mmureg;
+				(t_mem_uq.op == LDC1) | t_mem_uq_merge | t_mem_uq_mmureg | t_mem_uq_stcx;
+	t_mem_uq_plain_store = is_lsu_store(t_mem_uq.op) & !t_mem_uq_mmureg & !t_mem_uq_stcx;
 	/* CACHE hit-type line ops (held until the l1d answers): none yet (the MIPS
 	 * CH* ops are gone; PowerPC dcbf/dcbst/dcbi would be these) */
 	t_mem_uq_serial = 1'b0;
 	/* issue only as the oldest op */
-	t_mem_uq_old1 = t_mem_uq_mmureg;
+	t_mem_uq_old1 = t_mem_uq_mmureg | t_mem_uq_stcx;
      end // always_comb
 
    /* LSU state next-values */
@@ -3595,7 +3607,7 @@ module exec(clk,
 	     n_mem_sched_ser[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_serial;
 	     n_mem_sched_old1[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_old1;
 	     n_mem_sched_mg[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_merge |
-										    (t_mem_uq_mmureg & is_lsu_store(t_mem_uq.op));
+										    (t_mem_uq_mmureg & is_lsu_store(t_mem_uq.op)) | t_mem_uq_stcx;
 	     n_mem_sched_ep[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = !r_mem_sched_ep[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
 	  end
 	if(t_mem_issue_addr)
@@ -3977,9 +3989,10 @@ module exec(clk,
 	    end // case: SW
 	  SW:
 	    begin
-	       t_mem_tail.op = MEM_SW;
+	       t_mem_tail.op = mem_uq.ppc[`PPC_RESV] ? MEM_STCX : MEM_SW;
 	       t_mem_tail.is_store = 1'b1;
-	       t_mem_tail.dst_valid = 1'b0;
+	       t_mem_tail.is_atomic = mem_uq.ppc[`PPC_RESV];
+	       t_mem_tail.dst_valid = mem_uq.dst_valid & mem_uq.ppc[`PPC_RESV];
 	       /* somerset: any alignment (w_split_st); --system: a misaligned
 		* stwcx. takes the alignment exception */
 	       t_mem_tail.bad_addr = w_bad_seg_perms | (oea & mem_uq.ppc[`PPC_RESV] & (w_agu[1:0] != 2'd0));

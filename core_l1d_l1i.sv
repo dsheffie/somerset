@@ -104,6 +104,8 @@ module core_l1d_l1i(clk,
 		    snoop_req_ack,
 		    snoop_req_wbinv,
 		    snoop_done,
+		    dma_win_valid,
+		    dma_win_addr,
 		    dbg_head_pc,
 		    dbg_head_status,
 		    dbg_head_fetch_cycle,
@@ -331,6 +333,8 @@ module core_l1d_l1i(clk,
    output logic		 snoop_req_ack;
    input logic 		 snoop_req_wbinv;   /* 1 = WBINV (probe + writeback + invalidate), 0 = discard */
    output logic		 snoop_done;        /* the snoop has fully completed */
+   input logic 		 dma_win_valid;     /* a DMA write is between its two snoops (l2.sv): tie to 0 if unused */
+   input logic [`PA_WIDTH-1:0] dma_win_addr;
    output logic [31:0]  dbg_head_pc;
    output logic [31:0]  dbg_head_status;
    output logic [31:0]  dbg_head_fetch_cycle;
@@ -952,6 +956,8 @@ module core_l1d_l1i(clk,
 		       .snoop_req_valid(snoop_req_valid),
 		       .snoop_req_wbinv(snoop_req_wbinv),
 		       .snoop_done(snoop_done),
+		       .dma_win_valid(dma_win_valid),
+		       .dma_win_addr(dma_win_addr),
 		       .snoop_req_addr(snoop_req_addr),
 		       .snoop_req_ack(snoop_req_ack),
 	       .probe_req(w_probe_req),
@@ -1071,8 +1077,10 @@ module core_l1d_l1i(clk,
    logic [(1<<`LG_ROB_ENTRIES)-1:0] dead_rob_mask;
    
    wire [255:0] w_dbg_l1d_snap;   /* STALL_SNAP: the l1d's debug words (below) */
+   wire 	w_resv_held;          /* core -> l1d: the lwarx reservation */
    l1d dcache (
 	       .clk(clk),
+	       .resv_held(w_resv_held),
 	       .reset(w_reset),
 	       .state(l1d_state),
 	       .nonspec_rob_ptr_valid(nonspec_rob_ptr_valid),
@@ -1278,6 +1286,7 @@ module core_l1d_l1i(clk,
 	     .clk(clk),
 	     .snp_done(snoop_done),
 	     .snp_line(r_snp_line),
+	     .resv_held(w_resv_held),
 	     .reset(w_reset),
 	     .single_step(single_step),
 	     .pmu_sel(pmu_sel[3:0]),

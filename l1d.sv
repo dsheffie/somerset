@@ -26,6 +26,7 @@ import "DPI-C" function void record_l1d(input int req,
 // ancestor): report each committed store-write so henry_tb can compare vs the golden
 // ISS store stream.  Gated by ENABLE_STORE_CHECK (henry_tb only) -- r9999's own
 // ooo_core Verilator build never sees it.
+import "DPI-C" function void resv_lost(input int in_l1d);
 import "DPI-C" function void wr_log(input longint pc, input int rob_ptr,
 				    input longint unsigned addr,
 				    input longint unsigned data, int is_atomic);
@@ -105,6 +106,7 @@ module l1d(clk,
 	   core_mem_wake_valid,
 	   core_mem_st_done_valid,
 	   core_mem_st_done_idx,
+	   resv_held,
 	   lsu_sb,
 	   restart_color,
 	   mem_color_busy,
@@ -287,6 +289,7 @@ module l1d(clk,
    /* a plain-store commit has been written (cache or device): free its LSU slot */
    output logic core_mem_st_done_valid;
    output logic [`LG_MEM_SCHED_ENTRIES-1:0] core_mem_st_done_idx;
+   input logic	resv_held;   /* core.sv r_resv: a stwcx. stores only if it is set */
    input 	lsu_sb_t lsu_sb;
    /* restart color: a request / queued op / response of the other color belongs
     * to a flushed era (commits exempt) -- dropped instead of drained */
@@ -388,7 +391,7 @@ module l1d(clk,
 
       b = 	(r.op == MEM_SB | r.op == MEM_LB | r.op == MEM_LBU | r.op == MEM_LDSTUB);
       s = 	(r.op == MEM_SH | r.op == MEM_LH | r.op == MEM_LHU);
-      w = 	(r.op == MEM_SW | r.op == MEM_LW | r.op == MEM_SWAP | r.op == MEM_CAS);
+      w = 	(r.op == MEM_SW | r.op == MEM_LW | r.op == MEM_SWAP | r.op == MEM_CAS | r.op == MEM_STCX);
       d = 	(r.op == MEM_SD | r.op == MEM_LD);
       
       t_m = b ? 16'h0001 :
@@ -596,6 +599,7 @@ endfunction
 
    logic 				  t_ucld_dead_drop;
    logic 				  t_uccas_err;      /* an uncached casa answered with a bus error */
+   logic 				  t_ucstcx_fail;    /* an uncached stwcx. that lost the reservation */
       
    logic 				  n_is_retry, r_is_retry;
    logic 				  r_q_priority, n_q_priority;
@@ -1117,7 +1121,7 @@ endfunction
 	       begin
 		  r_rob_inflight[{t_mem_head.restart_id, t_mem_head.rob_ptr}] <= 1'b0;
 	       end
-	     if(t_ucld_dead_drop | t_uccas_err)
+	     if(t_ucld_dead_drop | t_uccas_err | t_ucstcx_fail)
 	       begin
 		  r_rob_inflight[{r_req.restart_id, r_req.rob_ptr}] <= 1'b0;
 	       end
@@ -1419,7 +1423,7 @@ endfunction
 	  end
 	else if(r_req2.is_atomic)
 	  begin
-	     /* swap: its rd was captured into its store-buffer data slot */
+	     /* swap, stwcx.: its rd was captured into its store-buffer data slot */
 	     t_mq_push_req.data = r_sb_data[r_req2.lsu_idx];
 	  end
      end
@@ -2674,6 +2678,16 @@ endfunction
 	       t_array_data = merge_cl32(t_data, bswap32(t_cas_wd), r_req.addr[WORD_STOP-1:WORD_START]);
 	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload);
 	    end
+	  MEM_STCX:
+	    begin
+	       /* decided and written in this pass: no probe is taken in between, and
+		* one answered earlier took the line, whose refill comes after the
+		* snoop has cleared the reservation */
+	       t_rsp_data = {63'd0, resv_held};
+	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
+	       t_array_data = resv_held ? merge_cl32(t_data, bswap32(r_req.data[31:0]), r_req.addr[WORD_STOP-1:WORD_START]) : t_data;
+	       t_wr_array = t_hit_cache && (r_is_retry || r_did_reload) && resv_held;
+	    end
 	  default:
 	    begin
 	    end
@@ -3154,6 +3168,7 @@ endfunction
 	n_chop_wait = r_chop_wait;
 	t_ucld_dead_drop = 1'b0;
 	t_uccas_err = 1'b0;
+	t_ucstcx_fail = 1'b0;
 	
 
 	n_q_priority = !r_q_priority;
@@ -3660,6 +3675,14 @@ endfunction
 			 n_core_mem_rsp.bus_err = 1'b1;
 			 n_core_mem_rsp_valid = 1'b1;
 		      end
+		    else if((r_req.cached == 1'b0) && (r_req.op == MEM_STCX) && !resv_held)
+		      begin
+			 t_ucstcx_fail = 1'b1;
+			 n_core_mem_rsp.data = 'd0;
+			 n_core_mem_rsp.dst_valid = r_req.dst_valid;
+			 n_core_mem_rsp.bad_addr = r_req.bad_addr;
+			 n_core_mem_rsp_valid = 1'b1;
+		      end
 		    else if(r_req.cached == 1'b0)
 		      begin
 			 if(r_valid_out && (r_tag_out == r_cache_tag))
@@ -3691,10 +3714,11 @@ endfunction
 			  * performs (write the masked lane, answer the old line): it waits
 			  * in INJECT_UNCACHE_LOAD, where the op case picks the old byte or
 			  * word out of the response.  The store data is the op case's
-			  * t_array_data (0xff in the byte lane, or rd in the word). */
-			 n_state = (r_req.is_store && !r_req.is_atomic) ? INJECT_UNCACHE_STORE : INJECT_UNCACHE_LOAD;
+			  * t_array_data (0xff in the byte lane, or rd in the word).
+			  * An uncached stwcx. is a plain store that is answered. */
+			 n_state = (r_req.is_store && (!r_req.is_atomic || (r_req.op == MEM_STCX))) ? INJECT_UNCACHE_STORE : INJECT_UNCACHE_LOAD;
 			 n_mem_req_valid = 1'b1;
-			 n_mem_req_opcode = r_req.is_atomic ? r_req.op : (r_req.is_store ? MEM_SW : MEM_LW);
+			 n_mem_req_opcode = (r_req.is_atomic && (r_req.op != MEM_STCX)) ? r_req.op : (r_req.is_store ? MEM_SW : MEM_LW);
 			 n_mem_req_addr = {r_req.addr[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
 			 n_mem_req_idx = r_req_idx;
 			 n_mem_req_store_data = t_array_data;
@@ -4034,6 +4058,14 @@ endfunction
 		    //$display("rsp complete, going to active");
 		    n_state = ACTIVE;
 		    n_core_mem_st_done_valid = r_req.commit;
+		    if(!r_req.commit)
+		      begin
+			 /* stwcx. */
+			 n_core_mem_rsp.data = 'd1;
+			 n_core_mem_rsp.dst_valid = r_req.dst_valid;
+			 n_core_mem_rsp.bad_addr = r_req.bad_addr;
+			 n_core_mem_rsp_valid = 1'b1;
+		      end
 		 end
 	    end
 	  INJECT_UNCACHE_LOAD:
@@ -4395,13 +4427,13 @@ endfunction
    always_ff @(negedge clk)
      if(t_wr_array & ((r_req.op == MEM_SB) | (r_req.op == MEM_SH) |
 		      (r_req.op == MEM_SW) | (r_req.op == MEM_SD) |
-		      (r_req.op == MEM_LDSTUB) | (r_req.op == MEM_SWAP) | (r_req.op == MEM_CAS)))
+		      (r_req.op == MEM_LDSTUB) | (r_req.op == MEM_SWAP) | (r_req.op == MEM_CAS) | (r_req.op == MEM_STCX)))
        wr_log(64'(r_req.pc), 32'(r_req.rob_ptr), 64'(r_req.addr),
 	      (r_req.op == MEM_SB) ? {56'd0, r_req.data[7:0]}  :
 	      (r_req.op == MEM_SH) ? {48'd0, r_req.data[15:0]} :
 	      (r_req.op == MEM_LDSTUB) ? 64'hff :
 	      (r_req.op == MEM_CAS) ? {32'd0, t_cas_wd} :
-	      ((r_req.op == MEM_SW) | (r_req.op == MEM_SWAP)) ? {32'd0, r_req.data[31:0]} : r_req.data,
+	      ((r_req.op == MEM_SW) | (r_req.op == MEM_SWAP) | (r_req.op == MEM_STCX)) ? {32'd0, r_req.data[31:0]} : r_req.data,
 	      r_req.is_atomic ? 32'd1 : 32'd0);
    // dirty-set-drop watch: a store's dirty=1 (t_wr_array) is suppressed when a dirty-clear
    // (refill w_cacheable_mem_rsp_valid, or invalidate t_mark_invalid) wins the dc_dirty port.
@@ -4734,6 +4766,18 @@ endfunction
 			   1'b0, 3'(r_park.lsu_idx), 8'(lsu_sb.live)}};
 `else
    assign dbg_l1d_snap = 'd0;
+`endif
+
+`ifdef VERILATOR
+   /* the checker has no snoops: a stwcx. that had the reservation when it
+    * allocated and lost it since (core.sv r_resv_lost) */
+   always_ff@(posedge clk)
+     begin
+	if(!reset && (t_ucstcx_fail || (t_hit_cache && (r_state == ACTIVE) && r_req.cached && (r_req.op == MEM_STCX) && !resv_held)))
+	  begin
+	     resv_lost(1);
+	  end
+     end // always_ff
 `endif
 
 endmodule // l1d
