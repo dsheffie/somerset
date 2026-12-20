@@ -189,6 +189,8 @@ struct dbdma_hw_t;
 class dbdma_rtl_t;
 struct gc_hw_t;
 class gc_rtl_t;
+class scsi_rtl_t;
+struct scsi_hw_t;
 
 /* a channel register (little-endian) as the CPU's access of size bytes sees it */
 static inline uint32_t dbdma_reg_lanes(uint32_t r, uint32_t off, uint32_t size) {
@@ -328,6 +330,19 @@ public:
    * channel is active (it changes hands only when idle) */
   bool curio_dma_rtl(const dbdma_hw_t &hw);
   dbdma_rtl_t *curio_rtl = nullptr;
+  /* ... and then the 53C94 with it (curio_scsi.sv, scsi_rtl.hh), after
+   * curio_dma_rtl and once curio_rtl is quiet.  false: the chip is not idle */
+  bool curio_scsi_rtl(const scsi_hw_t &hw);
+  bool curio_idle() const;
+  scsi_rtl_t *curio_scsi = nullptr;
+  /* pa is a register of Curio's 53C94 (chip, r = its number) or of its DMA
+   * channel (r = the offset) */
+  bool curio_reg(uint32_t pa, bool *chip, uint32_t *r) const {
+    const uint32_t off = pa - gc_base;
+    *chip = (off >> 12) == 0x10;
+    *r = *chip ? ((off >> 4) & 0xf) : (off & 0xff);
+    return (gc_base != 0) and (*chip or ((off >> 8) == 0x80));
+  }
   /* ... and Grand Central's interrupt controller (gc_rtl.hh): the caller flushes
    * gc_rtl once the DMA has landed, before the next record */
   void gc_intc_rtl(const gc_hw_t &hw);

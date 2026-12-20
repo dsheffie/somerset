@@ -8,6 +8,7 @@
 #include "win_service.h"
 #include "dbdma_rtl.hh"
 #include "gc_rtl.hh"
+#include "scsi_rtl.hh"
 #include "sysboard.hh"
 #endif
 #include <cstring>
@@ -259,9 +260,9 @@ static dbdma_hw_t dma_rtl_hw() {
  * ARM's writes to the SoC then go through one queue, a write per cycle: the
  * controller must see what a record did before the record is consumed */
 static gc_rtl_t *g_gc_rtl = nullptr;
-enum {AXI_GC_BASE = 0x100, AXI_GC_DATA, AXI_GC_CMD};
+enum {AXI_GC_BASE = 0x100, AXI_GC_DATA, AXI_GC_CMD, AXI_DMA_DATA, AXI_DMA_CMD, AXI_SCSI_ANS, AXI_SCSI_CTL};
 static std::deque<std::pair<uint32_t, uint32_t>> g_axi_wr;
-static uint64_t g_gc_lds = 0, g_gc_sts = 0;
+static uint64_t g_gc_lds = 0, g_gc_sts = 0, g_sc_lds = 0, g_sc_sts = 0;
 static gc_hw_t gc_rtl_hw() {
   gc_hw_t hw;
   hw.cmd = [](uint32_t data, uint32_t cmd) {
@@ -277,6 +278,35 @@ static gc_hw_t gc_rtl_hw() {
   hw.dma_pending = []() {
     return not g_dma_lines.empty() or dma_rtl_busy();
   };
+  return hw;
+}
+
+/* Curio's 53C94 and its channel in RTL (curio_scsi.sv, scsi_rtl.hh) */
+static scsi_rtl_t *g_scsi = nullptr;
+static scsi_hw_t scsi_rtl_hw() {
+  scsi_hw_t hw;
+  hw.cmd = [](uint32_t data, uint32_t cmd) {
+    g_axi_wr.push_back({AXI_DMA_DATA, data});
+    g_axi_wr.push_back({AXI_DMA_CMD, cmd});
+  };
+  hw.ack = []() -> uint32_t {
+    return g_tb->scsi_ack;
+  };
+  hw.ack_data = []() -> uint32_t {
+    return g_tb->scsi_ack_data;
+  };
+  hw.req = []() -> uint32_t {
+    return g_tb->scsi_req;
+  };
+  hw.ans = [](uint32_t v) {
+    g_axi_wr.push_back({AXI_SCSI_ANS, v});
+  };
+  hw.ctl = [](uint32_t v) {
+    g_axi_wr.push_back({AXI_SCSI_CTL, v});
+  };
+  hw.stat = dma_rtl_hw().stat;
+  hw.in = g_stg + DMA_STG_IN;
+  hw.out = g_stg + DMA_STG_OUT;
   return hw;
 }
 
@@ -337,6 +367,10 @@ static void axi_write(uint32_t reg, uint32_t v) {
     case AXI_GC_BASE: g_tb->gc_base = v; break;
     case AXI_GC_DATA: g_tb->gc_cmd_data = v; break;
     case AXI_GC_CMD: g_tb->gc_cmd = v; break;
+    case AXI_DMA_DATA: g_tb->dma_cmd_data = v; break;
+    case AXI_DMA_CMD: g_tb->dma_cmd = v; break;
+    case AXI_SCSI_ANS: g_tb->scsi_ans = v; break;
+    case AXI_SCSI_CTL: g_tb->scsi_ctl = v; break;
     default: abort();
     }
 }
@@ -347,30 +381,33 @@ static void axi_step() {
   }
 }
 static void win_doorbell(void *, uint32_t reg, uint32_t v) {
-  if(g_gc_rtl) {
+  if(g_gc_rtl or g_scsi) {
     g_axi_wr.push_back({reg, v});
   }
   else {
     axi_write(reg, v);
   }
 }
-/* after the clock edge: a register access gc_intc served.  The checker replays
- * the load, as the window's */
-static void gc_cpu_sample() {
-  if(not g_tb->gc_cpu_done) {
+/* after the clock edge: a register access gc_intc or curio_scsi served.  The
+ * checker replays the load, as the window's */
+static void dev_cpu_sample() {
+  if(not g_tb->dev_cpu_done) {
     return;
   }
-  if(g_tb->gc_cpu_store) {
-    ++g_gc_sts;
+  const bool gc = (g_tb->dev_cpu_addr & 0x1ffffu) == 0x20;
+  if(g_tb->dev_cpu_store) {
+    ++(gc ? g_gc_sts : g_sc_sts);
     return;
   }
-  ++g_gc_lds;
+  ++(gc ? g_gc_lds : g_sc_lds);
   if(g_dev_ld_on) {
     dev_ld_t rec;
-    rec.la = (g_tb->gc_base & ~0x1ffffu) + 0x20;
-    const uint32_t o = 4 * g_tb->gc_cpu_reg, v = g_tb->gc_cpu_rdata;
-    rec.mask = 0xfu << o;
-    memcpy(rec.by + o, &v, 4);
+    rec.la = g_tb->dev_cpu_addr & ~15u;
+    rec.mask = g_tb->dev_cpu_mask;
+    const uint32_t v = g_tb->dev_cpu_rdata;
+    for(uint32_t o = 0; o < 16; o += 4) {
+      memcpy(rec.by + o, &v, 4);
+    }
     g_dev_ld.push_back(rec);
   }
 }
@@ -759,7 +796,7 @@ int main(int argc, char **argv) {
   std::string mac_rom, cdr, hd, input, fbdump, nvram;
   uint64_t ff_icnt = 0;
   uint32_t nack_every = 0;
-  bool dma_model = false, gc_model = false;
+  bool dma_model = false, gc_model = false, scsi_model = false;
   uint32_t snoop_every = 0, snoop_line = 0x820, win_lat = 0;
   uint64_t win_next = 0;
   uint64_t max_cycle = 1UL << 34, max_icnt = 1UL << 40, mem_lat = 2, heartbeat = 1UL << 36;
@@ -793,6 +830,7 @@ int main(int argc, char **argv) {
       ("win-lat", po::value<uint32_t>(&win_lat), "debug: serve a window record at most every N cycles, as the ARM's latency does")
       ("gc-model", po::bool_switch(&gc_model), "--mac: Grand Central's interrupt controller is the board model's, not the RTL's")
       ("dma-model", po::bool_switch(&dma_model), "--mac: Curio's DBDMA channel is the board model's (mac_dbdma.cc), not the RTL's")
+      ("scsi-model", po::bool_switch(&scsi_model), "--mac: Curio's 53C94 is the board model's (mac_scsi.cc), not the RTL's")
       ("ff", po::value<uint64_t>(&ff_icnt), "run this many instructions on the ISS first, then resume the RTL from there (--mac, or -s with a kernel)")
 #endif
       ("vcd", po::value<std::string>(&vcd), "debug: dump a VCD window to this file (needs a --trace model: make VFLAGS_EXTRA=--trace)")
@@ -816,6 +854,9 @@ int main(int argc, char **argv) {
     std::cerr << "command-line error : " << e.what() << "\n";
     return -1;
   }
+#ifdef KANSAS_SOC
+  scsi_model = scsi_model or dma_model or gc_model;   /* the RTL's 53C94 needs both */
+#endif
   if(not bplog.empty()) {
     g_bplog = fopen(bplog.c_str(), "w");
   }
@@ -950,8 +991,9 @@ int main(int argc, char **argv) {
       /* fast-forward: the ISS runs with the board (iss_main.cc's loop), which
        * then simply carries on as the RTL's.  The RTL takes the CPU state at
        * reset (g_ckpt), the checker a copy of it and of RAM.  From here the
-       * timebase and DEC are the core's (TB_CYCLES), starting from the board's */
-      while(s->icnt < ff_icnt and not s->brk) {
+       * timebase and DEC are the core's (TB_CYCLES), starting from the board's.
+       * (the RTL's 53C94 takes over only from an idle one) */
+      while((s->icnt < ff_icnt or (not scsi_model and not s->mac->curio_idle())) and not s->brk) {
 	const uint64_t ic = s->icnt;
 	execPPC(s);
 	s->mac->after_insn(s->icnt != ic, s->sync_exc);
@@ -1067,6 +1109,8 @@ int main(int argc, char **argv) {
   tb->dma_inval_addr = 0;
   tb->dma_cmd_data = 0;
   tb->dma_cmd = 0;
+  tb->scsi_ctl = 0;
+  tb->scsi_ans = 0;
   tb->gc_base = 0;
   tb->gc_cmd_data = 0;
   tb->gc_cmd = 0;
@@ -1099,6 +1143,20 @@ int main(int argc, char **argv) {
     while(g_dma_rtl->busy()) {   /* the ISS's channel registers, after --ff */
       g_dma_rtl->step();
       clock_tb(tb.get());
+    }
+    if(not scsi_model) {
+      if(not s->mac->curio_scsi_rtl(scsi_rtl_hw())) {
+	std::cerr << "Curio's 53C94 is not idle at the --ff point: choose another, or --scsi-model\n";
+	return -1;
+      }
+      g_dma_rtl = nullptr;
+      g_scsi = s->mac->curio_scsi;
+      while(g_scsi->busy() or not g_axi_wr.empty()) {
+	axi_step();
+	g_scsi->step();
+	tb->eval();
+	clock_tb(tb.get());
+      }
     }
   }
   if(s->mac and not gc_model) {
@@ -1135,7 +1193,7 @@ int main(int argc, char **argv) {
 #endif
 #ifdef KANSAS_SOC
     snoop_sample();
-    gc_cpu_sample();
+    dev_cpu_sample();
 #endif
 
     if(tb->retire_reg_valid) {
@@ -1531,6 +1589,14 @@ int main(int argc, char **argv) {
       g_dma_rtl->step();
       last_retire = 0;
     }
+    scsi_rtl_t::next_t scsi_next = scsi_rtl_t::GO;
+    if(g_scsi) {
+      if(g_scsi->target()) {
+	last_retire = 0;
+      }
+      g_scsi->step();
+      scsi_next = g_scsi->next(&g_win);
+    }
     /* the ARM (kansas_arm's snoop_line): while a snoop waits, the window's held
      * load is NACKed so the L2 can take it; --nack-every NACKs some anyway */
     {
@@ -1546,7 +1612,7 @@ int main(int argc, char **argv) {
 	}
       }
       /* (with writes in flight the held load may be answered already) */
-      if((g_snoop_req or dma_rtl_busy()) and g_axi_wr.empty()) {
+      if((g_snoop_req or dma_rtl_busy() or (scsi_next == scsi_rtl_t::NACK)) and g_axi_wr.empty()) {
 	win_nack_held(&g_win, held);
       }
     }
@@ -1556,15 +1622,22 @@ int main(int argc, char **argv) {
       g_dma_lines.push_back(d);
     }
     /* the ARM: drain the capture ring into the board, once DMA has landed */
-    while(g_dma_lines.empty() and not dma_rtl_busy()) {
-      if(g_gc_rtl) {
+    while((scsi_next == scsi_rtl_t::GO_LOAD) or
+	  ((scsi_next == scsi_rtl_t::GO) and g_dma_lines.empty() and not dma_rtl_busy())) {
+      if(g_gc_rtl and g_dma_lines.empty()) {
 	g_gc_rtl->flush();
       }
-      if(not g_axi_wr.empty() or (globals::cycle < win_next) or not win_service_one(&g_win)) {
+      if((scsi_next != scsi_rtl_t::GO_LOAD) and (not g_axi_wr.empty() or (globals::cycle < win_next))) {
+	break;
+      }
+      if(not win_service_one(&g_win)) {
 	break;
       }
       win_next = globals::cycle + win_lat;
       last_retire = 0;
+      if(g_scsi) {
+	scsi_next = g_scsi->next(&g_win);
+      }
     }
     snoop_drive();
     if(not g_dma_lines.empty()) {
@@ -1711,6 +1784,14 @@ int main(int argc, char **argv) {
       std::cout << "interrupt controller: " << g_gc_rtl->n_ops << " operations from the ARM, " << g_gc_lds
 		<< " loads and " << g_gc_sts << " stores served in the SoC; events " << std::hex << tb->gc_events
 		<< " mask " << tb->gc_mask << " levels " << tb->gc_levels << " base " << tb->gc_base << std::dec << "\n";
+    }
+    if(g_scsi) {
+      fprintf(stderr, "53C94: %llu loads and %llu stores served in the SoC, %u loads retried; %llu register accesses from the window; "
+	      "%llu requests to the targets, %llu bytes in, %llu out, %llu register quads\n",
+	      static_cast<unsigned long long>(g_sc_lds), static_cast<unsigned long long>(g_sc_sts), tb->dev_cpu_retries,
+	      static_cast<unsigned long long>(g_scsi->n_accs), static_cast<unsigned long long>(g_scsi->n_reqs),
+	      static_cast<unsigned long long>(g_scsi->n_in), static_cast<unsigned long long>(g_scsi->n_out),
+	      static_cast<unsigned long long>(g_scsi->n_quads));
     }
     if(g_dma_rtl) {
       fprintf(stderr, "DBDMA engine: %llu commands, %llu bytes in, %llu out, %llu register quads\n",

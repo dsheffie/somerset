@@ -8,6 +8,7 @@
 #include "mac_board.hh"
 #include "dbdma_rtl.hh"
 #include "gc_rtl.hh"
+#include "scsi_rtl.hh"
 #include "mac_scsi.hh"
 #include "mac_53c94.hh"
 #include "mac_swim3.hh"
@@ -746,7 +747,8 @@ uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
       return snd_out_dma->reg_read(off & 0xff, size);
     }
     if(ch == 0) {
-      return curio_rtl ? curio_rtl->reg_read(off & 0xff, size) : curio_dma->reg_read(off & 0xff, size);
+      return curio_scsi ? curio_scsi->reg_read(off & 0xff, size) :
+	curio_rtl ? curio_rtl->reg_read(off & 0xff, size) : curio_dma->reg_read(off & 0xff, size);
     }
     if(ch == 1) {
       return floppy_dma->reg_read(off & 0xff, size);
@@ -844,7 +846,10 @@ void mac_board_t::gc_st(uint32_t off, uint32_t size, uint64_t v) {
     }
     if(ch == 0) {
       scsi_curio_bus->log_ev(now(), 'C', off & 0xff, static_cast<uint32_t>(v));
-      if(curio_rtl) {
+      if(curio_scsi) {
+	curio_scsi->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
+      }
+      else if(curio_rtl) {
 	curio_rtl->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
       }
       else {
@@ -1341,6 +1346,25 @@ bool mac_board_t::curio_dma_rtl(const dbdma_hw_t &hw) {
   curio_rtl = new dbdma_rtl_t(this, curio, 1u << 0x00, hw);
   curio->channel = curio_rtl;
   return curio_rtl->handoff(curio_dma->regs());
+}
+
+bool mac_board_t::curio_idle() const {
+  std::vector<std::pair<uint8_t, uint8_t>> r;
+  return curio->idle_regs(&r) and (scsi_curio_bus->current_phase() == PH_BUS_FREE) and
+    not (curio_dma->regs().stat & 0x0400u) and not (gc_int_levels & (1u << 0x0c));
+}
+
+bool mac_board_t::curio_scsi_rtl(const scsi_hw_t &hw) {
+  std::vector<std::pair<uint8_t, uint8_t>> r;
+  if(not curio->idle_regs(&r) or scsi_curio_bus->current_phase() != PH_BUS_FREE) {
+    return false;
+  }
+  delete curio;
+  delete curio_rtl;
+  curio_rtl = nullptr;
+  curio = curio_scsi = new scsi_rtl_t(this, scsi_curio_bus, hw);
+  curio_scsi->handoff(r, curio_dma->regs());
+  return true;
 }
 
 void mac_board_t::gc_intc_rtl(const gc_hw_t &hw) {

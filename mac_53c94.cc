@@ -222,6 +222,14 @@ uint8_t ncr53c94_t::live_phase() {
  * host reads the interrupt status */
 void ncr53c94_t::complete(uint8_t why) {
   state = IDLE;
+  /* what the channel can still give or take goes first, so that what is left in
+   * the FIFO does not depend on when the last byte moved (the RTL waits for it) */
+  if(dma_dir == DMA_OUT) {
+    fill_by_dma();
+  }
+  else if(dma_dir == DMA_IN) {
+    drain_by_dma();
+  }
   istatus |= why;
   dma_dir = DMA_NONE;
   if((config2 & C2_FE) and not latched) {
@@ -307,7 +315,7 @@ uint8_t ncr53c94_t::read(uint8_t reg) {
       if(n_fifo) {
 	v = fifo[0];
 	pop(1);
-	update_drq();
+	fill_by_dma();   /* (room again, in whatever state) */
 	kick();
       }
       break;
@@ -441,13 +449,16 @@ void ncr53c94_t::start_command() {
     {
     case CM_NOP:
       need_nop = false;
+      fill_by_dma();   /* (a reloaded counter lets a running transfer take more) */
+      kick();
       pop_command();
       break;
     case CM_FLUSH_FIFO:
       need_nop = false;
       n_fifo = 0;
       fifo[0] = 0;
-      update_drq();
+      fill_by_dma();
+      kick();   /* (a transfer that goes on takes more) */
       pop_command();
       break;
     case CM_RESET:
@@ -487,6 +498,9 @@ void ncr53c94_t::start_command() {
       break;
     case CI_XFER:
       (void)port.req();   /* (the target settles on a phase) */
+      if(not initiator) {
+	break;   /* ... or leaves: disconnected() has ended the command */
+      }
       xfr_phase = port.phase();
       dma_dir = not dma_command ? DMA_NONE :
 	(xfr_phase == PH_DATA_IN or xfr_phase == PH_STATUS or xfr_phase == PH_MESSAGE_IN) ? DMA_IN : DMA_OUT;
@@ -521,7 +535,9 @@ void ncr53c94_t::start_command() {
 }
 
 /* ---- DMA ---- */
+/* (DREQ rises before a byte moves: the channel's status shows it at command end) */
 void ncr53c94_t::fill_by_dma() {
+  update_drq();
   while(dma_dir == DMA_OUT and not (status & S_TC0) and n_fifo < FIFO_SZ and channel->dma_is_ready()) {
     const int before = n_fifo;
     channel->xfer_retry();
@@ -533,6 +549,7 @@ void ncr53c94_t::fill_by_dma() {
 }
 
 void ncr53c94_t::drain_by_dma() {
+  update_drq();
   while(dma_dir == DMA_IN and n_fifo and channel->dma_is_ready()) {
     const int before = n_fifo;
     channel->xfer_retry();
@@ -554,6 +571,7 @@ int ncr53c94_t::xfer_to(uint8_t *buf, int len) {
   push(buf, n);
   count(n);
   bus->log_ev(board->now(), 'U', n, tcounter);
+  update_drq();
   kick();
   return n;
 }
@@ -569,6 +587,7 @@ int ncr53c94_t::xfer_from(uint8_t *buf, int len) {
   memcpy(buf, fifo, n);
   pop(n);
   bus->log_ev(board->now(), 'D', n, tcounter);
+  update_drq();
   kick();
   return n;
 }
@@ -711,15 +730,22 @@ void ncr53c94_t::step() {
       const int n = in ? port.take(z, lim) : port.give(z, lim);
       count(n);
       if(not dma_command or (status & S_TC0)) {
-	complete(I_FUNCTION);
+	state = PAD_END;
+	step();
       }
       else {
 	wait(n * BYTE_NS);
       }
       break;
     }
+    case PAD_END:   /* (the target may have a whole CDB now) */
+      if(not port.deciding()) {
+	complete(I_FUNCTION);
+      }
+      break;
     case CPL_STATUS:
     case CPL_MSG: {
+      drain_by_dma();   /* (it may have started with the FIFO full) */
       if(not port.req() or n_fifo == FIFO_SZ) {
 	break;
       }

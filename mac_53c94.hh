@@ -22,6 +22,10 @@ public:
   int avail();
   int take(uint8_t *dst, int n);
   int give(const uint8_t *src, int n);
+  /* it has the CDB and has not said what comes next */
+  bool deciding() const {
+    return taken and phase() == PH_COMMAND and last_phase == PH_COMMAND;
+  }
   void atn(bool on);
   /* the initiator drops the ACK it held on a MESSAGE IN byte */
   void ack();
@@ -65,7 +69,7 @@ private:
     SEL_MSG,         /* connected: send the message bytes */
     SEL_CDB,         /* send the CDB until the phase changes */
     XFER, XFER_DRAIN,
-    PAD,
+    PAD, PAD_END,
     CPL_STATUS, CPL_MSG,
     ACCEPT_WAIT,     /* Message Accepted: the next REQ or bus free */
   };

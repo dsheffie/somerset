@@ -162,6 +162,14 @@ public:
   bool pull_data(int id, uint8_t *dst, int size);
   bool push_data(int id, const uint8_t *src, int size);
   int target_xfer_data();
+  /* the IDs a device answers, but for id's own */
+  uint8_t present(int id) const {
+    uint8_t m = 0;
+    for(int i = 0; i < SCSI_MAX_DEVS; i++) {
+      m |= static_cast<uint8_t>(((devices[i] != nullptr) and (i != id)) ? (1 << i) : 0);
+    }
+    return m;
+  }
   scsi_phys_dev_t *target() {
     return devices[target_id];
   }
@@ -313,6 +321,10 @@ public:
   scsi_chip_t(mac_board_t *b, int id) : scsi_phys_dev_t(b, id) {}
   virtual uint8_t read(uint8_t reg) = 0;
   virtual void write(uint8_t reg, uint8_t v) = 0;
+  /* nothing under way, no interrupt: what to write to another one for it to go on */
+  virtual bool idle_regs(std::vector<std::pair<uint8_t, uint8_t>> *) const {
+    return false;
+  }
   std::function<void(uint8_t)> drq_cb;
   mac_dma_chan_t *channel = nullptr;
   /* debug: hold a rising interrupt this long (ns), as a slow bus would (the
@@ -334,6 +346,22 @@ public:
   void process_command() override {}
   int xfer_from(uint8_t *buf, int len) override;
   int xfer_to(uint8_t *buf, int len) override;
+  bool idle_regs(std::vector<std::pair<uint8_t, uint8_t>> *r) const override {
+    if(cmd_fifo_pos or irq or int_status or my_timer.active or
+       seq_timer.active or irq_hold_timer.active) {
+      return false;
+    }
+    *r = {{0, static_cast<uint8_t>(set_xfer_count)}, {1, static_cast<uint8_t>(set_xfer_count >> 8)}, {4, target_id},
+	  {5, sel_timeout}, {6, sync_period}, {7, sync_offset}, {8, static_cast<uint8_t>(config1 | 7)}, {9, clk_factor},
+	  {0xb, config2}, {0xc, config3}, {0xd, config4}};
+    for(int i = 0; i < data_fifo_pos; i++) {
+      r->push_back({2, data_fifo[i]});
+    }
+    if(on_reset) {
+      r->insert(r->begin(), {3, 0x02});   /* Reset Device: it waits for a NOP */
+    }
+    return true;
+  }
 
 private:
   struct seq_desc_t {

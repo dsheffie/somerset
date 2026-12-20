@@ -116,6 +116,28 @@ static inline uint32_t win_rd32(const win_svc_t *w, uint32_t off) {
   return *reinterpret_cast<volatile const uint32_t*>(w->stg + off);
 }
 
+/* the next record is a load that was not NACKed: its address */
+static inline bool win_peek_read(const win_svc_t *w, uint64_t *pa) {
+  if(win_rd32(w, WIN_PROD) == w->cons) {
+    return false;
+  }
+  win_rmb();
+  const uint32_t rec = WIN_RING + 16 * (w->cons & (WIN_N - 1));
+  const uint64_t h = static_cast<uint64_t>(win_rd32(w, rec)) |
+    (static_cast<uint64_t>(win_rd32(w, rec + 4)) << 32);
+  const uint32_t mask = static_cast<uint32_t>((h >> 55) & 0xff);
+  if(not (h >> 63) or (mask == 0) or
+     ((w->nq_tail != w->nq_head) and (w->nackq[w->nq_head & (WIN_N - 1)] == (h & 0x3fff)))) {
+    return false;
+  }
+  *pa = (((h >> 14) & ((1ULL << 41) - 1)) << 3) + __builtin_ctz(mask);
+  return true;
+}
+/* that load is no longer to be NACKed: its read has side effects and has begun */
+static inline void win_hold(win_svc_t *w) {
+  w->cur = ((w->cons + 1) & 0x3fff) | (1u << 31);
+}
+
 /* serve the next record, if one is published; false when the ring is empty */
 static inline bool win_service_one(win_svc_t *w) {
   const uint32_t prod = win_rd32(w, WIN_PROD);
