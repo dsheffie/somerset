@@ -187,6 +187,8 @@ public:
 
 struct dbdma_hw_t;
 class dbdma_rtl_t;
+struct gc_hw_t;
+class gc_rtl_t;
 
 /* a channel register (little-endian) as the CPU's access of size bytes sees it */
 static inline uint32_t dbdma_reg_lanes(uint32_t r, uint32_t off, uint32_t size) {
@@ -326,6 +328,10 @@ public:
    * channel is active (it changes hands only when idle) */
   bool curio_dma_rtl(const dbdma_hw_t &hw);
   dbdma_rtl_t *curio_rtl = nullptr;
+  /* ... and Grand Central's interrupt controller (gc_rtl.hh): the caller flushes
+   * gc_rtl once the DMA has landed, before the next record */
+  void gc_intc_rtl(const gc_hw_t &hw);
+  gc_rtl_t *gc_rtl = nullptr;
   uint32_t gc_mask_dbg() const;
   uint32_t gc_events_dbg() const;
   uint32_t dbg_post_ack = 0;   /* SCSI_DBG: print this many device loads after a 53C94 ack */
@@ -509,6 +515,7 @@ private:
    * NVRAM (8KB, 32 bytes per page of its high address register) */
   uint32_t gc_int_events = 0, gc_int_mask = 0, gc_int_levels = 0;
   bool gc_cpu_int_latch = false;
+  void gc_sync();
   void gc_signal_cpu_int();
   void gc_clear_cpu_int();
   /* sound out: DMA channel 8 into AWACS (the Screamer's registers), drained

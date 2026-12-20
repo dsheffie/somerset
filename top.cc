@@ -7,6 +7,7 @@
 #include "mac_board.hh"
 #include "win_service.h"
 #include "dbdma_rtl.hh"
+#include "gc_rtl.hh"
 #include "sysboard.hh"
 #endif
 #include <cstring>
@@ -254,6 +255,31 @@ static dbdma_hw_t dma_rtl_hw() {
   return hw;
 }
 
+/* Grand Central's interrupt controller in RTL (gc_intc.sv, gc_rtl.hh).  The
+ * ARM's writes to the SoC then go through one queue, a write per cycle: the
+ * controller must see what a record did before the record is consumed */
+static gc_rtl_t *g_gc_rtl = nullptr;
+enum {AXI_GC_BASE = 0x100, AXI_GC_DATA, AXI_GC_CMD};
+static std::deque<std::pair<uint32_t, uint32_t>> g_axi_wr;
+static uint64_t g_gc_lds = 0, g_gc_sts = 0;
+static gc_hw_t gc_rtl_hw() {
+  gc_hw_t hw;
+  hw.cmd = [](uint32_t data, uint32_t cmd) {
+    g_axi_wr.push_back({AXI_GC_DATA, data});
+    g_axi_wr.push_back({AXI_GC_CMD, cmd});
+  };
+  hw.stat = [](int i) -> uint32_t {
+    return (i == 0) ? g_tb->gc_events : (i == 1) ? g_tb->gc_mask : g_tb->gc_levels;
+  };
+  hw.base = [](uint32_t base) {
+    g_axi_wr.push_back({AXI_GC_BASE, base});
+  };
+  hw.dma_pending = []() {
+    return not g_dma_lines.empty() or dma_rtl_busy();
+  };
+  return hw;
+}
+
 /* lane 0: the byte at a DDR offset */
 static uint8_t *ddr_byte(uint32_t a) {
   if((a - WIN_STG_PA) < STG_SIZE) {
@@ -301,15 +327,52 @@ static void lane1_step() {
   }
 }
 
-static void win_doorbell(void *, uint32_t reg, uint32_t v) {
+static void axi_write(uint32_t reg, uint32_t v) {
   switch(reg)
     {
     case WIN_DB_ANS_LO: g_tb->win_ans_lo = v; break;
     case WIN_DB_ANS_HI: g_tb->win_ans_hi = v; break;
     case WIN_DB_ANS_SEQ: g_tb->win_ans_seq = v; break;
     case WIN_DB_CONS: g_tb->win_cons = v; break;
+    case AXI_GC_BASE: g_tb->gc_base = v; break;
+    case AXI_GC_DATA: g_tb->gc_cmd_data = v; break;
+    case AXI_GC_CMD: g_tb->gc_cmd = v; break;
     default: abort();
     }
+}
+static void axi_step() {
+  if(not g_axi_wr.empty()) {
+    axi_write(g_axi_wr.front().first, g_axi_wr.front().second);
+    g_axi_wr.pop_front();
+  }
+}
+static void win_doorbell(void *, uint32_t reg, uint32_t v) {
+  if(g_gc_rtl) {
+    g_axi_wr.push_back({reg, v});
+  }
+  else {
+    axi_write(reg, v);
+  }
+}
+/* after the clock edge: a register access gc_intc served.  The checker replays
+ * the load, as the window's */
+static void gc_cpu_sample() {
+  if(not g_tb->gc_cpu_done) {
+    return;
+  }
+  if(g_tb->gc_cpu_store) {
+    ++g_gc_sts;
+    return;
+  }
+  ++g_gc_lds;
+  if(g_dev_ld_on) {
+    dev_ld_t rec;
+    rec.la = (g_tb->gc_base & ~0x1ffffu) + 0x20;
+    const uint32_t o = 4 * g_tb->gc_cpu_reg, v = g_tb->gc_cpu_rdata;
+    rec.mask = 0xfu << o;
+    memcpy(rec.by + o, &v, 4);
+    g_dev_ld.push_back(rec);
+  }
 }
 /* a record's lanes are in address order; the board's values are big-endian */
 static uint64_t win_dev_read(void *, uint64_t pa, uint32_t bytes) {
@@ -696,8 +759,9 @@ int main(int argc, char **argv) {
   std::string mac_rom, cdr, hd, input, fbdump, nvram;
   uint64_t ff_icnt = 0;
   uint32_t nack_every = 0;
-  bool dma_model = false;
-  uint32_t snoop_every = 0, snoop_line = 0x820;
+  bool dma_model = false, gc_model = false;
+  uint32_t snoop_every = 0, snoop_line = 0x820, win_lat = 0;
+  uint64_t win_next = 0;
   uint64_t max_cycle = 1UL << 34, max_icnt = 1UL << 40, mem_lat = 2, heartbeat = 1UL << 36;
   try {
     po::options_description desc("Options");
@@ -726,6 +790,8 @@ int main(int argc, char **argv) {
       ("snoop-every", po::value<uint32_t>(&snoop_every), "debug: snoop (WBINV) --snoop-line every N cycles, as kansas_arm's mouse steering does")
       ("snoop-line", po::value<uint32_t>(&snoop_line), "debug: the line --snoop-every snoops (default 0x820, the Mac's RawMouse)")
       ("nack-every", po::value<uint32_t>(&nack_every), "debug: NACK every Nth held window load (the L2 re-issues it), as a DMA's snoop does")
+      ("win-lat", po::value<uint32_t>(&win_lat), "debug: serve a window record at most every N cycles, as the ARM's latency does")
+      ("gc-model", po::bool_switch(&gc_model), "--mac: Grand Central's interrupt controller is the board model's, not the RTL's")
       ("dma-model", po::bool_switch(&dma_model), "--mac: Curio's DBDMA channel is the board model's (mac_dbdma.cc), not the RTL's")
       ("ff", po::value<uint64_t>(&ff_icnt), "run this many instructions on the ISS first, then resume the RTL from there (--mac, or -s with a kernel)")
 #endif
@@ -1001,6 +1067,9 @@ int main(int argc, char **argv) {
   tb->dma_inval_addr = 0;
   tb->dma_cmd_data = 0;
   tb->dma_cmd = 0;
+  tb->gc_base = 0;
+  tb->gc_cmd_data = 0;
+  tb->gc_cmd = 0;
 #else
   tb->mem_rsp_bad = 0;
 #endif
@@ -1032,6 +1101,15 @@ int main(int argc, char **argv) {
       clock_tb(tb.get());
     }
   }
+  if(s->mac and not gc_model) {
+    s->mac->gc_intc_rtl(gc_rtl_hw());
+    g_gc_rtl = s->mac->gc_rtl;
+    while(not g_axi_wr.empty()) {
+      axi_step();
+      tb->eval();   /* the inputs settle before the edge */
+      clock_tb(tb.get());
+    }
+  }
 #endif
   for(int k = 0; k < 2; k++) {
     tb->resume = 1;
@@ -1057,6 +1135,7 @@ int main(int argc, char **argv) {
 #endif
 #ifdef KANSAS_SOC
     snoop_sample();
+    gc_cpu_sample();
 #endif
 
     if(tb->retire_reg_valid) {
@@ -1399,8 +1478,9 @@ int main(int argc, char **argv) {
     }
 
 #ifdef KANSAS_SOC
-    /* what the ARM tells the SoC: Grand Central's interrupt output, and
-     * Control's frame buffer */
+    /* what the ARM tells the SoC: the interrupt output (a board model's own
+     * controller: --sys, --gc-model), and Control's frame buffer */
+    axi_step();
     tb->ext_irq = s->ext_int and g_dma_lines.empty() and not dma_rtl_busy();
     tb->vram_base = s->mac ? s->mac->soc_vram_base() : 0;
     tb->vram_wide = s->mac ? s->mac->soc_vram_wide() : 0;
@@ -1465,7 +1545,8 @@ int main(int argc, char **argv) {
 	  }
 	}
       }
-      if(g_snoop_req or dma_rtl_busy()) {
+      /* (with writes in flight the held load may be answered already) */
+      if((g_snoop_req or dma_rtl_busy()) and g_axi_wr.empty()) {
 	win_nack_held(&g_win, held);
       }
     }
@@ -1475,7 +1556,14 @@ int main(int argc, char **argv) {
       g_dma_lines.push_back(d);
     }
     /* the ARM: drain the capture ring into the board, once DMA has landed */
-    while(g_dma_lines.empty() and not dma_rtl_busy() and win_service_one(&g_win)) {
+    while(g_dma_lines.empty() and not dma_rtl_busy()) {
+      if(g_gc_rtl) {
+	g_gc_rtl->flush();
+      }
+      if(not g_axi_wr.empty() or (globals::cycle < win_next) or not win_service_one(&g_win)) {
+	break;
+      }
+      win_next = globals::cycle + win_lat;
       last_retire = 0;
     }
     snoop_drive();
@@ -1619,6 +1707,11 @@ int main(int argc, char **argv) {
   if(s->mac) {
     s->mac->report();
 #ifdef KANSAS_SOC
+    if(g_gc_rtl) {
+      std::cout << "interrupt controller: " << g_gc_rtl->n_ops << " operations from the ARM, " << g_gc_lds
+		<< " loads and " << g_gc_sts << " stores served in the SoC; events " << std::hex << tb->gc_events
+		<< " mask " << tb->gc_mask << " levels " << tb->gc_levels << " base " << tb->gc_base << std::dec << "\n";
+    }
     if(g_dma_rtl) {
       fprintf(stderr, "DBDMA engine: %llu commands, %llu bytes in, %llu out, %llu register quads\n",
 	      static_cast<unsigned long long>(g_dma_rtl->n_cmds), static_cast<unsigned long long>(g_dma_rtl->n_in),

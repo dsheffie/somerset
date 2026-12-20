@@ -7,6 +7,7 @@
 #include <set>
 #include "mac_board.hh"
 #include "dbdma_rtl.hh"
+#include "gc_rtl.hh"
 #include "mac_scsi.hh"
 #include "mac_53c94.hh"
 #include "mac_swim3.hh"
@@ -41,6 +42,9 @@ mac_board_t::mac_board_t(state_t *s) : s(s) {
   gc_dev.on_bar = [this](int n) {
     if(n == 0 and gc_base != (gc_dev.bars[0] & ~0xfu)) {
       gc_base = gc_dev.bars[0] & ~0xfu;
+      if(gc_rtl) {
+	gc_rtl->set_base(gc_base);
+      }
       fprintf(stderr, "MAC: Grand Central at %08x\n", gc_base);
     }
   };
@@ -113,6 +117,7 @@ mac_board_t::~mac_board_t() {
   }
   delete curio_dma;
   delete curio_rtl;
+  delete gc_rtl;
   delete mesh_dma;
   delete enet_tx_dma;
   delete enet_rx_dma;
@@ -760,6 +765,7 @@ uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
     if(off >= 0x20 and off <= 0x2c and (gc_int_levels & (1u << 0x0c))) {
       dbg_gc_reads++;
     }
+    gc_sync();
     switch(off)
       {
       case 0x20: return bswap_sz(gc_int_events & gc_int_mask, size);
@@ -868,11 +874,19 @@ void mac_board_t::gc_st(uint32_t off, uint32_t size, uint64_t v) {
     switch(off)
       {
       case 0x24:
+	if(gc_rtl) {
+	  gc_rtl->op(gc_rtl_t::OP_MASK, val);
+	  return;
+	}
 	gc_int_mask = val;
 	gc_clear_cpu_int();
 	gc_signal_cpu_int();
 	return;
       case 0x28:
+	if(gc_rtl) {
+	  gc_rtl->op(gc_rtl_t::OP_CLEAR, val);
+	  return;
+	}
 	if((gc_int_mask & 0x80000000u) and (val & 0x80000000u)) {
 	  gc_int_events = 0;
 	  gc_clear_cpu_int();
@@ -908,6 +922,10 @@ void mac_board_t::gc_st(uint32_t off, uint32_t size, uint64_t v) {
  * the 68k-style mode, MASK[31]); events latch until cleared; the CPU's pin is
  * events & mask, raised on a change (DingusPPC's ack_int_common) */
 void mac_board_t::gc_irq(uint32_t bit, bool level) {
+  if(gc_rtl) {
+    gc_rtl->irq(bit, level);
+    return;
+  }
   const uint32_t old_levels = gc_int_levels;
   const uint32_t old_events = gc_int_events;
   if(level) {
@@ -921,6 +939,15 @@ void mac_board_t::gc_irq(uint32_t bit, bool level) {
     if(old_events != gc_int_events) {
       gc_signal_cpu_int();
     }
+  }
+}
+
+/* the state is the RTL's: copy it here to read */
+void mac_board_t::gc_sync() {
+  if(gc_rtl) {
+    gc_int_events = gc_rtl->stat(0);
+    gc_int_mask = gc_rtl->stat(1);
+    gc_int_levels = gc_rtl->stat(2);
   }
 }
 
@@ -1314,4 +1341,11 @@ bool mac_board_t::curio_dma_rtl(const dbdma_hw_t &hw) {
   curio_rtl = new dbdma_rtl_t(this, curio, 1u << 0x00, hw);
   curio->channel = curio_rtl;
   return curio_rtl->handoff(curio_dma->regs());
+}
+
+void mac_board_t::gc_intc_rtl(const gc_hw_t &hw) {
+  gc_rtl = new gc_rtl_t(hw);
+  gc_rtl->handoff(gc_base, gc_int_events, gc_int_mask, gc_int_levels);
+  gc_cpu_int_latch = false;
+  s->ext_int = false;   /* the pin is the RTL's */
 }

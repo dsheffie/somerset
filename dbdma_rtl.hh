@@ -187,7 +187,8 @@ private:
     else if(moves == 0) {
       len = s1 & 0xffff;   /* resumed: the engine kept count */
     }
-    if((s0 & 0x10) and not interrupt_timer.active) {
+    /* (an RTL interrupt controller has the engine's interrupt already) */
+    if((s0 & 0x10) and not board->gc_rtl and not interrupt_timer.active) {
       board->add_timer(interrupt_timer, 0, 0, [this]() {
 	  board->gc_irq(irq_bit, true);
 	});
