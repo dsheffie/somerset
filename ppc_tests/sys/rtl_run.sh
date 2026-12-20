@@ -6,9 +6,10 @@ cd "$(dirname "$0")"
 CPU=$(grep -q '^`define PPC_750' ../../machine.vh && echo -DPPC_750)
 B=build; mkdir -p $B
 rc=0
-for t in ${@:-exc mmu irq misalfp stwcxf}; do
+for t in ${@:-exc mmu irq misalfp stwcxf resvsnp}; do
+  X=; [ $t = resvsnp ] && X="--snoop-every ${SNOOP:-401} --snoop-line 3145728"
   clang -target powerpc-unknown-linux-gnu $CPU -DNO_FP -I. -c $t.S -o $B/${t}_rtl.o && ld.lld -static -e _start -Ttext=0 $B/${t}_rtl.o -o $B/${t}_rtl.elf || { echo "BUILD FAIL $t"; rc=1; continue; }
-  timeout 1800 ../../ooo_core -s -f $B/${t}_rtl.elf > $B/$t.rtl 2>&1
+  timeout 1800 ../../ooo_core -s $X -f $B/${t}_rtl.elf > $B/$t.rtl 2>&1
   if grep -q '^PASS' $B/$t.rtl; then
     echo "PASS $t ($(grep -o 'instructions retired = [0-9]*, cycles = [0-9]*' $B/$t.rtl), $(grep -o 'exceptions taken = [0-9]*' $B/$t.rtl))"
   else

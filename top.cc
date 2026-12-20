@@ -706,6 +706,17 @@ extern "C" void bp_retire(int pc, int took, int fault, long long arch_hist, long
 	    t1_hit, t2_hit, t1_idx, t2_idx);
   }
 }
+/* a DMA snoop took the reservation: the next stwcx. to retire fails, and the
+ * ISS, which sees no snoops, is told */
+static bool g_resv_lost = false;
+static uint64_t g_resv_losses = 0, g_resv_at_retire = 0;
+extern "C" void resv_snp_at_retire() {
+  ++g_resv_at_retire;
+}
+extern "C" void resv_lost() {
+  g_resv_lost = true;
+  ++g_resv_losses;
+}
 extern "C" void pt_alloc(int rob_ptr) {
   pt::ev[rob_ptr & 63].clear();
 }
@@ -817,6 +828,8 @@ int main(int argc, char **argv) {
       ("guest-stdout", po::value<std::string>(&guest_stdout), "--user: write the guest's stdout to this file")
       ("pipelog,p", po::value<std::string>(&pipelog), "pipeline trace log (render with gen_html)")
       ("bplog", po::value<std::string>(&bplog), "per-retired-branch predictor history log")
+      ("snoop-every", po::value<uint32_t>(&snoop_every), "debug: snoop (WBINV) --snoop-line every N cycles, as kansas_arm's mouse steering does")
+      ("snoop-line", po::value<uint32_t>(&snoop_line), "debug: the line --snoop-every snoops (default 0x820, the Mac's RawMouse)")
 #ifdef KANSAS_SOC
       ("mac", po::value<std::string>(&mac_rom), "the Mac SoC: boot this 4MB Old World ROM (no ELF)")
       ("cdr", po::value<std::string>(&cdr), "--mac: a CD-ROM image (external SCSI ID 3)")
@@ -824,8 +837,6 @@ int main(int argc, char **argv) {
       ("nvram", po::value<std::string>(&nvram), "--mac: the 8KB NVRAM image: read at start if it exists, written at exit")
       ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input")
       ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
-      ("snoop-every", po::value<uint32_t>(&snoop_every), "debug: snoop (WBINV) --snoop-line every N cycles, as kansas_arm's mouse steering does")
-      ("snoop-line", po::value<uint32_t>(&snoop_line), "debug: the line --snoop-every snoops (default 0x820, the Mac's RawMouse)")
       ("nack-every", po::value<uint32_t>(&nack_every), "debug: NACK every Nth held window load (the L2 re-issues it), as a DMA's snoop does")
       ("win-lat", po::value<uint32_t>(&win_lat), "debug: serve a window record at most every N cycles, as the ARM's latency does")
       ("gc-model", po::bool_switch(&gc_model), "--mac: Grand Central's interrupt controller is the board model's, not the RTL's")
@@ -1180,6 +1191,10 @@ int main(int argc, char **argv) {
   tb->single_step = 0;
   tb->step = 0;
   const double t0 = timestamp();
+#ifndef KANSAS_SOC
+  bool snoop_busy = false;
+  uint64_t n_snoops = 0;
+#endif
 
   while(!Verilated::gotFinish() && (globals::cycle < max_cycle) && (insns_retired < max_icnt)) {
     contextp->timeInc(1);
@@ -1253,6 +1268,10 @@ int main(int argc, char **argv) {
 	  break;
 	}
 	continue;
+      }
+      if(g_resv_lost and ((get_insn_word(ss) & 0xfc0007ffu) == 0x7c00012du)) {
+	ss->resv_valid = false;
+	g_resv_lost = false;
       }
       execPPC(ss);
       ++n_checks;
@@ -1652,6 +1671,20 @@ int main(int argc, char **argv) {
       break;
     }
 #else
+    /* --snoop-every: one snoop at a time */
+    if(tb->snoop_req_valid and tb->snoop_req_ack) {
+      tb->snoop_req_valid = 0;
+    }
+    if(tb->snoop_done) {
+      snoop_busy = false;
+      ++n_snoops;
+    }
+    if(snoop_every and not snoop_busy and ((globals::cycle % snoop_every) == 0)) {
+      tb->snoop_req_valid = 1;
+      tb->snoop_req_wbinv = 1;
+      tb->snoop_req_addr = snoop_line & ~15u;
+      snoop_busy = true;
+    }
     if(globals::cycle >= g_irq_deadline) {
       tb->ext_irq = 1;
       g_irq_deadline = ~0ull;
@@ -1766,6 +1799,15 @@ int main(int argc, char **argv) {
   if(sys) {
     std::cout << "exceptions taken = " << n_exceptions << "\n";
   }
+  if(g_resv_losses) {
+    std::cout << "stwcx. failed by a DMA snoop = " << g_resv_losses << " (" << g_resv_at_retire
+	      << " lwarx snooped before they retired)\n";
+  }
+#ifndef KANSAS_SOC
+  if(snoop_every) {
+    std::cout << "snoops = " << n_snoops << "\n";
+  }
+#endif
 #ifdef KANSAS_SOC
   /* no exit: a clean run to --maxicnt passes */
   if(not incorrect and (insns_retired >= max_icnt)) {

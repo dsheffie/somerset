@@ -35,6 +35,8 @@ import "DPI-C" function void pt_alloc(input int rob_ptr);
 import "DPI-C" function void pt_retire(input int rob_ptr);
 `endif
 import "DPI-C" function void record_ds_restart(input int delay_cycles);
+import "DPI-C" function void resv_lost();
+import "DPI-C" function void resv_snp_at_retire();
 import "DPI-C" function int check_insn_bytes(input longint pc, input int data);
 /* the co-sim checker's copy of the FP retire RAT (top.cc: the FP register compare) */
 import "DPI-C" function void fp_rrat_wr(input int arch, input int preg);
@@ -635,9 +637,17 @@ module core(clk,
    /* lwarx / stwcx. (uop.ppc[PPC_RESV]): the reservation, set when a lwarx
     * retires and cleared when a stwcx. retires.  stwcx. is serializing, so it
     * allocates with r_resv final; without it, its store half is dropped there.
-    * One processor: nothing else clears it yet (the address is not kept: the
-    * ISS does not compare it either) */
+    * The address is not compared (the ISS does not either), but a DMA snoop of
+    * the line clears it: r_resv_line is the lwarx's line inside the page, a
+    * partial match as r_ld_line's (a false hit only costs a retry).  r_hd_snp:
+    * the line was snooped since the load at the ROB head got its data (the head
+    * is never replayed, see r_snp_replay).  A DMA write snoops before and after
+    * it, so one that ends before the stwcx. allocates is always seen; one that
+    * overlaps the stwcx. itself is not. */
    logic 				  r_resv, n_resv;
+   logic [7:0] 				  r_resv_line, n_resv_line;
+   logic 				  r_hd_snp;
+   logic 				  t_resv_snp;   /* a snoop took it this cycle */
    /* TSO load->load against DMA.  A load younger than an uncached one (a driver's
     * status poll, which issues only at the head) runs first; if a DMA snoop then
     * completes on its line, the older load can see the device's "done" while the
@@ -660,7 +670,7 @@ module core(clk,
     * too, so a snoop on either line marks it (one line per half, as the store
     * buffer's r_sb_pa_ok / r_sb_pa_ok_hi). */
    logic [N_ROB_ENTRIES-1:0] 		  r_ld_v, r_ld_done, r_snp_replay, r_ld_span;
-   logic [N_ROB_ENTRIES-1:0] 		  t_snp_mark, t_snp_rp;
+   logic [N_ROB_ENTRIES-1:0] 		  t_snp_hit, t_snp_mark, t_snp_rp;
    logic [7:0] 				  r_ld_line[N_ROB_ENTRIES-1:0];
    logic 				  r_rp_head, r_rp_next;
    logic 				  t_rp_adv1, t_rp_adv2;
@@ -3633,9 +3643,17 @@ module core(clk,
    always_comb
      begin
 	n_resv = r_resv;
+	n_resv_line = r_resv_line;
+	t_resv_snp = r_resv & snp_done & (snp_line == r_resv_line);
+	if(t_resv_snp)
+	  begin
+	     n_resv = 1'b0;
+	  end
 	if(t_retire & t_rob_head.resv[0])
 	  begin
-	     n_resv = 1'b1;
+	     t_resv_snp = r_hd_snp | t_snp_hit[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
+	     n_resv = !t_resv_snp;
+	     n_resv_line = r_ld_line[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
 	  end
 	if(t_retire & t_rob_head.resv[1])
 	  begin
@@ -3643,7 +3661,9 @@ module core(clk,
 	  end
 	if(t_retire_two & t_rob_next_head.resv[0])
 	  begin
-	     n_resv = 1'b1;
+	     t_resv_snp = t_snp_hit[t_rp_h1];   /* an earlier snoop stops it retiring (r_rp_next) */
+	     n_resv = !t_resv_snp;
+	     n_resv_line = r_ld_line[t_rp_h1];
 	  end
 	if(t_retire_two & t_rob_next_head.resv[1])
 	  begin
@@ -3654,7 +3674,52 @@ module core(clk,
    always_ff@(posedge clk)
      begin
 	r_resv <= reset ? 1'b0 : n_resv;
+	r_resv_line <= n_resv_line;
      end // always_ff
+
+`ifdef VERILATOR
+   /* the checker has no snoops: tell it that this stwcx. fails because of one */
+   logic 				  r_resv_lost;
+   /* and check t_resv_snp at a lwarx's retirement against every snoop of its
+    * line since its data came */
+   logic [N_ROB_ENTRIES-1:0] 		  r_ld_snpd;
+   logic 				  t_lwarx_snpd;
+   always_comb
+     begin
+	t_lwarx_snpd = t_retire_two & t_rob_next_head.resv[0] ?
+		       (r_ld_snpd[t_rp_h1] | t_snp_hit[t_rp_h1]) :
+		       (r_ld_snpd[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] |
+			t_snp_hit[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]]);
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	for(integer i = 0; i < N_ROB_ENTRIES; i = i + 1)
+	  begin
+	     r_ld_snpd[i] <= r_ld_v[i] && (r_ld_snpd[i] || t_snp_hit[i]);
+	  end
+	if(!reset && ((t_retire & t_rob_head.resv[0]) | (t_retire_two & t_rob_next_head.resv[0])))
+	  begin
+	     if(t_lwarx_snpd != t_resv_snp)
+	       begin
+		  $display("[resv] cyc %0d: lwarx retires, snooped %b but t_resv_snp %b", r_cycle, t_lwarx_snpd, t_resv_snp);
+		  $stop();
+	       end
+	     if(t_resv_snp)
+	       begin
+		  resv_snp_at_retire();
+	       end
+	  end
+     end // always_ff
+   always_ff@(posedge clk)
+     begin
+	r_resv_lost <= !reset && !n_resv && (t_resv_snp || r_resv_lost) &&
+		       !(t_retire & t_rob_head.resv[1]);
+	if(!reset && (r_state == ALLOC_FOR_SERIALIZE) && t_alloc && t_uop.ppc[`PPC_RESV] && r_resv_lost)
+	  begin
+	     resv_lost();
+	  end
+     end // always_ff
+`endif
 
    always_ff@(posedge clk)
      begin
@@ -4047,10 +4112,11 @@ module core(clk,
 	for(integer i = 0; i < N_ROB_ENTRIES; i = i + 1)
 	  begin
 	     /* a response landing this cycle counts as having its data */
-	     t_snp_mark[i] = snp_done && r_ld_v[i] &&
-			     ((r_ld_line[i] == snp_line) || (r_ld_span[i] && ((r_ld_line[i] + 8'd1) == snp_line))) &&
-			     (r_ld_done[i] || (core_mem_rsp_valid && core_mem_rsp.cached_ld &&
-					       (core_mem_rsp.rob_ptr == `LG_ROB_ENTRIES'(i)))) &&
+	     t_snp_hit[i] = snp_done && r_ld_v[i] &&
+			    ((r_ld_line[i] == snp_line) || (r_ld_span[i] && ((r_ld_line[i] + 8'd1) == snp_line))) &&
+			    (r_ld_done[i] || (core_mem_rsp_valid && core_mem_rsp.cached_ld &&
+					      (core_mem_rsp.rob_ptr == `LG_ROB_ENTRIES'(i))));
+	     t_snp_mark[i] = t_snp_hit[i] &&
 			     (r_rob_head_ptr[`LG_ROB_ENTRIES-1:0] != `LG_ROB_ENTRIES'(i));
 	  end
 	t_snp_rp = r_snp_replay | t_snp_mark;
@@ -4065,6 +4131,7 @@ module core(clk,
 	     r_snp_replay <= 'd0;
 	     r_rp_head <= 1'b0;
 	     r_rp_next <= 1'b0;
+	     r_hd_snp <= 1'b0;
 	  end
 	else
 	  begin
@@ -4090,6 +4157,7 @@ module core(clk,
 		  r_ld_done[t_rp_h1] <= 1'b0;
 		  r_snp_replay[t_rp_h1] <= 1'b0;
 	       end
+	     r_hd_snp <= !t_rp_adv1 && (r_hd_snp || t_snp_hit[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]]);
 	     /* the marks of the next head and the one after it */
 	     r_rp_head <= t_rp_adv2 ? t_snp_rp[t_rp_h2] :
 			  t_rp_adv1 ? t_snp_rp[t_rp_h1] : t_snp_rp[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
