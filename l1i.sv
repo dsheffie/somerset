@@ -248,7 +248,8 @@ module l1i(clk,
    logic 				  t_bpu_alloc;
    /* per-slot predicted direction: the bimodal/gshare counter MSBs, with the tagged
     * table's slot overridden on a hit */
-   logic [3:0] 				  t_pred_vec, t_pred_fin;
+   wire [3:0] 				  w_pred_vec;
+   logic [3:0] 				  t_pred_fin;
    /* speculative CTR for bdnz / bdz (predecode 2).  On the fetched path:
     * r_ctr_spec is CTR before the next fetched insn when r_ctr_ok; after an mtctr
     * is fetched it is -k (k = CTR-decrementing branches fetched since), and the
@@ -269,7 +270,7 @@ module l1i(clk,
    logic [`LG_TAGE_SZ-1:0] 		  t_t1_n_idx, r_t1_idx;
    logic [`TAGE_TAG_W-1:0] 		  t_t1_n_tag, r_t1_tag;
    logic [T1_W-1:0] 			  r_t1_out;
-   logic 				  t_t1_hit;
+   wire 				  w_t1_hit;
    /* per fetch group, in the front end */
    logic [`LG_TAGE_SZ-1:0] 		  r_bpu_t1_idx[N_BPU_TBL-1:0];
    logic [`TAGE_TAG_W-1:0] 		  r_bpu_t1_tag[N_BPU_TBL-1:0];
@@ -288,7 +289,7 @@ module l1i(clk,
    logic [`LG_TAGE_SZ-1:0] 		  t_t2_n_idx, r_t2_idx;
    logic [`TAGE_TAG_W-1:0] 		  t_t2_n_tag, r_t2_tag;
    logic [T1_W-1:0] 			  r_t2_out;
-   logic 				  t_t2_hit;
+   wire 				  w_t2_hit;
    logic [`LG_TAGE_SZ-1:0] 		  r_bpu_t2_idx[N_BPU_TBL-1:0];
    logic [`TAGE_TAG_W-1:0] 		  r_bpu_t2_tag[N_BPU_TBL-1:0];
    logic 				  r_bpu_t2_hit[N_BPU_TBL-1:0];
@@ -1616,7 +1617,7 @@ endfunction
    wire [LG_WORDS_PER_CL-1:0] w_ctr_idx = r_cache_pc[WORD_STOP-1:WORD_START];
    always_comb
      begin
-	t_pred_fin = t_pred_vec;
+	t_pred_fin = w_pred_vec;
 	t_ctr_is1 = 1'b0;
 	t_ctr_w = 'd0;
 	for(integer k = 0; k < 4; k = k + 1)
@@ -1633,7 +1634,6 @@ endfunction
 
    always_comb
      begin
-	t_pred_vec = {r_pht_out_vec[7], r_pht_out_vec[5], r_pht_out_vec[3], r_pht_out_vec[1]};
 	/* tagged table: index/tag from the same pc + history the PHT index uses, so the
 	 * registered read lines up with r_cache_pc.  Fold is written for 16b history,
 	 * 10b index, 9b tag. */
@@ -1650,18 +1650,24 @@ endfunction
 	t_t2_n_tag = n_cache_pc[`LG_TAGE_SZ+`TAGE_TAG_W+3:`LG_TAGE_SZ+4] ^ r_spec_gbl_hist[47:39] ^
 		     r_spec_gbl_hist[38:30] ^ r_spec_gbl_hist[29:21] ^ r_spec_gbl_hist[20:12] ^
 		     r_spec_gbl_hist[11:3] ^ {r_spec_gbl_hist[2:0], 6'd0};
-	t_t1_hit = r_t1_out[16] && (r_t1_out[15:7] == r_t1_tag);
-	t_t2_hit = r_t2_out[16] && (r_t2_out[15:7] == r_t2_tag);
-	if(t_t1_hit)
-	  begin
-	     t_pred_vec[r_t1_out[6:5]] = r_t1_out[4];
-	  end
-	/* longest matching history wins its slot */
-	if(t_t2_hit)
-	  begin
-	     t_pred_vec[r_t2_out[6:5]] = r_t2_out[4];
-	  end
-     end
+     end // always_comb
+
+   /* the prediction vector reads only flops and RAM outputs, so it is a set of
+    * wires, not part of the always_comb above: that block reads n_cache_pc, the
+    * fetch block reads the prediction, and a default-then-overwrite in either one
+    * woke the other forever at one timestamp in XSIM (a combinational ping-pong
+    * Verilator never reports).  T2 (longest matching history) wins its slot over
+    * T1, which wins over the PHT. */
+   assign w_t1_hit = r_t1_out[16] && (r_t1_out[15:7] == r_t1_tag);
+   assign w_t2_hit = r_t2_out[16] && (r_t2_out[15:7] == r_t2_tag);
+   assign w_pred_vec[0] = (w_t2_hit && (r_t2_out[6:5] == 2'd0)) ? r_t2_out[4] :
+			  (w_t1_hit && (r_t1_out[6:5] == 2'd0)) ? r_t1_out[4] : r_pht_out_vec[1];
+   assign w_pred_vec[1] = (w_t2_hit && (r_t2_out[6:5] == 2'd1)) ? r_t2_out[4] :
+			  (w_t1_hit && (r_t1_out[6:5] == 2'd1)) ? r_t1_out[4] : r_pht_out_vec[3];
+   assign w_pred_vec[2] = (w_t2_hit && (r_t2_out[6:5] == 2'd2)) ? r_t2_out[4] :
+			  (w_t1_hit && (r_t1_out[6:5] == 2'd2)) ? r_t1_out[4] : r_pht_out_vec[5];
+   assign w_pred_vec[3] = (w_t2_hit && (r_t2_out[6:5] == 2'd3)) ? r_t2_out[4] :
+			  (w_t1_hit && (r_t1_out[6:5] == 2'd3)) ? r_t1_out[4] : r_pht_out_vec[7];
 
    
 
@@ -1860,11 +1866,11 @@ endfunction
 	     r_bpu_itt_ent[r_bpu_idx] <= r_itt_out;
 	     r_bpu_t1_idx[r_bpu_idx] <= r_t1_idx;
 	     r_bpu_t1_tag[r_bpu_idx] <= r_t1_tag;
-	     r_bpu_t1_hit[r_bpu_idx] <= t_t1_hit;
+	     r_bpu_t1_hit[r_bpu_idx] <= w_t1_hit;
 	     r_bpu_t1_ent[r_bpu_idx] <= r_t1_out;
 	     r_bpu_t2_idx[r_bpu_idx] <= r_t2_idx;
 	     r_bpu_t2_tag[r_bpu_idx] <= r_t2_tag;
-	     r_bpu_t2_hit[r_bpu_idx] <= t_t2_hit;
+	     r_bpu_t2_hit[r_bpu_idx] <= w_t2_hit;
 	     r_bpu_t2_ent[r_bpu_idx] <= r_t2_out;
 	  end
      end

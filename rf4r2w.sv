@@ -54,6 +54,13 @@ module rf4r2w(clk, reset,
 `endif
    `RF_RAM_STYLE logic [WIDTH-1:0] 	    r_ram_alu[HALF-1:0];
    `RF_RAM_STYLE logic [WIDTH-1:0] 	    r_ram_mem[HALF-1:0];
+`ifdef FPGA
+   /* the FPGA read path below has no rdptr==0 mux: phys reg 0 (the zero that
+    * rA=0 addressing reads) reads 0 only because the RAM powers up to 0.  Say
+    * so, so that a 4-state simulator (XSIM) does not read X from it.  No
+    * synthesis change: INIT is already 0. */
+   initial r_ram_alu[0] = 'd0;
+`endif
 
    always_ff@(posedge clk)
      begin
