@@ -96,6 +96,10 @@ module decode_ppc(
    localparam LGP = `LG_PRF_ENTRIES;
    localparam logic [LGP-1:0] AR_LR = 'd43;
    localparam logic [LGP-1:0] AR_CTR = 'd44;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   localparam logic [LGP-1:0] AR_T0 = 'd45;
+   localparam logic [LGP-1:0] AR_T1 = 'd46;
+   localparam logic [LGP-1:0] AR_T2 = 'd47;
    localparam logic [LGP-1:0] AR_XER = 'd42;   /* XER's byte count */
 
    generate
@@ -1429,9 +1433,6 @@ module decode_ppc(
     * architectural compare).  Each access is an ordinary (possibly misaligned)
     * load or store, so a fault restarts the instruction like lmw: the words before
     * it are already written, as in the ISS. */
-   localparam logic [LGP-1:0] AR_T0 = 'd45;
-   localparam logic [LGP-1:0] AR_T1 = 'd46;
-   localparam logic [LGP-1:0] AR_T2 = 'd47;
    wire [7:0]			w_str_n = t_str_x ? {1'b0, xer_bc} : ((rb == 5'd0) ? 8'd32 : {3'd0, rb});
    wire [5:0]			w_str_nw = w_str_n[7:2];
    wire [1:0]			w_str_rem = w_str_n[1:0];

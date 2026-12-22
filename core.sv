@@ -373,6 +373,15 @@ module core(clk,
    output logic 			  got_ud;
    output logic 			  got_bad_addr;
    output logic [`LG_ROB_ENTRIES:0] 	  inflight;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);
+   logic	n_step_last, r_step_last, t_step_edge;
+   logic [63:0] r_cycle;
+   logic [31:0] r_serialize_cycle;
+   wire w_lsu_st_pending;
+   wire w_rob_empty;
+   wire w_rob_head_complete;
+   wire w_rob_next_head_complete;
    output logic [N_ROB_ENTRIES-1:0] dbg_rob_inflight;
    output logic [4:0]			  core_state;
    
@@ -426,7 +435,6 @@ module core(clk,
 
    /* N_ROB_ENTRIES = pointer index space (masks/ports indexed by rob_ptr stay 2^LG);
     * ROB_ENTRIES = real capacity (storage arrays, pointer wrap) */
-   localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);
    localparam ROB_ENTRIES = `ROB_ENTRIES;
    localparam ROB_POW2 = (ROB_ENTRIES == N_ROB_ENTRIES);
    localparam N_UQ_ENTRIES = (1<<`LG_UQ_ENTRIES);
@@ -772,6 +780,8 @@ module core(clk,
    localparam N_ICC_PRF_ENTRIES = (1<<`LG_ICC_PRF_ENTRIES);
    /* somerset: one entry per flag register (CR0..CR7) */
    localparam N_FLAG_REGS = 8;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic [`LG_ICC_PRF_ENTRIES-1:0] r_icc_retire_rat[N_FLAG_REGS-1:0], n_icc_retire_rat[N_FLAG_REGS-1:0];
    /* the flag retire RAT for exec's serializing ops (in-place committed
     * flags) */
    wire [N_FLAG_REGS*`LG_ICC_PRF_ENTRIES-1:0] w_flag_rrat;
@@ -782,7 +792,6 @@ module core(clk,
 	end
    endgenerate
    logic [`LG_ICC_PRF_ENTRIES-1:0] r_icc_alloc_rat[N_FLAG_REGS-1:0], n_icc_alloc_rat[N_FLAG_REGS-1:0];
-   logic [`LG_ICC_PRF_ENTRIES-1:0] r_icc_retire_rat[N_FLAG_REGS-1:0], n_icc_retire_rat[N_FLAG_REGS-1:0];
    logic [N_ICC_PRF_ENTRIES-1:0]   r_icc_prf_free, n_icc_prf_free;
    logic [N_ICC_PRF_ENTRIES-1:0]   r_retire_icc_prf_free, n_retire_icc_prf_free;
    wire [`LG_ICC_PRF_ENTRIES:0]    w_icc_ffs_lo, w_icc_ffs_hi_rev;
@@ -1088,7 +1097,6 @@ module core(clk,
    assign dbg_wp_data = 32'd0;
 `endif
 
-   logic	n_step_last, r_step_last, t_step_edge;
    always_comb
      begin
 	n_step_last = r_step_last;
@@ -1731,8 +1739,6 @@ module core(clk,
    assign took_branch = r_took_branch;
    
    
-   logic [63:0] r_cycle;
-   logic [31:0] r_serialize_cycle;
    always_ff@(posedge clk)
      begin
 	r_cycle <= reset ? 'd0 : r_cycle + 'd1;
@@ -2157,13 +2163,13 @@ module core(clk,
    logic t_restart_complete;
    
    wire	w_rob_next_empty = (r_rob_next_head_ptr == r_rob_tail_ptr);
-   wire w_rob_empty = (r_rob_head_ptr == r_rob_tail_ptr);
+   assign w_rob_empty = (r_rob_head_ptr == r_rob_tail_ptr);
 
-   wire w_rob_head_complete = r_rob_sd_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] &
+   assign w_rob_head_complete = r_rob_sd_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 	r_rob_ea_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 	r_rob_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
    
-   wire	w_rob_next_head_complete = r_rob_sd_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
+   assign w_rob_next_head_complete = r_rob_sd_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 	r_rob_ea_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 	r_rob_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
    
@@ -4377,7 +4383,7 @@ module core(clk,
 	/* the load must end the instruction: a string op's step 0 is also a cracked
 	 * S_ADD (the base into T1) followed by a load, but more steps follow */
 	t_upd_pair = t_rob_head.crack0 && (t_rob_head.opcode == S_ADD) &&
-		     (r_rob_next_head_ptr != r_rob_tail_ptr) && is_load(opcode_t'(t_rob_next_head.opcode)) &&
+		     (r_rob_next_head_ptr != r_rob_tail_ptr) && is_load(t_rob_next_head.opcode) &&
 		     !t_rob_next_head.crack0;
 	/* the common order (rB != rD, and every D-form lhau/lwzu/lfdu...): uop0 the
 	 * load (crack0), uop1 rA += d.  Retired as one too: alone, the load left its
@@ -4385,7 +4391,7 @@ module core(clk,
 	 * mark on the add replayed the whole instruction (the load again) at the
 	 * shared pc.  A string op's steps after its S_ADD base never end in S_ADD,
 	 * and lmw's end in a load, so this matches only the decode crack. */
-	if(t_rob_head.crack0 && is_load(opcode_t'(t_rob_head.opcode)) &&
+	if(t_rob_head.crack0 && is_load(t_rob_head.opcode) &&
 	   (r_rob_next_head_ptr != r_rob_tail_ptr) && (t_rob_next_head.opcode == S_ADD) &&
 	   !t_rob_next_head.crack0)
 	  begin
@@ -4394,7 +4400,7 @@ module core(clk,
 	/* uop0 does not retire before uop1 is even in the ROB (in order, it is the
 	 * next entry, so this waits only on allocation; an lmw step waits for its
 	 * next step the same way) */
-	if(t_rob_head.crack0 && ((t_rob_head.opcode == S_ADD) | is_load(opcode_t'(t_rob_head.opcode))) &&
+	if(t_rob_head.crack0 && ((t_rob_head.opcode == S_ADD) | is_load(t_rob_head.opcode)) &&
 	   (r_rob_next_head_ptr == r_rob_tail_ptr))
 	  begin
 	     t_rob_head_complete = 1'b0;
@@ -5195,7 +5201,6 @@ module core(clk,
    
    
    logic [319:0] w_dbg_exec_snap;
-   wire w_lsu_st_pending;
 
    exec e (
 	   .dbg_exec_snap(w_dbg_exec_snap),

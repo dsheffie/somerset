@@ -52,6 +52,8 @@ module tlb(clk,
    parameter N = 8;
    parameter ID = 0;   /* the checker's name for it (top.cc tlb_fill): 0 dtlb, 1 itlb */
    localparam LG_N = $clog2(N);
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic [LG_N-1:0] r_replace, n_replace;
 `ifdef VERILATOR
    /* every fill, for the checker: it walks the same VA and context in the ISS's
     * memory and reports a translation that differs (a stale or mis-tagged entry
@@ -155,7 +157,6 @@ module tlb(clk,
 	m <= active ? r_m[t_idx] : 1'b1;
      end // always_ff@ (posedge clk)
 
-   logic [LG_N-1:0] r_replace, n_replace;
    always_comb
      begin
 	n_replace = r_replace;

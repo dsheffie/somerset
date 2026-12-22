@@ -224,6 +224,9 @@ module l1d(clk,
    input logic [`LG_ROB_ENTRIES-1:0] retired_rob_ptr_two;
    input logic 			     restart_valid;
    output logic			     memq_empty;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);
+   logic [2*N_ROB_ENTRIES-1:0] r_rob_inflight;   /* indexed {restart color, rob_ptr} */
    output logic [N_ROB_ENTRIES-1:0] dbg_rob_inflight;
    input logic 			     drain_ds_complete;
    input logic [(1<<`LG_ROB_ENTRIES)-1:0] dead_rob_mask;
@@ -937,9 +940,7 @@ endfunction
 	  end
      end // always_ff@ (posedge clk)
 
-   localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);
    logic [N_ROB_ENTRIES-1:0] r_missed;
-   logic [2*N_ROB_ENTRIES-1:0] r_rob_inflight;   /* indexed {restart color, rob_ptr} */
 
 `ifdef VERILATOR
    logic r_pg_wait2;
@@ -2835,6 +2836,9 @@ endfunction
 			     (r_req2.addr[10:8] == 3'd3) ? mmureg_fsr :
 			     (r_req2.addr[10:8] == 3'd4) ? mmureg_far : 32'd0;
 
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic [31:0] 	r_walk_va, n_walk_va;
+   logic 		r_walk_mark, n_walk_mark;
    tlb #(.N(`N_DTLB_ENTRIES), .ID(0)) dtlb(
 				   .clk(clk),
 				   .reset(reset),
@@ -2901,8 +2905,6 @@ endfunction
     * re-issues once tlb_busy drops. */
    logic 		r_walk_busy, n_walk_busy;
    logic 		r_walk_req, n_walk_req;
-   logic [31:0] 	r_walk_va, n_walk_va;
-   logic 		r_walk_mark, n_walk_mark;
    /* a probe walk's answer, held until the replayed ASI 3 load takes it */
    logic 		r_walk_probe, n_walk_probe;
    logic 		r_prbres_valid, n_prbres_valid;

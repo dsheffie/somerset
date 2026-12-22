@@ -520,6 +520,22 @@ module exec(clk,
    logic             t_push_two_mem,  t_push_two_int;
    logic             t_push_one_mem,  t_push_one_int;
    
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic t_fp_uq_empty, t_fp_uq_full, t_fp_uq_next_full;
+   logic t_push_one_fp, t_push_two_fp, t_pop_fp_uq;
+   wire [`LG_ICC_PRF_ENTRIES-1:0] w_mul_icc_dst;
+   wire 		       w_mul_hi;
+   logic [N_ROB_ENTRIES-1:0] r_br_uq_wait;
+   wire        w_fpu_result_valid, w_fpu_cmp_valid;   /* an arithmetic result / a compare */
+   wire [`LG_PRF_ENTRIES-1:0]     w_fpu_dst_ptr;
+   logic        r_cvt_valid;
+   logic        r_cvt_fpd;      /* it writes an FPR (not mtfsf / mtfsfi / mtfsb / mcrfs) */
+   logic [`LG_PRF_ENTRIES-1:0] r_cvt_dst;
+   wire w_skid_bypass;
+   wire [63:0] w_fp_wb0_data;
+   wire [`FPF_W+3:0] w_fcmp;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic t_br_uq_empty, t_br_uq_full, t_push_br, t_pop_br_uq;
    logic 			t_flash_clear;
    always_comb
      begin
@@ -1602,9 +1618,7 @@ module exec(clk,
     * (uni_divider): its rd and saturation rules are held here from its start. */
    logic [`LG_PRF_ENTRIES-1:0] r_div_dst;
    logic [`LG_ICC_PRF_ENTRIES-1:0] r_div_icc_dst;
-   wire [`LG_ICC_PRF_ENTRIES-1:0] w_mul_icc_dst;
    logic 		       r_div_dst_val, r_div_cc, r_div_signed, r_div_min_m1;
-   wire 		       w_mul_hi;
    /* somerset divw/divwu: the dividend's high word is rA's sign (or 0) */
    wire 		       w_div_ppc = (int_uop.op == P_DIVW) | (int_uop.op == P_DIVWU);
    wire [31:0] 		       w_div_hi = (int_uop.op == P_DIVW) ? {32{t_srcA[31]}} : 32'd0;
@@ -1821,7 +1835,7 @@ module exec(clk,
    /* bypass the FIFO when it is empty and a fresh AGU'd request is ready this
     * cycle: drive t_mem_tail straight to the L1D (which accepts combinationally
     * and registers into r_req2), saving the enqueue->dequeue cycle. */
-   wire w_skid_bypass = (r_mq_head_ptr == r_mq_tail_ptr) & r_mem_ready;
+   assign w_skid_bypass = (r_mq_head_ptr == r_mq_tail_ptr) & r_mem_ready;
    assign mem_req       = w_skid_bypass ? t_mem_tail : t_mem_head;
    assign mem_req_valid = !mem_q_empty | r_mem_ready;
 `else
@@ -1953,11 +1967,9 @@ module exec(clk,
     * own ROB port (complete_bundle_2) with no shared writeback-bitvec. */
    uop_t r_fp_uq[N_FP_UQ_ENTRIES];
    uop_t fp_uq;
-   logic t_fp_uq_empty, t_fp_uq_full, t_fp_uq_next_full;
    logic [`LG_FP_UQ_ENTRIES:0] r_fp_uq_head_ptr, n_fp_uq_head_ptr;
    logic [`LG_FP_UQ_ENTRIES:0] r_fp_uq_tail_ptr, n_fp_uq_tail_ptr;
    logic [`LG_FP_UQ_ENTRIES:0] r_fp_uq_next_tail_ptr, n_fp_uq_next_tail_ptr;
-   logic t_push_one_fp, t_push_two_fp, t_pop_fp_uq;
 
 
    /* fpu outputs */
@@ -1965,12 +1977,10 @@ module exec(clk,
    wire [4:0]  w_fpu_fflags;
    wire        w_fpu_denorm;
    wire        w_fpu_fr;
-   wire        w_fpu_result_valid, w_fpu_cmp_valid;   /* an arithmetic result / a compare */
    /* the completing FP op's result and side table entry, after the PowerPC rules
     * (fp_ppc.vh; see the r_fp_pre table) */
    logic [63:0] t_fp_y;
    logic [`FPF_W-1:0] t_fpf;
-   wire [`LG_PRF_ENTRIES-1:0]     w_fpu_dst_ptr;
    wire [`LG_ROB_ENTRIES-1:0]     w_fpu_rob_ptr;
 
    /* single-cycle FP convert (fpu_f2i / fpu_i2f) -- shares the bank0 write port +
@@ -1999,9 +2009,6 @@ module exec(clk,
    logic [`LG_PRF_ENTRIES-1:0] r_f2i_dst;
    logic [`LG_ROB_ENTRIES-1:0] r_f2i_rob;
    logic [`FPF_W-1:0] r_cvt_fcmp_fpf;
-   logic        r_cvt_valid;
-   logic        r_cvt_fpd;      /* it writes an FPR (not mtfsf / mtfsfi / mtfsb / mcrfs) */
-   logic [`LG_PRF_ENTRIES-1:0] r_cvt_dst;
    logic [`LG_ROB_ENTRIES-1:0] r_cvt_rob;
    logic [63:0] r_cvt_result;
    logic [4:0]  r_cvt_fflags;
@@ -2128,7 +2135,7 @@ module exec(clk,
      end // always_ff@ (posedge clk)
    wire [`LG_PRF_ENTRIES-1:0] w_fp_wb0_ptr = w_fdiv_complete ? w_fdiv_dst_ptr : w_fpu_result_valid ? w_fpu_dst_ptr : r_cvt_dst;
    wire [63:0] w_fp_wb0_res = t_fp_y;
-   wire [63:0] w_fp_wb0_data = !r_fp_mrg_v[w_fp_wb0_ptr] ? w_fp_wb0_res :
+   assign w_fp_wb0_data = !r_fp_mrg_v[w_fp_wb0_ptr] ? w_fp_wb0_res :
 			       r_fp_mrg_hi[w_fp_wb0_ptr] ? {w_fp_wb0_res[31:0], r_fp_mrg_keep[w_fp_wb0_ptr]} :
 			       {r_fp_mrg_keep[w_fp_wb0_ptr], w_fp_wb0_res[31:0]};
 
@@ -2478,7 +2485,7 @@ module exec(clk,
    wire [3:0]  w_mcrfs_v = 4'(r_fcsr >> w_fpscr_sh_cr);
    /* fcmp: {the CR field, its side table entry}; VE is the committed one (only
     * a serializing op changes it) */
-   wire [`FPF_W+3:0] w_fcmp = ppc_fcmp(w_fp_srcA, w_fp_srcB, r_fp_iss_uop.imm[0], r_fcsr[7]);
+   assign w_fcmp = ppc_fcmp(w_fp_srcA, w_fp_srcB, r_fp_iss_uop.imm[0], r_fcsr[7]);
    always_comb
      begin
 	t_fpscr_we = 1'b0;
@@ -2645,8 +2652,6 @@ module exec(clk,
    uop_t br_uq;
    logic [`LG_BR_UQ_ENTRIES:0] r_br_uq_head_ptr, n_br_uq_head_ptr;
    logic [`LG_BR_UQ_ENTRIES:0] r_br_uq_tail_ptr, n_br_uq_tail_ptr;
-   logic t_br_uq_empty, t_br_uq_full, t_push_br, t_pop_br_uq;
-   logic [N_ROB_ENTRIES-1:0] r_br_uq_wait;
    wire w_fp_cmpl_valid = w_fpu_result_valid || w_fpu_cmp_valid || r_cvt_valid || w_fdiv_complete;
 
    always_comb
@@ -3932,9 +3937,10 @@ module exec(clk,
    assign w_cached = (mem_uq.asi[7:4] != 4'h2) & asi_is_memory(mem_uq.asi);
    assign w_mapped = (mem_uq.asi[7:2] == 6'b000010);
    assign w_seg = 2'd0;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   wire w_bad_seg_perms;
    assign w_bad_seg_perms = 1'b0;
 
-   wire w_bad_seg_perms;
 
    always_comb
      begin

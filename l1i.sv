@@ -341,6 +341,8 @@ module l1i(clk,
    logic 		    r_ihold, n_ihold;
    /* POISON_TLB_WAIT: cycles waited; walk anyway when it saturates */
    logic [9:0] 		    r_poison_cycles, n_poison_cycles;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic [(`M_WIDTH-1):0] r_cache_pc, n_cache_pc;
    localparam [(`M_WIDTH-1):0] POISON_PC = `BTB_POISON_PC;
    wire 		    w_poison_page = (r_cache_pc[(`M_WIDTH-1):`LG_PG_SZ] ==
 					     POISON_PC[(`M_WIDTH-1):`LG_PG_SZ]);
@@ -431,7 +433,6 @@ endfunction
 			    } state_t;
    
    logic [(`M_WIDTH-1):0] r_pc, n_pc, r_miss_pc, n_miss_pc;
-   logic [(`M_WIDTH-1):0] r_cache_pc, n_cache_pc;
    logic [(`M_WIDTH-1):0] r_btb_pc;
    /* BTB: PC-indexed last target, the default indirect predictor; its index is recorded
     * per fetch group so retire trains the entry it predicted from */
@@ -810,6 +811,8 @@ endfunction
    logic 		r_xlate;
    logic 		r_bmode;
    logic 		t_itlb_replace;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic [31:0] 	r_iwalk_va, n_iwalk_va;
    tlb #(.N(`N_ITLB_ENTRIES), .ID(1)) itlb(
 				   .clk(clk),
 				   .reset(reset),
@@ -855,7 +858,6 @@ endfunction
     * fault cache the refetch consumes (single use, as in the l1d) */
    logic 		r_iwalk_busy, n_iwalk_busy;
    logic 		r_iwalk_req, n_iwalk_req;
-   logic [31:0] 	r_iwalk_va, n_iwalk_va;
    logic 		r_ifc_valid, n_ifc_valid;
    /* a walk outstanding across a fetch restart: its fault is not cached (it may
     * have read a PTE the OS has since made valid -- an invalid PTE needs no TLB

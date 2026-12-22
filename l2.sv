@@ -395,6 +395,13 @@ module l2(clk,
    
    
    assign flush_complete = r_flush_complete;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic [2:0] r_src, n_src, r_rsp_src;
+   logic [`PA_WIDTH-(LG_L2_LINES+4)-1:0] t_wtag;
+   logic       t_fp_save, t_fp_restore, t_def_save, t_def_restore;
+   logic       r_fp, r_fp_done, r_def;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic [`PA_WIDTH-1:0] r_fp_addr, r_def_addr;
    assign mem_req_addr = r_fp ? r_fp_addr : r_addr;
    assign mem_req_valid = r_mem_req;
    assign mem_req_opcode = r_fp ? 5'd4 : r_mem_opcode;
@@ -941,12 +948,7 @@ module l2(clk,
 `else
    localparam HUM = 1'b0;
 `endif
-   logic [2:0] r_src, n_src, r_rsp_src;
-   logic [`PA_WIDTH-(LG_L2_LINES+4)-1:0] t_wtag;
-   logic       t_fp_save, t_fp_restore, t_def_save, t_def_restore;
-   logic       r_fp, r_fp_done, r_def;
    logic [127:0] r_fp_data;
-   logic [`PA_WIDTH-1:0] r_fp_addr, r_def_addr;
    logic [5:0] 		 r_fp_opcode, r_def_opcode;
    logic 		 r_fp_from_d, r_def_from_d, r_fp_probed, r_fp_idropped;
    logic [`L1D_N_COLOUR-1:0] r_fp_colour, r_def_colour;

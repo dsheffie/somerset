@@ -346,7 +346,7 @@ function logic is_mult(opcode_t op);
    return x;
 endfunction // is_mult
 
-function logic is_xflush(opcode_t op);
+function logic is_xflush(logic [8:0] op);
    logic     x;
    case(op)
      XFLUSH:
@@ -402,7 +402,7 @@ function logic is_store(opcode_t op);
    return x;
 endfunction // is_store
 
-function logic is_load(opcode_t op);
+function logic is_load(logic [8:0] op);
    logic     x;
    case(op)
      LB:

@@ -218,12 +218,6 @@ module core_l1d_l1i(clk,
    output logic [31:0] 			  wf_badv;
    output logic [31:0] 			  wf_stat;
 
-   assign retire_fp_reg_ptr        = 5'd0;
-   assign retire_fp_reg_data       = 'd0;
-   assign retire_fp_reg_valid      = 1'b0;
-   assign retire_fp_reg_two_ptr    = 5'd0;
-   assign retire_fp_reg_two_data   = 'd0;
-   assign retire_fp_reg_two_valid  = 1'b0;
    assign retire_load_addr         = 32'd0;
    assign retire_load_addr_two     = 32'd0;
    assign wf_epc                   = 32'd0;
@@ -442,16 +436,6 @@ module core_l1d_l1i(clk,
 	  end
      end // always_ff
 
-   assign dbg_flush = { r_ext_done_cnt,            /* [31:24] completed flushes */
-			r_ext_req_cnt,             /* [23:16] requested flushes */
-			5'd0,
-			w_l2_flush_complete,       /* [10] */
-			r_dn_l1d, r_dn_l1i,        /* [9:8] */
-			r_req_l1d_l, r_req_l1i_l,  /* [7:6] */
-			r_ext_done,                /* [5] */
-			r_ext_cov,                 /* [4] */
-			r_ext_pend,                /* [3] */
-			r_flush_state[2:0] };      /* [2:0] 0=IDLE 4=FLUSH_L2 */
 
 `ifdef VERILATOR
    /* Which stage stalls?  Print every flush-FSM transition plus the handshake
@@ -519,6 +503,16 @@ module core_l1d_l1i(clk,
    wire 	w_l1_mem_rsp_bad;
    logic 	memq_empty;   
    assign in_flush_mode = r_flush;
+   assign dbg_flush = { r_ext_done_cnt,            /* [31:24] completed flushes */
+			r_ext_req_cnt,             /* [23:16] requested flushes */
+			5'd0,
+			w_l2_flush_complete,       /* [10] */
+			r_dn_l1d, r_dn_l1i,        /* [9:8] */
+			r_req_l1d_l, r_req_l1i_l,  /* [7:6] */
+			r_ext_done,                /* [5] */
+			r_ext_cov,                 /* [4] */
+			r_ext_pend,                /* [3] */
+			r_flush_state[2:0] };      /* [2:0] 0=IDLE 4=FLUSH_L2 */
 
  
    always_ff@(posedge clk)
@@ -1185,6 +1179,10 @@ module core_l1d_l1i(clk,
 	       .dbg_l1d_snap(w_dbg_l1d_snap)
 	       );
 
+   logic [63:0] w_dbg_arch_hist, w_dbg_spec_hist;
+   logic [31:0] w_core_trace_data;
+   logic [15:0] w_core_trace_wptr;
+
    l1i icache(
 	      .clk(clk),
 	      .reset(w_reset),
@@ -1433,7 +1431,6 @@ module core_l1d_l1i(clk,
     * at each -- e.g. a req issued with no following rsp = stuck AXI turnaround.
     * Muxed into the existing dbg_trace readback on dbg_trace_index[11] (1=L2 ring,
     * 0=core retire ring), so it reuses the driver's trace readback path. */
-   logic [63:0] w_dbg_arch_hist, w_dbg_spec_hist;
    /* Free word slots on the existing debug read port.  dbg_trace_index is
     * {row[7:0], word[3:0]}; bit 11 already selects the L2 trace, and the retire
     * ring uses words 0-3, so words 4-7 are free.  One register dumped once beats
@@ -1455,8 +1452,6 @@ module core_l1d_l1i(clk,
 			    w_dbg_l1d_snap[255:224];
    wire        w_l1d_sel = dbg_trace_index[18];
 
-   logic [31:0] w_core_trace_data;
-   logic [15:0] w_core_trace_wptr;
    /* Gated debug: define ENABLE_L2_EVENT_RING (e.g. sv2v -DENABLE_L2_EVENT_RING, or
     * a Verilator +define) to synthesize the ring; a bare per-file `ifdef strips
     * cleanly through sv2v (unlike the machine.vh-scoped ENABLE_TRACE_BUFFER). When
