@@ -142,6 +142,10 @@ static const uint32_t RAM_SIZE = 0x10000000u;   /* machine.vh PPC_RAM_TOP: DDR 0
 static sysboard_t *g_sysb = nullptr;
 static const uint32_t STG_SIZE = 16u << 20;
 static uint8_t *g_stg = nullptr;
+/* sound out's capture ring (kansas gc_sound.sv): DDR 0x1d000000, 16 MB */
+static const uint32_t SND_CAP_PA = 0x1d000000u, SND_CAP_SIZE = 16u << 20;
+static uint8_t *g_snd_cap = nullptr;
+static bool g_snd_rtl = false;   /* sound out is the RTL's too (not --snd-model) */
 static win_svc_t g_win;
 static int g_l1_st = 0;   /* lane 1: 0 idle, 1 answer, 2 wait for valid to drop */
 
@@ -307,6 +311,7 @@ static scsi_hw_t scsi_rtl_hw() {
   hw.stat = dma_rtl_hw().stat;
   hw.in = g_stg + DMA_STG_IN;
   hw.out = g_stg + DMA_STG_OUT;
+  hw.snd = g_snd_rtl;
   return hw;
 }
 
@@ -314,6 +319,12 @@ static scsi_hw_t scsi_rtl_hw() {
 static uint8_t *ddr_byte(uint32_t a) {
   if((a - WIN_STG_PA) < STG_SIZE) {
     return g_stg + (a - WIN_STG_PA);
+  }
+  if((a - SND_CAP_PA) < SND_CAP_SIZE) {
+    if(g_snd_cap == nullptr) {
+      g_snd_cap = new uint8_t[SND_CAP_SIZE]();
+    }
+    return g_snd_cap + (a - SND_CAP_PA);
   }
   if(a < RAM_SIZE) {
     return s->mem.mem + a;
@@ -807,7 +818,8 @@ int main(int argc, char **argv) {
   uint64_t vcd_start = 0, vcd_len = 20000;
   std::vector<std::string> args;
   std::string guest_stdout;
-  std::string mac_rom, cdr, hd, input, fbdump, nvram;
+  std::string mac_rom, cdr, hd, input, fbdump, nvram, snd_wav;
+  bool snd_model = false;
   uint64_t ff_icnt = 0;
   uint32_t nack_every = 0;
   bool dma_model = false, gc_model = false, scsi_model = false;
@@ -852,6 +864,8 @@ int main(int argc, char **argv) {
       ("gc-model", po::bool_switch(&gc_model), "--mac: Grand Central's interrupt controller is the board model's, not the RTL's")
       ("dma-model", po::bool_switch(&dma_model), "--mac: Curio's DBDMA channel is the board model's (mac_dbdma.cc), not the RTL's")
       ("scsi-model", po::bool_switch(&scsi_model), "--mac: Curio's 53C94 is the board model's (mac_scsi.cc), not the RTL's")
+      ("snd-model", po::bool_switch(&snd_model), "--mac: sound out (AWACS, channel 8) is the board model's, not the RTL's (gc_sound.sv)")
+      ("snd-wav", po::value<std::string>(&snd_wav), "--mac: write the sound output as a .wav (the RTL's capture ring, or the model's)")
       ("ff", po::value<uint64_t>(&ff_icnt), "run this many instructions on the ISS first, then resume the RTL from there (--mac, or -s with a kernel)")
 #endif
       ("vcd", po::value<std::string>(&vcd), "debug: dump a VCD window to this file (needs a --trace model: make VFLAGS_EXTRA=--trace)")
@@ -877,6 +891,7 @@ int main(int argc, char **argv) {
   }
 #ifdef KANSAS_SOC
   scsi_model = scsi_model or dma_model or gc_model;   /* the RTL's 53C94 needs both */
+  g_snd_rtl = not (snd_model or scsi_model);          /* ... and sound out the 53C94 */
 #endif
   if(not bplog.empty()) {
     g_bplog = fopen(bplog.c_str(), "w");
@@ -999,6 +1014,10 @@ int main(int argc, char **argv) {
     };
     if(not nvram.empty() and not s->mac->nvram_open(nvram)) {
       std::cerr << "cannot read NVRAM image " << nvram << "\n";
+      return -1;
+    }
+    if(not snd_wav.empty() and not s->mac->snd_wav_open(snd_wav)) {
+      std::cerr << "cannot write " << snd_wav << "\n";
       return -1;
     }
     if(not input.empty() and not s->mac->input_open(input)) {
@@ -1903,6 +1922,19 @@ int main(int argc, char **argv) {
   }
   if(s->mac and not fbdump.empty()) {
     s->mac->fb_dump(fbdump.c_str());
+  }
+  if(s->mac and s->mac->snd_rtl) {
+    /* the capture ring, from its start (the run is under 16 MB of sound) */
+    const uint32_t st = g_tb->snd_status;
+    const uint32_t n = std::min(st & ~0xfu, SND_CAP_SIZE);
+    fprintf(stderr, "sound out: %u bytes captured, rate %u%s\n", st & ~0xfu,
+	    mac_board_t::snd_rate((st >> 1) & 7), (st & 1) ? ", a register quad was asked for" : "");
+    if(n and g_snd_cap) {
+      s->mac->snd_wav_put(g_snd_cap, n, mac_board_t::snd_rate((st >> 1) & 7));
+    }
+  }
+  if(s->mac) {
+    s->mac->snd_wav_close();
   }
 #endif
   std::cout << "branches = " << n_branches << ", mispredicts = " << n_mispredicts

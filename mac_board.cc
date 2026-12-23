@@ -4,7 +4,9 @@
  * against, instruction by instruction, so where its timing is arbitrary (the
  * Cuda handshake delays, when events run) it is copied exactly. */
 #include <cstdio>
+#include <cstring>
 #include <set>
+#include <utility>
 #include "mac_board.hh"
 #include "dbdma_rtl.hh"
 #include "gc_rtl.hh"
@@ -111,6 +113,7 @@ mac_board_t::mac_board_t(state_t *s) : s(s) {
 }
 
 mac_board_t::~mac_board_t() {
+  snd_wav_close();
   delete cuda;
   delete snd_out_dma;
   if(ctl_vram_owned) {
@@ -682,6 +685,7 @@ static uint32_t bswap_sz(uint32_t v, uint32_t size) {
 }
 
 uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
+  snd_acc_check(off, size);
   if(off & 0x10000u) {
     const uint32_t dev = (off >> 12) & 0xfu;
     if(dev == 6 or dev == 7) {
@@ -710,7 +714,7 @@ uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
       return escc->read((off >> 4) & 0xf);
     }
     if(dev == 4) {
-      return awacs_ld(off & 0xff);
+      return snd_rtl ? curio_scsi->awacs_read(off & 0xff) : awacs_ld(off & 0xff);
     }
     if(dev == 9) {
       return ENET_ROM[(off >> 4) & 7];
@@ -744,7 +748,7 @@ uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
   else if(off & 0x8000u) {
     const uint32_t ch = (off >> 8) & 0x7f;
     if(ch == 8) {
-      return snd_out_dma->reg_read(off & 0xff, size);
+      return snd_rtl ? curio_scsi->snd_reg_read(off & 0xff, size) : snd_out_dma->reg_read(off & 0xff, size);
     }
     if(ch == 0) {
       return curio_scsi ? curio_scsi->reg_read(off & 0xff, size) :
@@ -782,6 +786,7 @@ uint64_t mac_board_t::gc_ld(uint32_t off, uint32_t size) {
 }
 
 void mac_board_t::gc_st(uint32_t off, uint32_t size, uint64_t v) {
+  snd_acc_check(off, size);
   if(off & 0x10000u) {
     const uint32_t dev = (off >> 12) & 0xfu;
     if(dev == 6 or dev == 7) {
@@ -817,7 +822,12 @@ void mac_board_t::gc_st(uint32_t off, uint32_t size, uint64_t v) {
       return;
     }
     if(dev == 4) {
-      awacs_st(off & 0xff, static_cast<uint32_t>(v));
+      if(snd_rtl) {
+        curio_scsi->awacs_write(off & 0xff, static_cast<uint32_t>(v));
+      }
+      else {
+        awacs_st(off & 0xff, static_cast<uint32_t>(v));
+      }
       return;
     }
     if(dev >= 0xa) {
@@ -841,7 +851,12 @@ void mac_board_t::gc_st(uint32_t off, uint32_t size, uint64_t v) {
   else if(off & 0x8000u) {
     const uint32_t ch = (off >> 8) & 0x7f;
     if(ch == 8) {
-      snd_out_dma->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
+      if(snd_rtl) {
+        curio_scsi->snd_reg_write(off & 0xff, size, static_cast<uint32_t>(v));
+      }
+      else {
+        snd_out_dma->reg_write(off & 0xff, size, static_cast<uint32_t>(v));
+      }
       return;
     }
     if(ch == 0) {
@@ -1024,11 +1039,105 @@ void mac_board_t::snd_out_start() {
   }
   if(not snd_poll_timer.active) {
     add_timer(snd_poll_timer, now() + 10000000ull, 10000000ull, [this]() {
-	if(snd_out_dma->is_active()) {
-	  while(snd_out_dma->pull(1024)) {
-	  }
-	}
+	snd_drain();
       });
+  }
+}
+
+/* one 10ms tick of the sound server: the whole queue (DingusPPC's), or with
+ * --snd-paced rate / 100 frames of it.  A frame is 4 bytes (16-bit stereo) */
+void mac_board_t::snd_drain() {
+  if(not snd_out_dma->is_active()) {
+    return;
+  }
+  uint8_t buf[1024];
+  uint32_t budget = 0xffffffffu;
+  if(snd_paced) {
+    snd_acc += snd_out_rate;
+    budget = (snd_acc / 100u) * 4u;
+    snd_acc %= 100u;
+  }
+  while(budget) {
+    const uint32_t want = (budget < sizeof(buf)) ? budget : static_cast<uint32_t>(sizeof(buf));
+    const uint32_t n = snd_out_dma->pull_to(snd_wav ? buf : nullptr, want);
+    if(n == 0) {
+      break;
+    }
+    budget -= n;
+    snd_wav_put(buf, n, snd_out_rate);
+  }
+}
+
+uint32_t mac_board_t::snd_rate(uint32_t code) {
+  return SCREAMER_RATES[code & 7];
+}
+
+void mac_board_t::snd_wav_put(uint8_t *buf, uint32_t n, uint32_t rate) {
+  if(snd_wav == nullptr) {
+    return;
+  }
+  if(snd_wav_rate == 0) {
+    snd_wav_rate = rate;
+  }
+  else if(rate != snd_wav_rate) {
+    fprintf(stderr, "MAC: sound rate %u, the .wav is at %u\n", rate, snd_wav_rate);
+  }
+  /* the stream is big-endian 16-bit; a .wav is little-endian */
+  for(uint32_t i = 0; i + 1 < n; i += 2) {
+    std::swap(buf[i], buf[i + 1]);
+  }
+  fwrite(buf, 1, n, snd_wav);
+  snd_wav_bytes += n;
+}
+
+void mac_board_t::snd_wav_close() {
+  if(snd_wav) {
+    snd_wav_header();
+    fclose(snd_wav);
+    snd_wav = nullptr;
+  }
+}
+
+bool mac_board_t::snd_wav_open(const std::string &path) {
+  snd_wav = fopen(path.c_str(), "wb");
+  if(snd_wav == nullptr) {
+    return false;
+  }
+  snd_wav_header();
+  return true;
+}
+
+/* a 44-byte RIFF header for 16-bit stereo PCM; rewritten at close with the sizes */
+void mac_board_t::snd_wav_header() {
+  const uint32_t rate = snd_wav_rate ? snd_wav_rate : 22050u;
+  const uint32_t data = static_cast<uint32_t>(snd_wav_bytes);
+  uint8_t h[44];
+  auto put32 = [&h](int o, uint32_t v) {
+    for(int i = 0; i < 4; i++) {
+      h[o + i] = static_cast<uint8_t>(v >> (8 * i));
+    }
+  };
+  auto put16 = [&h](int o, uint16_t v) {
+    h[o] = static_cast<uint8_t>(v);
+    h[o + 1] = static_cast<uint8_t>(v >> 8);
+  };
+  memcpy(h, "RIFF", 4);
+  put32(4, 36 + data);
+  memcpy(h + 8, "WAVEfmt ", 8);
+  put32(16, 16);
+  put16(20, 1);
+  put16(22, 2);
+  put32(24, rate);
+  put32(28, rate * 4);
+  put16(32, 4);
+  put16(34, 16);
+  memcpy(h + 36, "data", 4);
+  put32(40, data);
+  const long pos = ftell(snd_wav);
+  fseek(snd_wav, 0, SEEK_SET);
+  fwrite(h, 1, sizeof(h), snd_wav);
+  if(pos > 44) {
+    fseek(snd_wav, pos, SEEK_SET);
   }
 }
 
@@ -1159,6 +1268,9 @@ void mac_board_t::st(uint32_t pa, uint32_t size, uint64_t v) {
 
 void mac_board_t::report() const {
   fprintf(stderr, "MAC: %llu unmapped accesses\n", static_cast<unsigned long long>(n_unknown));
+  if(n_snd_odd) {
+    fprintf(stderr, "MAC: %llu AWACS / sound channel accesses not one word at a register\n", static_cast<unsigned long long>(n_snd_odd));
+  }
   static const char *GC_DEV[16] = {
     "53c94", "mace", "escc", "escc-macrisc", "awacs", "swim3", "via/cuda", "via/cuda",
     "mesh", "enet-rom", "board-reg1", "radacal", "sixty6", "nvram-addr", "board-reg66", "nvram"
@@ -1359,11 +1471,27 @@ bool mac_board_t::curio_scsi_rtl(const scsi_hw_t &hw) {
   if(not curio->idle_regs(&r) or scsi_curio_bus->current_phase() != PH_BUS_FREE) {
     return false;
   }
+  /* sound goes with it only while its channel is idle */
+  const bool snd = hw.snd and not snd_out_dma->is_active();
+  if(hw.snd and not snd) {
+    fprintf(stderr, "MAC: the sound channel is active: sound stays the model's\n");
+  }
   delete curio;
   delete curio_rtl;
   curio_rtl = nullptr;
-  curio = curio_scsi = new scsi_rtl_t(this, scsi_curio_bus, hw);
+  curio = curio_scsi = new scsi_rtl_t(this, scsi_curio_bus, hw, snd);
   curio_scsi->handoff(r, curio_dma->regs());
+  if(snd) {
+    /* the values as the CPU stored them (awacs_st's v) */
+    curio_scsi->awacs_write(0x00, __builtin_bswap32(awacs_snd_ctrl));
+    curio_scsi->awacs_write(0x10, awacs_codec_ctrl);
+    curio_scsi->awacs_write(0x30, __builtin_bswap32(awacs_clip));
+    curio_scsi->awacs_write(0x40, __builtin_bswap32(awacs_byte_swap));
+    curio_scsi->awacs_write(0x50, __builtin_bswap32(awacs_frame_count));
+    curio_scsi->snd_handoff(snd_out_dma->regs());
+    snd_out_stop();
+    snd_rtl = true;
+  }
   return true;
 }
 

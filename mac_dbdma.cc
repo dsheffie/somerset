@@ -257,18 +257,27 @@ void mac_dbdma_t::start() {
 }
 
 bool mac_dbdma_t::pull(uint32_t len) {
+  return pull_to(nullptr, len) != 0;
+}
+
+uint32_t mac_dbdma_t::pull_to(uint8_t *buf, uint32_t len) {
   if(not is_active()) {
-    return false;
+    return 0;
   }
   interpret_until_blocked();
   if(queue_len) {
     const uint32_t n = (queue_len >= len) ? len : queue_len;
+    if(buf) {
+      for(uint32_t i = 0; i < n; i++) {
+        buf[i] = board->dma_rd8(queue_addr + i);
+      }
+    }
     queue_addr += n;
     queue_len -= n;
     res_count = static_cast<uint16_t>(res_count - n);
-    return true;
+    return n;
   }
-  return false;
+  return 0;
 }
 
 uint32_t mac_dbdma_t::reg_read(uint32_t off, uint32_t size) {

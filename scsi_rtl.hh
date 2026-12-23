@@ -18,7 +18,10 @@
  *   register is prepare()d, and its record served once busy() is false; from
  *   prepare() on it must not be NACKed (win_hold), since the read has happened.
  *
- * It also does the channel's LOAD/STORE_QUAD of a device register. */
+ * It also does the channel's LOAD/STORE_QUAD of a device register.
+ *
+ * With snd (kansas gc_sound.sv), AWACS and the sound channel (8) are the RTL's
+ * as well, on the same queue: op bit 5 marks them (curio_regs.sv). */
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -36,19 +39,20 @@ struct scsi_hw_t {
   std::function<uint32_t()> ack_data;
   std::function<uint32_t()> req;
   std::function<void(uint32_t)> ans;
-  std::function<void(uint32_t)> ctl;             /* {hw, present[7:0]} */
+  std::function<void(uint32_t)> ctl;             /* {snd, hw, present[7:0]} */
   std::function<uint32_t(int)> stat;             /* the engine's stat0 .. stat5 */
   uint8_t *in = nullptr, *out = nullptr;         /* the staging buffers */
+  bool snd = false;                              /* sound out too, if its channel is idle */
 };
 
 class scsi_rtl_t : public scsi_chip_t {
 public:
-  scsi_rtl_t(mac_board_t *b, scsi_bus_t *bus_obj, const scsi_hw_t &hw)
+  scsi_rtl_t(mac_board_t *b, scsi_bus_t *bus_obj, const scsi_hw_t &hw, bool snd)
     : scsi_chip_t(b, 7), port(bus_obj, 7), hw(hw) {
     bus_obj->register_device(7, this);
     req_seq = hw.req() >> 24;
     seq = quad_seq = hw.stat(0) >> 8;   /* (the engine's last op, if the ARM ran it before) */
-    hw.ctl(0x100u | bus_obj->present(7));
+    hw.ctl((snd ? 0x200u : 0u) | 0x100u | bus_obj->present(7));
   }
 
   /* ---- the guest's registers, from the window ---- */
@@ -68,9 +72,37 @@ public:
     }
     put(off, __builtin_bswap32(v));
   }
-  /* chip: a 53C94 register; else the channel's register at off */
-  void prepare(bool chip, uint32_t r) {
-    const uint32_t op = chip ? (0xc0u | r) : (0x40u | (r & 0x1c));
+  /* sound out: AWACS's registers (a word every 16 bytes; v as awacs_st gets
+   * it, and as awacs_ld returns it) and the sound channel's */
+  uint32_t awacs_read(uint32_t off) {
+    return __builtin_bswap32(loaded(0xe0u | ((off >> 4) & 7)));
+  }
+  void awacs_write(uint32_t off, uint32_t v) {
+    if((off & 0xf) != 0 or (off >> 4) > 5) {
+      fprintf(stderr, "MAC: AWACS store of register %02x\n", off);
+      return;
+    }
+    put(0xa0u | (off >> 4), __builtin_bswap32(v));
+  }
+  uint32_t snd_reg_read(uint32_t off, uint32_t size) {
+    return dbdma_reg_lanes(loaded(0x60u | (off & 0x1c)), off, size);
+  }
+  void snd_reg_write(uint32_t off, uint32_t size, uint32_t v) {
+    if(size != 4 or off > 0x18) {
+      fprintf(stderr, "MAC: DBDMA %u byte write of sound register %02x\n", size, off);
+      return;
+    }
+    put(0x20u | off, __builtin_bswap32(v));
+  }
+  /* the model's idle sound channel goes on in the RTL */
+  void snd_handoff(const mac_dbdma_t::regs_t &ch) {
+    put(0x2c, ch.cmd_ptr);
+    put(0x30, ch.int_select);
+    put(0x34, ch.branch_select);
+    put(0x38, ch.wait_select);
+  }
+  /* op: the load op of the register (mac_board_t::curio_reg) */
+  void prepare(uint32_t op) {
     if(op != prepared) {
       prepared = op;
       put(op, 0);
@@ -163,15 +195,14 @@ public:
       return NACK;
     }
     uint64_t pa;
-    bool chip;
-    uint32_t r;
-    if(win_peek_read(w, &pa) and board->curio_reg(static_cast<uint32_t>(pa), &chip, &r)) {
+    uint32_t op;
+    if(win_peek_read(w, &pa) and board->curio_reg(static_cast<uint32_t>(pa), &op)) {
       if(not quiet()) {
 	return NACK;
       }
       win_hold(w);
       loading = true;
-      prepare(chip, r);
+      prepare(op);
       return WAIT;
     }
     return GO;
@@ -254,7 +285,7 @@ private:
   uint32_t loaded(uint32_t op) {
     if(op != prepared) {
       /* (a channel program reading its own chip: no driver seen) */
-      fprintf(stderr, "MAC: 53C94 load %02x was not prepared\n", op);
+      fprintf(stderr, "MAC: RTL register load %02x was not prepared\n", op);
       return 0;
     }
     prepared = 0;

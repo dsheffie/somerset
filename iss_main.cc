@@ -30,6 +30,8 @@ namespace globals {
 int main(int argc, char *argv[]) {
   namespace po = boost::program_options;
   std::string savepa, filename, pctrace, mac_rom, bintrace, dumpva, dumppa, watchpa, watchva, watchpc, cdr, hd, input, fbdump, nvram;
+  std::string snd_wav;
+  bool snd_paced = false;
   uint32_t icnt_shift = 4;
   uint64_t max_icnt = ~0ULL;
   int gdb_port = 0;
@@ -67,6 +69,8 @@ int main(int argc, char *argv[]) {
       ("watchpc", po::value<std::string>(&watchpc), "before these PCs execute (hex, comma separated), report r1, r2, LR and 20(r1)")
       ("stoprec", po::value<uint64_t>(&stop_rec), "stop before --bintrace record N (the trace-diff index)")
       ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
+      ("snd-wav", po::value<std::string>(&snd_wav), "--mac: write the sound output as a .wav")
+      ("snd-paced", po::bool_switch(&snd_paced), "--mac: take the sound output at its sample rate (rate / 100 frames each 10ms), as the RTL sink, not the whole queue")
       ("dumppa", po::value<std::string>(&dumppa), "at exit, print the words at these physical addresses (hex, comma separated)")
       ("savepa", po::value<std::string>(&savepa), "at exit, write physical memory START,LEN (hex) to FILE: START,LEN,FILE")
       ("dumpva", po::value<std::string>(&dumpva), "at exit, translate these data addresses (hex, comma separated) and print the words");
@@ -107,6 +111,11 @@ int main(int argc, char *argv[]) {
     s->dec = 0xffffffffu;
     s->mac = new mac_board_t(s);
     s->mac->icnt_shift = icnt_shift;
+    s->mac->snd_paced = snd_paced;
+    if(not snd_wav.empty() and not s->mac->snd_wav_open(snd_wav)) {
+      std::cerr << "ISS: cannot write " << snd_wav << "\n";
+      return 1;
+    }
     if(not s->mac->load_rom(mac_rom)) {
       std::cerr << "ISS: " << mac_rom << " is not a 4MB ROM image\n";
       return 1;

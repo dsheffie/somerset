@@ -215,6 +215,8 @@ public:
   }
   /* takes up to len bytes of an OUTPUT command's data; false: none left */
   bool pull(uint32_t len);
+  /* the same, and the bytes into buf when it is not null; the count taken */
+  uint32_t pull_to(uint8_t *buf, uint32_t len);
   /* the device on the other end (DingusPPC's DmaDevice), if any */
   mac_dma_dev_t *dev = nullptr;
   bool dma_is_ready() const override {
@@ -335,14 +337,39 @@ public:
   bool curio_scsi_rtl(const scsi_hw_t &hw);
   bool curio_idle() const;
   scsi_rtl_t *curio_scsi = nullptr;
-  /* pa is a register of Curio's 53C94 (chip, r = its number) or of its DMA
-   * channel (r = the offset) */
-  bool curio_reg(uint32_t pa, bool *chip, uint32_t *r) const {
+  /* pa is a register of Curio's 53C94 or of its DMA channel, or with snd_rtl
+   * of AWACS or the sound channel (8): *op is the RTL's load op for it
+   * (curio_regs.sv) */
+  bool curio_reg(uint32_t pa, uint32_t *op) const {
     const uint32_t off = pa - gc_base;
-    *chip = (off >> 12) == 0x10;
-    *r = *chip ? ((off >> 4) & 0xf) : (off & 0xff);
-    return (gc_base != 0) and (*chip or ((off >> 8) == 0x80));
+    if(gc_base == 0) {
+      return false;
+    }
+    if((off >> 12) == 0x10) {
+      *op = 0xc0u | ((off >> 4) & 0xf);
+      return true;
+    }
+    if((off >> 8) == 0x80) {
+      *op = 0x40u | (off & 0x1c);
+      return true;
+    }
+    if(snd_rtl and (off >> 12) == 0x14) {
+      *op = 0xe0u | ((off >> 4) & 7);
+      return true;
+    }
+    if(snd_rtl and (off >> 8) == 0x88) {
+      *op = 0x60u | (off & 0x1c);
+      return true;
+    }
+    return false;
   }
+  /* sound out (AWACS and channel 8) is RTL too (kansas gc_sound.sv), behind
+   * curio_scsi: set by curio_scsi_rtl */
+  bool snd_rtl = false;
+  /* add n bytes of the sound stream (big-endian 16-bit stereo, as it is in
+   * memory) at rate to the --snd-wav file, if one is open */
+  void snd_wav_put(uint8_t *buf, uint32_t n, uint32_t rate);
+  static uint32_t snd_rate(uint32_t code);
   /* ... and Grand Central's interrupt controller (gc_rtl.hh): the caller flushes
    * gc_rtl once the DMA has landed, before the next record */
   void gc_intc_rtl(const gc_hw_t &hw);
@@ -546,6 +573,21 @@ private:
   void awacs_st(uint32_t off, uint32_t v);
   void snd_out_start();
   void snd_out_stop();
+  void snd_drain();
+  /* --snd-wav: the samples taken, as a .wav (16-bit stereo; the rate is the
+   * stream's first) */
+  FILE *snd_wav = nullptr;
+  uint32_t snd_wav_rate = 0;
+  uint64_t snd_wav_bytes = 0;
+  uint32_t snd_acc = 0;          /* --snd-paced: frames owed x 100 */
+  void snd_wav_header();
+public:
+  /* --snd-paced: each 10ms tick takes rate / 100 frames (4 bytes each), as the
+   * RTL sink (kansas gc_sound.sv), not the whole queue (DingusPPC's server) */
+  bool snd_paced = false;
+  bool snd_wav_open(const std::string &path);
+  void snd_wav_close();
+private:
   uint16_t nvram_addr_hi = 0;
   uint8_t nvram[8192] = {0};
   std::string nvram_path;
@@ -579,6 +621,16 @@ private:
 
   /* unmapped / not yet modeled accesses */
   uint64_t n_unknown = 0;
+  /* AWACS or sound-channel accesses that are not one word at a register's
+   * start: the RTL (kansas gc_sound.sv) decodes only those */
+  uint64_t n_snd_odd = 0;
+  void snd_acc_check(uint32_t off, uint32_t size) {
+    const bool awacs = (off & 0x1f000u) == 0x14000u;
+    const bool ch8 = (off & 0x1ff00u) == 0x8800u;
+    if((awacs and (size != 4 or (off & 0xfu) != 0)) or (ch8 and (size != 4 or (off & 3u) != 0))) {
+      ++n_snd_odd;
+    }
+  }
   void unknown(const char *what, uint32_t pa, uint32_t size, uint64_t v);
 };
 
