@@ -177,10 +177,7 @@ module mmu(clk,
 		  n_ctx = `SRMMU_CTX_BITS'(reg_wdata);
 	       end
 	  end
-	if(reg_fsr_clr)
-	  begin
-	     n_fsr = 32'd0;
-	  end
+	n_fsr = reg_fsr_clr ? 32'd0 : n_fsr;
 	if(fault_valid && (fault_ft == FT_BUS_ERROR))
 	  begin
 	     /* interpret.cc mmu_bus_error: a pending translation fault (FT 1-4)
@@ -391,10 +388,7 @@ module mmu(clk,
 	n_nofill = r_nofill | r_tlb_flush;
 	t_l2t_wr = 1'b0;
 	t_wc_wr = 1'b0;
-	if(mem_req_ack)
-	  begin
-	     n_mem_req = 1'b0;
-	  end
+	n_mem_req = mem_req_ack ? 1'b0 : n_mem_req;
 	case(r_state)
 	  IDLE:
 	    begin

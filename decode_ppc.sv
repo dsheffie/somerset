@@ -1649,10 +1649,7 @@ module decode_ppc(
 	/* the access's privilege for the L1D's rights check (asi[0]: supervisor) */
 	uop.asi = (oea && !msr_pr) ? 8'h0b : 8'h0a;
 	uop.crack0 = t_crack;
-	if(iacc_exc)
-	  begin
-	     uop.mmu = iacc_mmu;
-	  end
+	uop.mmu = iacc_exc ? iacc_mmu : uop.mmu;
 	if(t_str)
 	  begin
 	     uop.op = s_op;

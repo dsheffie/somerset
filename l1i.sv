@@ -1540,10 +1540,7 @@ endfunction
 	endcase // case (r_state)
 	/* NC_USE ran ACTIVE's arm: where ACTIVE would carry on fetching (it stays,
 	 * n_state == r_state, or a restart names ACTIVE), redo the array read first */
-	if((r_state == NC_USE) && ((n_state == NC_USE) || (n_state == ACTIVE)))
-	  begin
-	     n_state = NC_REREAD;
-	  end
+	n_state = ((r_state == NC_USE) && ((n_state == NC_USE) || (n_state == ACTIVE))) ? NC_REREAD : n_state;
      end // always_comb
 
    always_comb
@@ -2283,20 +2280,14 @@ endfunction
 	     n_ctr_ok = 1'b0;
 	     n_mtctr_pend = n_mtctr_pend + 3'd1;
 	  end
-	if(w_push_h && is_dec_bc(t_insn_data))
-	  begin
-	     n_ctr_spec = n_ctr_spec - 'd1;
-	  end
+	n_ctr_spec = (w_push_h && is_dec_bc(t_insn_data)) ? n_ctr_spec - 'd1 : n_ctr_spec;
 	if(t_push_insn2 && is_mtctr(t_insn_data2))
 	  begin
 	     n_ctr_spec = 'd0;
 	     n_ctr_ok = 1'b0;
 	     n_mtctr_pend = n_mtctr_pend + 3'd1;
 	  end
-	if(t_push_insn2 && is_dec_bc(t_insn_data2))
-	  begin
-	     n_ctr_spec = n_ctr_spec - 'd1;
-	  end
+	n_ctr_spec = (t_push_insn2 && is_dec_bc(t_insn_data2)) ? n_ctr_spec - 'd1 : n_ctr_spec;
 	if(n_restart_ack)
 	  begin
 	     n_ctr_spec = n_ctr_arch;

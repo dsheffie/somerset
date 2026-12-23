@@ -4325,15 +4325,9 @@ endfunction
 	 * queued op's set to see whether its line can be fetched alongside */
 	t_pf_rd = PFE && !(&w_pf_busy_v) && !t_pf_early && (r_state == INJECT_RELOAD) &&
 		  (n_state == INJECT_RELOAD) && !mem_rsp_valid && !t_prb_pend && w_pf_cand_ok;
-	if(t_pf_rd)
-	  begin
-	     t_cache_idx = w_pf_cand_idx;
-	  end
+	t_cache_idx = t_pf_rd ? w_pf_cand_idx : t_cache_idx;
 	/* a request from a flushed era (rv64core restart_id): ack and drop it */
-	if(t_req_stale && ((r_state == ACTIVE) || (r_state == INJECT_RELOAD)))
-	  begin
-	     t_p2_ack = 1'b1;
-	  end
+	t_p2_ack = (t_req_stale && ((r_state == ACTIVE) || (r_state == INJECT_RELOAD))) ? 1'b1 : t_p2_ack;
 	if(t_p2_accept)
 	  begin
 		  //use 2nd read port
