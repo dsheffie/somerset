@@ -57,6 +57,8 @@ module exec(clk,
 	    ea_complete_ptr,
 	    complete_bundle_2,
 	    complete_valid_2,
+	    complete_bundle_3,
+	    complete_valid_3,
 	    mem_req,
 	    mem_req_valid, 
 	    mem_req_ack,
@@ -165,6 +167,9 @@ module exec(clk,
    output logic [`LG_ROB_ENTRIES-1:0] ea_complete_ptr;
    output 	complete_t complete_bundle_2;
    output logic complete_valid_2;
+   /* SECOND_EXEC_PORT cheap-ALU completions (constant 0 without the knob) */
+   output 	complete_t complete_bundle_3;
+   output logic complete_valid_3;
 
 
    output 	mem_req_t mem_req;
@@ -430,6 +435,35 @@ module exec(clk,
    uop_t uq2;
    logic t_pop_uq2;
    logic 			    r_start_int;
+   /* uq -> scheduler allocations: s1 = the main ALU scheduler (first/second entry),
+    * s2 = the SECOND_EXEC_PORT cheap ALU's.  Without the knob s1/s1_2 are the old
+    * t_pop_uq&!bypass / t_pop_uq2 and s2 is 0. */
+   logic 			    t_s1_alloc, t_s1_alloc2, t_s2_alloc;
+   /* the uq head/next as stored; uq/uq2 are these, swapped (t_uq_swz) so that uq
+    * always feeds s1 and uq2 feeds s2 when the cheap one is at the head */
+   uop_t 			    t_uq_head, t_uq_next;
+   logic 			    t_uq_swz;
+   /* the cheap ALU's writeback as one valid/dst/data (and its CR field), so every
+    * wakeup and forward site can name it unconditionally (constant 0 without
+    * SECOND_EXEC_PORT) */
+   logic 			    w_alu2_wb, w_alu2_flags;
+   logic [`LG_PRF_ENTRIES-1:0] 	    w_alu2_dst;
+   logic [`M_WIDTH-1:0] 	    w_alu2_result;
+   logic [`LG_ICC_PRF_ENTRIES-1:0]  w_alu2_icc_dst;
+   logic [3:0] 			    w_alu2_icc;
+   logic 			    r_fwd_int2_srcA, r_fwd_int2_srcB;
+   logic 			    t_fwd_int2_mem_srcA, r_fwd_int2_mem_srcA;
+   logic 			    t_fwd_int2_mem_srcC, r_fwd_int2_mem_srcC;
+`ifdef SECOND_EXEC_PORT
+   logic 			    t_head_cheap, t_next_cheap, t_s1_ok, t_s2_ok;
+   logic 			    t_sched_two, t_head_to_s2;
+   logic 			    t_alu_sched2_full;
+   uop_t 			    t_picked_uop2, int_uop2;
+   logic 			    r_start_int2;
+   logic 			    t_wr_int_prf2, t_alu_valid2;
+   logic [`M_WIDTH-1:0] 	    t_result2;
+   logic [`M_WIDTH-1:0] 	    w_srcA2, w_srcB2;
+`endif
    
    
    
@@ -771,6 +805,12 @@ module exec(clk,
 	       begin
 		  r_uq_wait[int_uop.rob_ptr] <= 1'b0;
 	       end
+`ifdef SECOND_EXEC_PORT
+	     if(r_start_int2)
+	       begin
+		  r_uq_wait[int_uop2.rob_ptr] <= 1'b0;
+	       end
+`endif
 
 	     //fp port (mirrors mipscore r_fq_wait: track ops sitting in fp_uq so a
 	     // fault-drain can flash-clear their r_rob_inflight via t_clr_mask).
@@ -877,8 +917,8 @@ module exec(clk,
 	
 	t_uq_even_rdata = r_uq_even[r_uq_even_raddr];
 	t_uq_odd_rdata = r_uq_odd[r_uq_odd_raddr];
-	uq = r_uq_head_ptr[0] ? t_uq_odd_rdata : t_uq_even_rdata;
-	uq2 = r_uq_head_ptr[0] ? t_uq_even_rdata : t_uq_odd_rdata;
+	t_uq_head = r_uq_head_ptr[0] ? t_uq_odd_rdata : t_uq_even_rdata;
+	t_uq_next = r_uq_head_ptr[0] ? t_uq_even_rdata : t_uq_odd_rdata;
 	
 	if(t_push_two_int)
 	  begin	     
@@ -902,6 +942,12 @@ module exec(clk,
 	     n_uq_head_ptr = r_uq_head_ptr + 'd1;
 	     n_uq_next_head_ptr = r_uq_next_head_ptr + 'd1;
 	  end
+     end // always_comb
+
+   always_comb
+     begin
+	uq = t_uq_swz ? t_uq_next : t_uq_head;
+	uq2 = t_uq_swz ? t_uq_head : t_uq_next;
      end // always_comb
 
    /* bank write ports: a push-two writes uq_uop at tail and uq_uop_two at tail+1;
@@ -1013,6 +1059,13 @@ module exec(clk,
 	t_mem_srcC = r_fwd_int_mem_srcC ? r_fwd_mem_srcC_data :
 		     r_fwd_mem_mem_srcC ? r_fwd_mem_srcC_data :
 		     w_mem_srcC;
+`ifdef SECOND_EXEC_PORT
+	/* forwarded from the cheap ALU (data captured into the same registers) */
+	t_srcA = r_fwd_int2_srcA ? r_fwd_srcA_data : t_srcA;
+	t_srcB = r_fwd_int2_srcB ? r_fwd_srcB_data : t_srcB;
+	t_mem_srcA = r_fwd_int2_mem_srcA ? r_fwd_mem_srcA_data : t_mem_srcA;
+	t_mem_srcC = r_fwd_int2_mem_srcC ? r_fwd_mem_srcC_data : t_mem_srcC;
+`endif
 
      end // always_comb
 
@@ -1123,11 +1176,11 @@ module exec(clk,
 	t_alu_alloc_entry = 'd0;
 	t_alu_alloc2_entry = 'd0;
 	t_alu_select_entry = 'd0;
-	if(t_pop_uq && !t_uq_bypass)
+	if(t_s1_alloc)
 	  begin
 	     t_alu_alloc_entry[t_alu_sched_alloc_ptr[`LG_INT_SCHED_ENTRIES-1:0]] = 1'b1;
 	  end
-	if(t_pop_uq2)
+	if(t_s1_alloc2)
 	  begin
 	     t_alu_alloc2_entry[t_alu_sched_alloc2_ptr[`LG_INT_SCHED_ENTRIES-1:0]] = 1'b1;
 	  end
@@ -1228,11 +1281,11 @@ module exec(clk,
      begin
 	if(!reset)
 	  begin
-	     if(t_pop_uq)
+	     if(t_s1_alloc || t_uq_bypass)
 	       begin
 		  topdown_uop(1, {{(32-`LG_ROB_ENTRIES){1'b0}}, uq.rob_ptr});
 	       end
-	     if(t_pop_uq2)
+	     if(t_s1_alloc2 || t_s2_alloc)
 	       begin
 		  topdown_uop(1, {{(32-`LG_ROB_ENTRIES){1'b0}}, uq2.rob_ptr});
 	       end
@@ -1240,6 +1293,12 @@ module exec(clk,
 	       begin
 		  topdown_uop(2, {{(32-`LG_ROB_ENTRIES){1'b0}}, int_uop.rob_ptr});
 	       end
+`ifdef SECOND_EXEC_PORT
+	     if(r_start_int2)
+	       begin
+		  topdown_uop(2, {{(32-`LG_ROB_ENTRIES){1'b0}}, int_uop2.rob_ptr});
+	       end
+`endif
 	     if(t_mem_issue_addr)
 	       begin
 		  topdown_uop(3, {{(32-`LG_ROB_ENTRIES){1'b0}}, t_picked_mem_uop.rob_ptr});
@@ -1262,6 +1321,12 @@ module exec(clk,
 	       begin
 		  pt_event(pt_rob(int_uop.rob_ptr), "S", r_cycle);
 	       end
+`ifdef SECOND_EXEC_PORT
+	     if(r_start_int2)
+	       begin
+		  pt_event(pt_rob(int_uop2.rob_ptr), "S", r_cycle);
+	       end
+`endif
 	     if(t_pop_mem_uq)
 	       begin
 		  pt_event(pt_rob(t_mem_uq.rob_ptr), "Q", r_cycle);
@@ -1309,26 +1374,32 @@ module exec(clk,
 	//allocation forwarding
 	t_alu_alloc_srcA_match = uq.srcA_valid && (
 						   (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == uq.srcA)) ||
-						   (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq.srcA))
+						   (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq.srcA)) ||
+						   (w_alu2_wb & (w_alu2_dst == uq.srcA))
 						   );
 	t_alu_alloc_srcB_match = uq.srcB_valid && (
 						   (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == uq.srcB)) ||
-						   (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq.srcB))
+						   (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq.srcB)) ||
+						   (w_alu2_wb & (w_alu2_dst == uq.srcB))
 						   );
 
 	t_alu_alloc2_srcA_match = uq2.srcA_valid && (
 						     (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == uq2.srcA)) ||
-						     (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq2.srcA))
+						     (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq2.srcA)) ||
+						   (w_alu2_wb & (w_alu2_dst == uq2.srcA))
 						     );
 	t_alu_alloc2_srcB_match = uq2.srcB_valid && (
 						     (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == uq2.srcB)) ||
-						     (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq2.srcB))
+						     (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq2.srcB)) ||
+						   (w_alu2_wb & (w_alu2_dst == uq2.srcB))
 						     );
 	t_alu_alloc_icc_match = uq.flags_src_valid &&
 				((t_iwb & t_iwb_flags & (t_iwb_icc_dst == uq.icc_src)) |
+				 (w_alu2_flags & (w_alu2_icc_dst == uq.icc_src)) |
 				 (w_fcc_wb & (r_cvt_icc_dst == uq.icc_src)));
 	t_alu_alloc2_icc_match = uq2.flags_src_valid &&
 				 ((t_iwb & t_iwb_flags & (t_iwb_icc_dst == uq2.icc_src)) |
+				 (w_alu2_flags & (w_alu2_icc_dst == uq2.icc_src)) |
 				  (w_fcc_wb & (r_cvt_icc_dst == uq2.icc_src)));
 	for(integer x = 0; x < 2; x = x + 1)
 	  begin
@@ -1341,11 +1412,13 @@ module exec(clk,
 `ifdef ENABLE_INT_SRCC
 	t_alu_alloc_srcC_match = uq.srcC_valid && (
 						   (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == uq.srcC)) ||
-						   (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq.srcC))
+						   (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq.srcC)) ||
+						   (w_alu2_wb & (w_alu2_dst == uq.srcC))
 						   );
 	t_alu_alloc2_srcC_match = uq2.srcC_valid && (
 						     (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == uq2.srcC)) ||
-						     (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq2.srcC))
+						     (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == uq2.srcC)) ||
+						   (w_alu2_wb & (w_alu2_dst == uq2.srcC))
 						     );
 `endif
 
@@ -1401,15 +1474,18 @@ module exec(clk,
 	     begin
 		t_alu_srcA_match[i] = r_alu_sched_uops[i].srcA_valid && (
 									 (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == r_alu_sched_uops[i].srcA)) ||
-									 (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == r_alu_sched_uops[i].srcA))
+									 (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == r_alu_sched_uops[i].srcA)) ||
+						   (w_alu2_wb & (w_alu2_dst == r_alu_sched_uops[i].srcA))
 									 );
 		t_alu_srcB_match[i] = r_alu_sched_uops[i].srcB_valid && (
 									 (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == r_alu_sched_uops[i].srcB)) ||
-									 (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == r_alu_sched_uops[i].srcB))
+									 (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == r_alu_sched_uops[i].srcB)) ||
+						   (w_alu2_wb & (w_alu2_dst == r_alu_sched_uops[i].srcB))
 									 );
 
 		t_alu_icc_match[i] = r_alu_sched_uops[i].flags_src_valid &&
 				     ((t_iwb & t_iwb_flags & (t_iwb_icc_dst == r_alu_sched_uops[i].icc_src)) |
+				 (w_alu2_flags & (w_alu2_icc_dst == r_alu_sched_uops[i].icc_src)) |
 				      (w_fcc_wb & (r_cvt_icc_dst == r_alu_sched_uops[i].icc_src)));
 		t_alu_xca_match[i] = r_alu_sched_uops[i].xsrc_valid[`XCA] && t_iwb_x[`XCA] &&
 				     (int_uop.xdst[`XCA] == r_alu_sched_uops[i].xsrc[`XCA]);
@@ -1418,7 +1494,8 @@ module exec(clk,
 `ifdef ENABLE_INT_SRCC
 		t_alu_srcC_match[i] = r_alu_sched_uops[i].srcC_valid && (
 									 (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == r_alu_sched_uops[i].srcC)) ||
-									 (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == r_alu_sched_uops[i].srcC))
+									 (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == r_alu_sched_uops[i].srcC)) ||
+						   (w_alu2_wb & (w_alu2_dst == r_alu_sched_uops[i].srcC))
 									 );
 		t_alu_srcC_ok[i] = t_alu_srcC_match[i] | r_alu_srcC_rdy[i];
 `else
@@ -1561,6 +1638,30 @@ module exec(clk,
 	 * so their inflight bits already reflect each other (no pair hazard). */
 	t_pop_uq2 = t_pop_uq && (r_uq_next_head_ptr != r_uq_tail_ptr) && (t_alu_sched_free2 != 'd0);
 `endif
+	t_s1_alloc = t_pop_uq && !t_uq_bypass;
+	t_s1_alloc2 = t_pop_uq2;
+	t_s2_alloc = 1'b0;
+	t_uq_swz = 1'b0;
+`ifdef SECOND_EXEC_PORT
+	/* rv64core steering: a cheap uop goes to the cheap ALU's scheduler whenever it
+	 * has room; two uops pop together when one of them is cheap and each scheduler
+	 * takes one (swizzled so uq -> s1, uq2 -> s2).  No bypass, no dual pop into s1.
+	 * The two were pushed in earlier cycles, so their inflight bits already reflect
+	 * each other (no pair hazard). */
+	t_head_cheap = is_cheap_int(t_uq_head);
+	t_next_cheap = is_cheap_int(t_uq_next);
+	t_s1_ok = !(t_flash_clear || t_uq_empty || t_alu_sched_full);
+	t_s2_ok = !(t_flash_clear || t_uq_empty || t_alu_sched2_full);
+	t_sched_two = t_s1_ok && t_s2_ok && (r_uq_next_head_ptr != r_uq_tail_ptr) &&
+		      (t_head_cheap || t_next_cheap);
+	t_head_to_s2 = !t_sched_two && t_s2_ok && t_head_cheap;
+	t_uq_swz = (t_sched_two && t_head_cheap && !t_next_cheap) || t_head_to_s2;
+	t_s1_alloc = t_sched_two || (!t_head_to_s2 && t_s1_ok);
+	t_s1_alloc2 = 1'b0;
+	t_s2_alloc = t_sched_two || t_head_to_s2;
+	t_pop_uq = t_s1_alloc || t_s2_alloc;
+	t_pop_uq2 = t_sched_two;
+`endif
      end
    
    always_ff@(posedge clk)
@@ -1571,13 +1672,13 @@ module exec(clk,
 	  end
 	else
 	  begin
-	     if(t_pop_uq && !t_uq_bypass)
+	     if(t_s1_alloc)
 	       begin
 		  /* USABLE, not 1: unusable entries' valid bits are then a constant 0 */
 		  r_alu_sched_valid[t_alu_sched_alloc_ptr[`LG_INT_SCHED_ENTRIES-1:0]] <= INT_SCHED_USABLE[t_alu_sched_alloc_ptr[`LG_INT_SCHED_ENTRIES-1:0]];
 		  r_alu_sched_uops[t_alu_sched_alloc_ptr[`LG_INT_SCHED_ENTRIES-1:0]] <= uq;
 	       end
-	     if(t_pop_uq2)
+	     if(t_s1_alloc2)
 	       begin
 		  r_alu_sched_valid[t_alu_sched_alloc2_ptr[`LG_INT_SCHED_ENTRIES-1:0]] <= INT_SCHED_USABLE[t_alu_sched_alloc2_ptr[`LG_INT_SCHED_ENTRIES-1:0]];
 		  r_alu_sched_uops[t_alu_sched_alloc2_ptr[`LG_INT_SCHED_ENTRIES-1:0]] <= uq2;
@@ -1953,6 +2054,10 @@ module exec(clk,
 	if(t_iwb)
 	  begin
 	     n_prf_inflight[t_iwb_dst] = 1'b0;
+	  end
+	if(w_alu2_wb)
+	  begin
+	     n_prf_inflight[w_alu2_dst] = 1'b0;
 	  end
      end // always_comb
 
@@ -3248,6 +3353,338 @@ module exec(clk,
       end
    endfunction // cr0_of
 
+`ifdef SECOND_EXEC_PORT
+   /* ==================================================================
+    * SECOND_EXEC_PORT cheap ALU (r9999 6ae156b, rv64core's second integer
+    * port): its own age-matrix scheduler fed from uq2 (see the swizzle in the
+    * uq pop logic), operands on RF read ports 6/7, the result on RF write port
+    * 2, a CR field into the flag file, ROB completion port 3.  Executes the
+    * is_cheap_int uops only (uop.vh): single cycle, no branch, trap, CA/OV, CR
+    * source or serializing side, so nothing here faults or restarts.
+    * ================================================================== */
+   localparam N_INT_SCHED2_ENTRIES = 1 << `LG_INT_SCHED2_ENTRIES;
+   uop_t r_alu_sched2_uops[N_INT_SCHED2_ENTRIES-1:0];
+   logic [N_INT_SCHED2_ENTRIES-1:0] r_alu_sched2_valid;
+   logic [N_INT_SCHED2_ENTRIES-1:0] r_alu2_srcA_rdy, r_alu2_srcB_rdy, r_alu2_xso_rdy;
+   logic [N_INT_SCHED2_ENTRIES-1:0] t_alu2_srcA_match, t_alu2_srcB_match, t_alu2_xso_match;
+   logic [N_INT_SCHED2_ENTRIES-1:0] t_alu2_entry_rdy, t_alu2_alloc_entry, t_alu2_select_entry, t_alu2_mask_valid;
+   logic [N_INT_SCHED2_ENTRIES-1:0] r_alu_sched2_matrix [N_INT_SCHED2_ENTRIES-1:0];
+   wire [N_INT_SCHED2_ENTRIES-1:0]  w_alu2_oldest_ready;
+   logic [`LG_INT_SCHED2_ENTRIES:0] t_alu2_alloc_ptr, t_alu2_select_ptr;
+
+   find_lowest_set_bit#(`LG_INT_SCHED2_ENTRIES) ffs_int_sched2_alloc( .in(~r_alu_sched2_valid),
+								    .y(t_alu2_alloc_ptr));
+   find_lowest_set_bit#(`LG_INT_SCHED2_ENTRIES) ffs_int_sched2_select( .in(w_alu2_oldest_ready),
+								     .y(t_alu2_select_ptr));
+
+   always_comb
+     begin
+	t_alu_sched2_full = (&r_alu_sched2_valid);
+	t_alu2_alloc_entry = 'd0;
+	t_alu2_select_entry = 'd0;
+	if(t_s2_alloc)
+	  begin
+	     t_alu2_alloc_entry[t_alu2_alloc_ptr[`LG_INT_SCHED2_ENTRIES-1:0]] = 1'b1;
+	  end
+	if(t_alu2_entry_rdy != 'd0)
+	  begin
+	     t_alu2_select_entry[t_alu2_select_ptr[`LG_INT_SCHED2_ENTRIES-1:0]] = 1'b1;
+	  end
+	t_alu2_mask_valid = r_alu_sched2_valid & (~t_alu2_select_entry);
+	t_picked_uop2 = r_alu_sched2_uops[t_alu2_select_ptr[`LG_INT_SCHED2_ENTRIES-1:0]];
+     end // always_comb
+
+   generate
+      for(genvar i = 0; i < N_INT_SCHED2_ENTRIES; i = i + 1)
+	begin : alu2_sched
+	   assign w_alu2_oldest_ready[i] = t_alu2_entry_rdy[i] & (~(|(t_alu2_entry_rdy & r_alu_sched2_matrix[i])));
+	   always_comb
+	     begin
+		t_alu2_srcA_match[i] = r_alu_sched2_uops[i].srcA_valid && (
+									    (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == r_alu_sched2_uops[i].srcA)) ||
+									    (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == r_alu_sched2_uops[i].srcA)) ||
+									    (w_alu2_wb & (w_alu2_dst == r_alu_sched2_uops[i].srcA))
+									    );
+		t_alu2_srcB_match[i] = r_alu_sched2_uops[i].srcB_valid && (
+									    (w_mem_rsp_int_valid & (mem_rsp_dst_ptr == r_alu_sched2_uops[i].srcB)) ||
+									    (t_iwb & (t_iwb_dst != 'd0) & (t_iwb_dst == r_alu_sched2_uops[i].srcB)) ||
+									    (w_alu2_wb & (w_alu2_dst == r_alu_sched2_uops[i].srcB))
+									    );
+		/* XER[SO] (compares, record forms): only the main ALU writes it */
+		t_alu2_xso_match[i] = r_alu_sched2_uops[i].xsrc_valid[`XSO] && t_iwb_x[`XSO] &&
+				      (int_uop.xdst[`XSO] == r_alu_sched2_uops[i].xsrc[`XSO]);
+		t_alu2_entry_rdy[i] = r_alu_sched2_valid[i] &
+				      (t_alu2_srcA_match[i] | r_alu2_srcA_rdy[i]) &
+				      (t_alu2_srcB_match[i] | r_alu2_srcB_rdy[i]) &
+				      (t_alu2_xso_match[i] | r_alu2_xso_rdy[i]);
+	     end // always_comb
+	   always_ff@(posedge clk)
+	     begin
+		if(reset || t_flash_clear)
+		  begin
+		     r_alu_sched2_matrix[i] <= 'd0;
+		  end
+		else if(t_alu2_alloc_entry[i])
+		  begin
+		     r_alu_sched2_matrix[i] <= t_alu2_mask_valid;
+		  end
+		else if(t_alu2_entry_rdy != 'd0)
+		  begin
+		     r_alu_sched2_matrix[i] <= r_alu_sched2_matrix[i] & (~t_alu2_select_entry);
+		  end
+	     end // always_ff@ (posedge clk)
+	   always_ff@(posedge clk)
+	     begin
+		if(reset)
+		  begin
+		     r_alu2_srcA_rdy[i] <= 1'b0;
+		     r_alu2_srcB_rdy[i] <= 1'b0;
+		     r_alu2_xso_rdy[i] <= 1'b0;
+		  end
+		else if(t_alu2_alloc_entry[i])
+		  begin
+		     r_alu2_srcA_rdy[i] <= uq2.srcA_valid ? (!r_prf_inflight[uq2.srcA] | t_alu_alloc2_srcA_match) : 1'b1;
+		     r_alu2_srcB_rdy[i] <= uq2.srcB_valid ? (!r_prf_inflight[uq2.srcB] | t_alu_alloc2_srcB_match) : 1'b1;
+		     r_alu2_xso_rdy[i] <= t_uq2_x_rdy[`XSO];
+		  end
+		else if(t_alu2_select_entry[i])
+		  begin
+		     r_alu2_srcA_rdy[i] <= 1'b0;
+		     r_alu2_srcB_rdy[i] <= 1'b0;
+		     r_alu2_xso_rdy[i] <= 1'b0;
+		  end
+		else if(r_alu_sched2_valid[i])
+		  begin
+		     r_alu2_srcA_rdy[i] <= r_alu2_srcA_rdy[i] | t_alu2_srcA_match[i];
+		     r_alu2_srcB_rdy[i] <= r_alu2_srcB_rdy[i] | t_alu2_srcB_match[i];
+		     r_alu2_xso_rdy[i] <= r_alu2_xso_rdy[i] | t_alu2_xso_match[i];
+		  end
+	     end // always_ff@ (posedge clk)
+	end // block: alu2_sched
+   endgenerate
+
+   always_ff@(posedge clk)
+     begin
+	if(reset || t_flash_clear)
+	  begin
+	     r_alu_sched2_valid <= 'd0;
+	  end
+	else
+	  begin
+	     if(t_s2_alloc)
+	       begin
+		  r_alu_sched2_valid[t_alu2_alloc_ptr[`LG_INT_SCHED2_ENTRIES-1:0]] <= 1'b1;
+		  r_alu_sched2_uops[t_alu2_alloc_ptr[`LG_INT_SCHED2_ENTRIES-1:0]] <= uq2;
+	       end
+	     if(t_alu2_entry_rdy != 'd0)
+	       begin
+		  r_alu_sched2_valid[t_alu2_select_ptr[`LG_INT_SCHED2_ENTRIES-1:0]] <= 1'b0;
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+
+   /* the picked uop's high immediate: a second read of the wide-immediate table */
+   logic [`M_WIDTH-17:0] r_int2_jmp_imm;
+   always_ff@(posedge clk)
+     begin
+	int_uop2 <= t_picked_uop2;
+	r_start_int2 <= reset ? 1'b0 : ((t_alu2_entry_rdy != 'd0) & !ds_done);
+	r_int2_jmp_imm <= t_picked_uop2.rob_ptr[0] ? r_wit_jmp_odd[t_picked_uop2.rob_ptr[`LG_ROB_ENTRIES-1:1]] :
+			  r_wit_jmp_even[t_picked_uop2.rob_ptr[`LG_ROB_ENTRIES-1:1]];
+     end // always_ff@ (posedge clk)
+
+   /* operands: RF read ports 6/7, or the value forwarded from a producer that was
+    * writing back when this uop was picked (flag and data captured together) */
+   logic r_fwd2_int_srcA, r_fwd2_int2_srcA, r_fwd2_mem_srcA;
+   logic r_fwd2_int_srcB, r_fwd2_int2_srcB, r_fwd2_mem_srcB;
+   logic [`M_WIDTH-1:0] r_fwd2_srcA_data, r_fwd2_srcB_data;
+   logic [`M_WIDTH-1:0] t_srcA2, t_srcB2;
+   always_comb
+     begin
+	t_srcA2 = (r_fwd2_int_srcA | r_fwd2_int2_srcA | r_fwd2_mem_srcA) ? r_fwd2_srcA_data : w_srcA2;
+	t_srcB2 = (r_fwd2_int_srcB | r_fwd2_int2_srcB | r_fwd2_mem_srcB) ? r_fwd2_srcB_data : w_srcB2;
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	r_fwd2_int_srcA <= t_iwb && (t_iwb_dst != 'd0) && (t_picked_uop2.srcA == t_iwb_dst);
+	r_fwd2_int2_srcA <= w_alu2_wb && (t_picked_uop2.srcA == w_alu2_dst);
+	r_fwd2_mem_srcA <= w_mem_rsp_int_valid && (t_picked_uop2.srcA == mem_rsp_dst_ptr);
+	r_fwd2_int_srcB <= t_iwb && (t_iwb_dst != 'd0) && (t_picked_uop2.srcB == t_iwb_dst);
+	r_fwd2_int2_srcB <= w_alu2_wb && (t_picked_uop2.srcB == w_alu2_dst);
+	r_fwd2_mem_srcB <= w_mem_rsp_int_valid && (t_picked_uop2.srcB == mem_rsp_dst_ptr);
+	if(t_iwb && (t_iwb_dst != 'd0) && (t_picked_uop2.srcA == t_iwb_dst))
+	  begin
+	     r_fwd2_srcA_data <= t_iwb_data;
+	  end
+	else if(w_alu2_wb && (t_picked_uop2.srcA == w_alu2_dst))
+	  begin
+	     r_fwd2_srcA_data <= w_alu2_result;
+	  end
+	else if(w_mem_rsp_int_valid && (t_picked_uop2.srcA == mem_rsp_dst_ptr))
+	  begin
+	     r_fwd2_srcA_data <= w_mem_rsp_int_data;
+	  end
+	if(t_iwb && (t_iwb_dst != 'd0) && (t_picked_uop2.srcB == t_iwb_dst))
+	  begin
+	     r_fwd2_srcB_data <= t_iwb_data;
+	  end
+	else if(w_alu2_wb && (t_picked_uop2.srcB == w_alu2_dst))
+	  begin
+	     r_fwd2_srcB_data <= w_alu2_result;
+	  end
+	else if(w_mem_rsp_int_valid && (t_picked_uop2.srcB == mem_rsp_dst_ptr))
+	  begin
+	     r_fwd2_srcB_data <= w_mem_rsp_int_data;
+	  end
+     end // always_ff@ (posedge clk)
+
+   /* execute: the main ALU's arms for the is_cheap_int uops, renamed */
+   wire [31:0] w_s_op2_2 = int_uop2.srcB_valid ? t_srcB2[31:0] : {r_int2_jmp_imm[15:0], int_uop2.imm};
+   wire [1:0]  w_xso_in2 = r_xso_prf[int_uop2.xsrc[`XSO]];
+   wire [32:0] w_s_add2 = {1'b0, t_srcA2[31:0]} + {1'b0, w_s_op2_2};
+   wire        w_s_add_v2 = (t_srcA2[31] == w_s_op2_2[31]) & (w_s_add2[31] != t_srcA2[31]);
+   wire [31:0] w_p_subf2 = (~t_srcA2[31:0]) + w_s_op2_2 + 32'd1;
+   wire [31:0] w_s_logic2 = (int_uop2.op == S_AND) ? (t_srcA2[31:0] & w_s_op2_2) :
+			    (int_uop2.op == S_ANDN) ? (t_srcA2[31:0] & ~w_s_op2_2) :
+			    (int_uop2.op == S_OR) ? (t_srcA2[31:0] | w_s_op2_2) :
+			    (int_uop2.op == S_ORN) ? (t_srcA2[31:0] | ~w_s_op2_2) :
+			    (int_uop2.op == S_XOR) ? (t_srcA2[31:0] ^ w_s_op2_2) :
+			    (t_srcA2[31:0] ^ ~w_s_op2_2);
+   wire [5:0]  w_p_sh2 = w_s_op2_2[5:0];
+   wire [4:0]  w_p_rot_n2 = (int_uop2.op == P_RLWINM && int_uop2.srcB_valid) ? w_s_op2_2[4:0] : int_uop2.imm[14:10];
+   wire [4:0]  w_p_mb2 = int_uop2.imm[9:5];
+   wire [4:0]  w_p_me2 = int_uop2.imm[4:0];
+   wire [63:0] w_p_rot2_2 = {t_srcA2[31:0], t_srcA2[31:0]} << w_p_rot_n2;
+   wire [31:0] w_p_rot_2 = w_p_rot2_2[63:32];
+   wire [31:0] w_p_mask_a2 = 32'hffffffff >> w_p_mb2;
+   wire [31:0] w_p_mask_b2 = 32'hffffffff << (5'd31 - w_p_me2);
+   wire [31:0] w_p_mask2 = (w_p_mb2 <= w_p_me2) ? (w_p_mask_a2 & w_p_mask_b2) : (w_p_mask_a2 | w_p_mask_b2);
+   wire        w_p_slt2 = $signed(t_srcA2[31:0]) < $signed(w_s_op2_2);
+   wire        w_p_sgt2 = $signed(t_srcA2[31:0]) > $signed(w_s_op2_2);
+   wire        w_p_ult2 = t_srcA2[31:0] < w_s_op2_2;
+   wire        w_p_ugt2 = t_srcA2[31:0] > w_s_op2_2;
+   wire        w_p_eq2 = (t_srcA2[31:0] == w_s_op2_2);
+   logic [5:0] t_p_clz2;
+   always_comb
+     begin
+	t_p_clz2 = 6'd32;
+	for(integer k = 0; k < 32; k = k + 1)
+	  begin
+	     if(t_srcA2[k])
+	       begin
+		  t_p_clz2 = 6'(31 - k);
+	       end
+	  end
+     end // always_comb
+
+   logic [3:0] t_icc_out2;
+   always_comb
+     begin
+	t_result2 = 'd0;
+	t_icc_out2 = 4'd0;
+	t_wr_int_prf2 = 1'b0;
+	t_alu_valid2 = 1'b0;
+	case(int_uop2.op)
+	  S_ADD:
+	    begin
+	       t_result2 = `M_WIDTH'(w_s_add2[31:0]);
+	       t_icc_out2 = {w_s_add2[31], (w_s_add2[31:0] == 32'd0), w_s_add_v2, w_s_add2[32]};
+	       t_wr_int_prf2 = int_uop2.dst_valid;
+	       t_alu_valid2 = 1'b1;
+	    end
+	  S_AND, S_ANDN, S_OR, S_ORN, S_XOR, S_XNOR:
+	    begin
+	       t_result2 = `M_WIDTH'(w_s_logic2);
+	       t_icc_out2 = {w_s_logic2[31], (w_s_logic2 == 32'd0), 2'b00};
+	       t_wr_int_prf2 = int_uop2.dst_valid;
+	       t_alu_valid2 = 1'b1;
+	    end
+	  P_SUBF:
+	    begin
+	       t_result2 = `M_WIDTH'(w_p_subf2);
+	       t_wr_int_prf2 = int_uop2.dst_valid;
+	       t_alu_valid2 = 1'b1;
+	    end
+	  P_NAND, P_NOR, P_SLW, P_SRW, P_CNTLZW, P_EXTSB, P_EXTSH, P_RLWINM, P_RLWIMI, P_REC:
+	    begin
+	       case(int_uop2.op)
+		 P_NAND: t_result2 = `M_WIDTH'(~(t_srcA2[31:0] & w_s_op2_2));
+		 P_NOR: t_result2 = `M_WIDTH'(~(t_srcA2[31:0] | w_s_op2_2));
+		 P_SLW: t_result2 = w_p_sh2[5] ? 'd0 : `M_WIDTH'(t_srcA2[31:0] << w_p_sh2[4:0]);
+		 P_SRW: t_result2 = w_p_sh2[5] ? 'd0 : `M_WIDTH'(t_srcA2[31:0] >> w_p_sh2[4:0]);
+		 P_CNTLZW: t_result2 = `M_WIDTH'(t_p_clz2);
+		 P_EXTSB: t_result2 = `M_WIDTH'({{24{t_srcA2[7]}}, t_srcA2[7:0]});
+		 P_EXTSH: t_result2 = `M_WIDTH'({{16{t_srcA2[15]}}, t_srcA2[15:0]});
+		 P_RLWINM: t_result2 = `M_WIDTH'(w_p_rot_2 & w_p_mask2);
+		 P_RLWIMI: t_result2 = `M_WIDTH'((w_p_rot_2 & w_p_mask2) | (w_s_op2_2 & ~w_p_mask2));
+		 default: t_result2 = `M_WIDTH'(t_srcA2[31:0]);   /* P_REC: CR0 below */
+	       endcase
+	       t_wr_int_prf2 = int_uop2.dst_valid;
+	       t_alu_valid2 = 1'b1;
+	    end
+	  P_CMP, P_CMPL:
+	    begin
+	       /* SO from the XSO source */
+	       t_icc_out2 = (int_uop2.op == P_CMP) ? {w_p_slt2, w_p_sgt2, w_p_eq2, w_xso_in2[1]} :
+			    {w_p_ult2, w_p_ugt2, w_p_eq2, w_xso_in2[1]};
+	       t_result2 = 'd0;
+	       t_wr_int_prf2 = int_uop2.dst_valid;   /* the flag rides the dummy register's write */
+	       t_alu_valid2 = 1'b1;
+	    end
+	  default:
+	    begin
+	    end
+	endcase // case (int_uop2.op)
+	/* a record form: CR0 of the result with the XSO source's SO (no OE here) */
+	t_icc_out2 = int_uop2.ppc[`PPC_REC] ? cr0_of(t_result2[31:0], w_xso_in2[1]) : t_icc_out2;
+     end // always_comb
+
+   always_comb
+     begin
+	w_alu2_wb = r_start_int2 && t_wr_int_prf2 && (int_uop2.dst != 'd0);
+	w_alu2_dst = int_uop2.dst;
+	w_alu2_result = t_result2;
+	w_alu2_flags = r_start_int2 && t_wr_int_prf2 && int_uop2.flags_dst_valid;
+	w_alu2_icc_dst = int_uop2.icc_dst;
+	w_alu2_icc = t_icc_out2;
+     end // always_comb
+
+   /* ROB completion port 3: completes only (no fault, no branch); data is the
+    * result, the field port 1 writes */
+   always_ff@(posedge clk)
+     begin
+	complete_valid_3 <= reset ? 1'b0 : (r_start_int2 && t_alu_valid2);
+	complete_bundle_3 <= '0;
+	complete_bundle_3.rob_ptr <= int_uop2.rob_ptr;
+	complete_bundle_3.complete <= t_alu_valid2;
+	complete_bundle_3.data <= `MEM_WIDTH'(t_result2);
+     end // always_ff@ (posedge clk)
+
+`ifdef VERILATOR
+   always_ff@(negedge clk)
+     begin
+	if(!reset && r_start_int2 && !t_alu_valid2)
+	  begin
+	     $display("[ALU2] cyc=%0d op %0d at pc %x is not a cheap op", r_cycle, int_uop2.op, int_uop2.pc);
+	     $stop;
+	  end
+     end
+`endif
+`else
+   always_comb
+     begin
+	w_alu2_wb = 1'b0;
+	w_alu2_dst = 'd0;
+	w_alu2_result = 'd0;
+	w_alu2_flags = 1'b0;
+	w_alu2_icc_dst = 'd0;
+	w_alu2_icc = 4'd0;
+	complete_valid_3 = 1'b0;
+	complete_bundle_3 = '0;
+     end // always_comb
+`endif // SECOND_EXEC_PORT
+
    always_comb
      begin
 	t_cf_we = 8'd0;
@@ -3427,12 +3864,14 @@ module exec(clk,
 				     (r_mem_sched_uops[i].srcA_valid ?
 				      (!r_prf_inflight[r_mem_sched_uops[i].srcA] |
 				       (t_iwb && (t_iwb_dst != 'd0) && (r_mem_sched_uops[i].srcA == t_iwb_dst)) |
+				       (w_alu2_wb && (r_mem_sched_uops[i].srcA == w_alu2_dst)) |
 				       (w_mem_rsp_int_valid && (r_mem_sched_uops[i].srcA == mem_rsp_dst_ptr))) : 1'b1) &&
 `ifdef ENABLE_INT_SRCC
 				     /* indexed FP load/store: the index (srcC) too */
 				     (r_mem_sched_uops[i].srcC_valid ?
 				      (!r_prf_inflight[r_mem_sched_uops[i].srcC] |
 				       (t_iwb && (t_iwb_dst != 'd0) && (r_mem_sched_uops[i].srcC == t_iwb_dst)) |
+				       (w_alu2_wb && (r_mem_sched_uops[i].srcC == w_alu2_dst)) |
 				       (w_mem_rsp_int_valid && (r_mem_sched_uops[i].srcC == mem_rsp_dst_ptr))) : 1'b1) &&
 `endif
 				     ((r_mem_sched_uops[i].fp_srcB_valid && !r_mem_sched_uops[i].is_store) ?
@@ -4130,6 +4569,8 @@ module exec(clk,
 	t_fwd_mem_mem_srcA = w_mem_rsp_int_valid && (t_picked_mem_uop.srcA == mem_rsp_dst_ptr);
 	t_fwd_int_mem_srcC = t_iwb && (t_iwb_dst != 'd0) && (t_picked_mem_uop.srcC == t_iwb_dst);
 	t_fwd_mem_mem_srcC = w_mem_rsp_int_valid && (t_picked_mem_uop.srcC == mem_rsp_dst_ptr);
+	t_fwd_int2_mem_srcA = w_alu2_wb && (t_picked_mem_uop.srcA == w_alu2_dst);
+	t_fwd_int2_mem_srcC = w_alu2_wb && (t_picked_mem_uop.srcC == w_alu2_dst);
      end
    
    always_ff@(posedge clk)
@@ -4144,6 +4585,10 @@ module exec(clk,
 	  begin
 	     r_fwd_mem_srcA_data <= w_mem_rsp_int_data;
 	  end
+	else if(t_fwd_int2_mem_srcA)
+	  begin
+	     r_fwd_mem_srcA_data <= w_alu2_result;
+	  end
 	r_fwd_int_mem_srcC <= t_fwd_int_mem_srcC;
 	r_fwd_mem_mem_srcC <= t_fwd_mem_mem_srcC;
 	if(t_fwd_int_mem_srcC)
@@ -4153,6 +4598,10 @@ module exec(clk,
 	else if(t_fwd_mem_mem_srcC)
 	  begin
 	     r_fwd_mem_srcC_data <= w_mem_rsp_int_data;
+	  end
+	else if(t_fwd_int2_mem_srcC)
+	  begin
+	     r_fwd_mem_srcC_data <= w_alu2_result;
 	  end
 	
 	r_fwd_int_srcA <= t_iwb && (t_iwb_dst != 'd0) && (t_picked_uop.srcA == t_iwb_dst);
@@ -4179,6 +4628,20 @@ module exec(clk,
 	  begin
 	     r_fwd_srcB_data <= w_mem_rsp_int_data;
 	  end
+	/* the cheap ALU as producer: a physreg has one producer, so this never races
+	 * the main-ALU / load captures above for the same operand */
+	r_fwd_int2_mem_srcA <= t_fwd_int2_mem_srcA;
+	r_fwd_int2_mem_srcC <= t_fwd_int2_mem_srcC;
+	r_fwd_int2_srcA <= w_alu2_wb && (t_picked_uop.srcA == w_alu2_dst);
+	r_fwd_int2_srcB <= w_alu2_wb && (t_picked_uop.srcB == w_alu2_dst);
+	if(w_alu2_wb && (t_picked_uop.srcA == w_alu2_dst))
+	  begin
+	     r_fwd_srcA_data <= w_alu2_result;
+	  end
+	if(w_alu2_wb && (t_picked_uop.srcB == w_alu2_dst))
+	  begin
+	     r_fwd_srcB_data <= w_alu2_result;
+	  end
      end
 
 
@@ -4194,6 +4657,10 @@ module exec(clk,
 	     if(t_iwb && (t_iwb_dst != 'd0))
 	       begin
 		  r_prf_zero[t_iwb_dst] <= (t_iwb_data == 'd0);
+	       end
+	     if(w_alu2_wb)
+	       begin
+		  r_prf_zero[w_alu2_dst] <= (w_alu2_result == 'd0);
 	       end
 	     if(mem_rsp_dst_valid & ~mem_rsp_fp_dst & (mem_rsp_dst_ptr != 'd0))
 	       begin
@@ -4230,6 +4697,14 @@ module exec(clk,
 `ifdef VERILATOR
 		  /* somerset: the co-sim checker's mirror of the flag registers */
 		  flag_prf_wr(32'(t_iwb_icc_dst), 32'(t_iwb_icc));
+`endif
+	       end
+	     /* the cheap ALU's CR field (a compare, a record form's CR0) */
+	     if(w_alu2_flags)
+	       begin
+		  r_icc_prf[w_alu2_icc_dst] <= w_alu2_icc;
+`ifdef VERILATOR
+		  flag_prf_wr(32'(w_alu2_icc_dst), 32'(w_alu2_icc));
 `endif
 	       end
 	     /* fcmp's CR field */
@@ -4346,6 +4821,10 @@ module exec(clk,
 	  begin
 	     n_icc_inflight[t_iwb_icc_dst] = 1'b0;
 	  end
+	if(w_alu2_flags)
+	  begin
+	     n_icc_inflight[w_alu2_icc_dst] = 1'b0;
+	  end
 	if(w_fcc_wb)
 	  begin
 	     n_icc_inflight[r_cvt_icc_dst] = 1'b0;
@@ -4363,6 +4842,41 @@ module exec(clk,
 	  end
      end
 
+`ifdef SECOND_EXEC_PORT
+   rf8r3w #(.WIDTH(`M_WIDTH), .LG_DEPTH(`LG_PRF_ENTRIES))
+   intprf (.clk(clk),
+	   .reset(reset),
+	   .rdptr0(t_picked_uop.srcA),
+	   .rdptr1(t_picked_uop.srcB),
+	   .rdptr2(t_picked_mem_uop.srcA),
+	   .rdptr3(t_sd_src),
+`ifdef ENABLE_INT_SRCC
+	   .rdptr4(t_picked_mem_uop.srcC),
+`else
+	   .rdptr4('d0),
+`endif
+	   .rdptr5(r_brc_valid ? r_brc.srcA : br_uq.srcA),
+	   .rdptr6(t_picked_uop2.srcA),
+	   .rdptr7(t_picked_uop2.srcB),
+	   .wrptr0(t_iwb_dst),
+	   .wrptr1(mem_rsp_dst_ptr),
+	   .wrptr2(int_uop2.dst),
+	   .wen0(t_iwb),
+	   .wen1(mem_rsp_dst_valid & ~mem_rsp_fp_dst),
+	   .wen2(r_start_int2 & t_wr_int_prf2),
+	   .wr0(t_iwb_data),
+	   .wr1(w_mem_rsp_int_data),
+	   .wr2(t_result2),
+	   .rd0(w_srcA),
+	   .rd1(w_srcB),
+	   .rd2(w_mem_srcA),
+	   .rd3(w_mem_srcB),
+	   .rd4(w_mem_srcC),
+	   .rd5(w_brc_rd),
+	   .rd6(w_srcA2),
+	   .rd7(w_srcB2)
+	   );
+`else
    rf4r2w #(.WIDTH(`M_WIDTH), .LG_DEPTH(`LG_PRF_ENTRIES))
    intprf (.clk(clk),
 	   .reset(reset),
@@ -4389,6 +4903,7 @@ module exec(clk,
 	   .rd4(w_mem_srcC),
 	   .rd5(w_brc_rd)
 	   );
+`endif
 
    
 
@@ -4540,6 +5055,7 @@ module exec(clk,
 	 * forward, so it -- not the shadow -- is the correct expectation. */
 	t_vchk_expect = (w_vchk_wr1 & (mem_rsp_dst_ptr == int_uop.srcA)) ? w_mem_rsp_int_data :
 			(w_vchk_wr0 & (t_iwb_dst     == int_uop.srcA)) ? t_iwb_data :
+			(w_alu2_wb & (w_alu2_dst == int_uop.srcA)) ? w_alu2_result :
 			r_vchk_shadow[int_uop.srcA];
      end
 
@@ -4560,6 +5076,11 @@ module exec(clk,
 	       begin
 		  r_vchk_shadow[mem_rsp_dst_ptr] <= w_mem_rsp_int_data;
 		  r_vchk_valid[mem_rsp_dst_ptr]  <= 1'b1;
+	       end
+	     if(w_alu2_wb)
+	       begin
+		  r_vchk_shadow[w_alu2_dst] <= w_alu2_result;
+		  r_vchk_valid[w_alu2_dst]  <= 1'b1;
 	       end
 
 	     if(w_vchk_read & (t_srcA != t_vchk_expect))

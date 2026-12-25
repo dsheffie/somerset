@@ -115,6 +115,28 @@
 `endif
 //`define ENABLE_UQ_DUAL_POP 1
 
+/* SECOND_EXEC_PORT: a second integer port (r9999 6ae156b, rv64core's) -- a cheap
+ * ALU with its own 8-entry scheduler (LG_INT_SCHED2_ENTRIES), RF read ports 6/7,
+ * RF write port 2 (rf8r3w: the ALU bank takes two writers, so it is flops) and
+ * ROB completion port 3.  Cheap (is_cheap_int in uop.vh): single cycle, at most
+ * two GPR sources, writes a GPR and/or a CR field, reads at most XER[SO] --
+ * add/addi/subf, the logicals, slw/srw, rlw*, cntlzw, exts*, LR/CTR moves,
+ * compares and the record forms.  CA/OV, mul/div, CR-reading ops, branches,
+ * SPR/MSR moves and serializing ops stay on port 1.  The uop queue pops up to
+ * two per cycle, at most one into each scheduler.  Off by default. */
+//`define SECOND_EXEC_PORT 1
+`ifndef LG_INT_SCHED2_ENTRIES
+ `define LG_INT_SCHED2_ENTRIES 3
+`endif
+`ifdef SECOND_EXEC_PORT
+ `ifdef ENABLE_SCHED_BYPASS
+  `SECOND_EXEC_PORT_EXCLUDES_ENABLE_SCHED_BYPASS /* undefined: stops the build */
+ `endif
+ `ifdef ENABLE_UQ_DUAL_POP
+  `SECOND_EXEC_PORT_EXCLUDES_ENABLE_UQ_DUAL_POP /* undefined: stops the build */
+ `endif
+`endif
+
 /* Register the L1D -> core response instead of driving it combinationally.
  *
  * rv64core does this unconditionally (l1d.sv: BOTH arms of its `ifdef FOUR_CYCLE_L1D

@@ -501,6 +501,29 @@ typedef struct packed {
 `endif
 } uop_t;
 
+/* SECOND_EXEC_PORT: the uops the cheap ALU executes -- single cycle, srcA/srcB
+ * only, a GPR result and/or a CR field (the record forms' CR0, a compare's field),
+ * XER[SO] the only other input.  No CA or OV (xdst, XCA, OE), no CR source, no
+ * srcC, no store-with-update int half (ea_upd, ea_complete), nothing serializing
+ * or ROB-head ordered.  Must match the ALU2 case in exec.sv arm for arm. */
+function logic is_cheap_int(uop_t u);
+   logic     x;
+   case(u.op)
+     S_ADD, S_AND, S_ANDN, S_OR, S_ORN, S_XOR, S_XNOR:
+       x = 1'b1;
+     P_SUBF, P_NAND, P_NOR, P_SLW, P_SRW, P_CNTLZW, P_EXTSB, P_EXTSH:
+       x = 1'b1;
+     P_RLWINM, P_RLWIMI, P_REC, P_CMP, P_CMPL:
+       x = 1'b1;
+     default:
+       x = 1'b0;
+   endcase
+   return x && u.is_int && !u.is_mem && !u.is_br && !u.ea_upd &&
+     !u.serializing_op && !u.must_restart && !u.oldest_first &&
+     !u.flags_src_valid && !u.srcC_valid && !u.xsrc_valid[`XCA] &&
+     (u.xdst_valid == 2'b00) && !u.ppc[`PPC_OE] && !u.ppc[`PPC_RC];
+endfunction // is_cheap_int
+
 
 
 `endif
