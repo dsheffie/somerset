@@ -2513,8 +2513,14 @@ module core(clk,
 	     t_can_retire_rob_head = w_step_ok & !w_rt_stall;
 	  end
 
-	n_pending_fault = t_complete_valid_1 ? r_pending_fault | t_complete_bundle_1.faulted : n_pending_fault;
-	n_pending_fault = t_complete_valid_2 ? n_pending_fault | t_complete_bundle_2.faulted : n_pending_fault;
+	if(t_complete_valid_1)
+	  begin
+	     n_pending_fault = r_pending_fault | t_complete_bundle_1.faulted;
+	  end
+	if(t_complete_valid_2)
+	  begin
+	     n_pending_fault = n_pending_fault | t_complete_bundle_2.faulted;
+	  end
 
 	t_arch_fault = t_rob_head.faulted & 
 		       (t_rob_head.is_ii |
@@ -3160,11 +3166,19 @@ module core(clk,
 	t_alloc_uop2.clear_id = r_clear_cnt;
 `endif
 	
-	t_alloc_uop.srcA = w_uop.srcA_valid ? w_rat_rd0 : t_alloc_uop.srcA;
-	t_alloc_uop.srcB = w_uop.srcB_valid ? w_rat_rd1 : t_alloc_uop.srcB;
+	if(w_uop.srcA_valid)
+	  begin
+	     t_alloc_uop.srcA = w_rat_rd0;
+	  end
+	if(w_uop.srcB_valid)
+	  begin
+	     t_alloc_uop.srcB = w_rat_rd1;
+	  end
 	/* FP sources: looked up in the FP RAT (mutually exclusive with the int valids above) */
-	t_alloc_uop.srcA = w_uop.fp_srcA_valid ? r_fp_alloc_rat[w_uop.srcA[4:0]] : t_alloc_uop.srcA;
-	t_alloc_uop.srcB = w_uop.fp_srcB_valid ? r_fp_alloc_rat[w_uop.srcB[4:0]] : t_alloc_uop.srcB;
+	if(w_uop.fp_srcA_valid)
+	  t_alloc_uop.srcA = r_fp_alloc_rat[w_uop.srcA[4:0]];
+	if(w_uop.fp_srcB_valid)
+	  t_alloc_uop.srcB = r_fp_alloc_rat[w_uop.srcB[4:0]];
 	/* an icc reader takes the youngest icc version (srcC carries nothing) */
 	if(w_uop.flags_src_valid)
 	  begin
@@ -3175,18 +3189,27 @@ module core(clk,
 	  begin
 	     t_alloc_uop.srcC = w_rat_rd2;   /* slot 2's port (allocates alone) */
 	  end
-	t_alloc_uop.srcC = w_uop.fp_srcC_valid ? r_fp_alloc_rat[w_uop.srcC[4:0]] : t_alloc_uop.srcC;
+	if(w_uop.fp_srcC_valid)
+	  t_alloc_uop.srcC = r_fp_alloc_rat[w_uop.srcC[4:0]];
 
 	//2nd uop begins here
-	t_alloc_uop2.srcA = w_uop2.srcA_valid ? ((w_uop.dst_valid && (w_uop.dst != 'd0) && (w_uop2.srcA == w_uop.dst)) ?
-				 n_prf_entry : w_rat_rd2) : t_alloc_uop2.srcA;
-	t_alloc_uop2.srcB = w_uop2.srcB_valid ? ((w_uop.dst_valid && (w_uop.dst != 'd0) && (w_uop2.srcB == w_uop.dst)) ?
-				 n_prf_entry : w_rat_rd3) : t_alloc_uop2.srcB;
+	if(w_uop2.srcA_valid)
+	  begin
+	     t_alloc_uop2.srcA = (w_uop.dst_valid && (w_uop.dst != 'd0) && (w_uop2.srcA == w_uop.dst)) ?
+				 n_prf_entry : w_rat_rd2;
+	  end
+	if(w_uop2.srcB_valid )
+	  begin
+	     t_alloc_uop2.srcB = (w_uop.dst_valid && (w_uop.dst != 'd0) && (w_uop2.srcB == w_uop.dst)) ?
+				 n_prf_entry : w_rat_rd3;
+	  end
 	/* FP sources for slot 1, with bypass from a slot-0 FP dst */
-	t_alloc_uop2.srcA = w_uop2.fp_srcA_valid ? ((w_uop.fp_dst_valid && (w_uop2.srcA[4:0] == w_uop.dst[4:0])) ?
-			      n_fp_prf_entry : r_fp_alloc_rat[w_uop2.srcA[4:0]]) : t_alloc_uop2.srcA;
-	t_alloc_uop2.srcB = w_uop2.fp_srcB_valid ? ((w_uop.fp_dst_valid && (w_uop2.srcB[4:0] == w_uop.dst[4:0])) ?
-			      n_fp_prf_entry : r_fp_alloc_rat[w_uop2.srcB[4:0]]) : t_alloc_uop2.srcB;
+	if(w_uop2.fp_srcA_valid)
+	  t_alloc_uop2.srcA = (w_uop.fp_dst_valid && (w_uop2.srcA[4:0] == w_uop.dst[4:0])) ?
+			      n_fp_prf_entry : r_fp_alloc_rat[w_uop2.srcA[4:0]];
+	if(w_uop2.fp_srcB_valid)
+	  t_alloc_uop2.srcB = (w_uop.fp_dst_valid && (w_uop2.srcB[4:0] == w_uop.dst[4:0])) ?
+			      n_fp_prf_entry : r_fp_alloc_rat[w_uop2.srcB[4:0]];
 	/* slot 2 never renames srcC from the GPRs: such a uop allocates alone,
 	 * from slot 1 */
 	if(w_uop2.flags_src_valid)
@@ -3196,8 +3219,9 @@ module core(clk,
 	     t_alloc_uop2.srcC_valid = 1'b0;
 	  end
 
-	t_alloc_uop2.srcC = w_uop2.fp_srcC_valid ? ((w_uop.fp_dst_valid && (w_uop2.srcC[4:0] == w_uop.dst[4:0])) ?
-			      n_fp_prf_entry : r_fp_alloc_rat[w_uop2.srcC[4:0]]) : t_alloc_uop2.srcC;
+	if(w_uop2.fp_srcC_valid)
+	  t_alloc_uop2.srcC = (w_uop.fp_dst_valid && (w_uop2.srcC[4:0] == w_uop.dst[4:0])) ?
+			      n_fp_prf_entry : r_fp_alloc_rat[w_uop2.srcC[4:0]];
 	
 
 	if(t_alloc)
@@ -3265,7 +3289,10 @@ module core(clk,
 	     t_alloc_uop2.rob_ptr = r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0];
 	  end
 	/* w_rat_op1 is the same select as the displaced-mapping read */
-	n_alloc_rat[w_rat_op1] = t_rat_wr1 ? n_prf_entry2 : n_alloc_rat[w_rat_op1];
+	if(t_rat_wr1)
+	  begin
+	     n_alloc_rat[w_rat_op1] = n_prf_entry2;
+	  end
 	
      end // always_comb
 
@@ -3379,8 +3406,14 @@ module core(clk,
 	     n_branch_fault = t_rob_head.faulted;
 	     n_branch_bpu_idx = t_next_head_br ? t_rob_next_head.bpu_idx : t_rob_head.bpu_idx;
 	  end // if (t_retire)
-	n_retire_rat[t_rrat_idx0] = t_rrat_wr0 ? t_rrat_val0 : n_retire_rat[t_rrat_idx0];
-	n_retire_rat[t_rrat_idx1] = t_rrat_wr1 ? t_rrat_val1 : n_retire_rat[t_rrat_idx1];
+	if(t_rrat_wr0)
+	  begin
+	     n_retire_rat[t_rrat_idx0] = t_rrat_val0;
+	  end
+	if(t_rrat_wr1)
+	  begin
+	     n_retire_rat[t_rrat_idx1] = t_rrat_val1;
+	  end
 	
      end // always_comb
    
@@ -3622,21 +3655,30 @@ module core(clk,
 	n_resv = r_resv;
 	n_resv_line = r_resv_line;
 	t_resv_snp = r_resv & snp_done & (snp_line == r_resv_line);
-	n_resv = t_resv_snp ? 1'b0 : n_resv;
+	if(t_resv_snp)
+	  begin
+	     n_resv = 1'b0;
+	  end
 	if(t_retire & t_rob_head.resv[0])
 	  begin
 	     t_resv_snp = r_hd_snp | t_snp_hit[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
 	     n_resv = !t_resv_snp;
 	     n_resv_line = r_ld_line[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
 	  end
-	n_resv = (t_retire & t_rob_head.resv[1]) ? 1'b0 : n_resv;
+	if(t_retire & t_rob_head.resv[1])
+	  begin
+	     n_resv = 1'b0;
+	  end
 	if(t_retire_two & t_rob_next_head.resv[0])
 	  begin
 	     t_resv_snp = t_snp_hit[t_rp_h1];   /* an earlier snoop stops it retiring (r_rp_next) */
 	     n_resv = !t_resv_snp;
 	     n_resv_line = r_ld_line[t_rp_h1];
 	  end
-	n_resv = (t_retire_two & t_rob_next_head.resv[1]) ? 1'b0 : n_resv;
+	if(t_retire_two & t_rob_next_head.resv[1])
+	  begin
+	     n_resv = 1'b0;
+	  end
      end // always_comb
 
    always_ff@(posedge clk)
@@ -4013,9 +4055,18 @@ module core(clk,
    always_comb
      begin
 	t_clr_mask = uq_wait|mq_wait|fp_uq_wait|br_uq_wait;
-	t_clr_mask[t_complete_bundle_1.rob_ptr] = t_complete_valid_1 ? 1'b1 : t_clr_mask[t_complete_bundle_1.rob_ptr];
-	t_clr_mask[t_complete_bundle_2.rob_ptr] = t_complete_valid_2 ? 1'b1 : t_clr_mask[t_complete_bundle_2.rob_ptr];
-	t_clr_mask[core_mem_rsp.rob_ptr] = core_mem_rsp_valid ? 1'b1 : t_clr_mask[core_mem_rsp.rob_ptr];
+	if(t_complete_valid_1)
+	  begin
+	     t_clr_mask[t_complete_bundle_1.rob_ptr] = 1'b1;
+	  end
+	if(t_complete_valid_2)
+	  begin
+	     t_clr_mask[t_complete_bundle_2.rob_ptr] = 1'b1;
+	  end
+	if(core_mem_rsp_valid)
+	  begin
+	     t_clr_mask[core_mem_rsp.rob_ptr] = 1'b1;
+	  end
      end
     
    always_ff@(posedge clk)
@@ -4350,8 +4401,11 @@ module core(clk,
 	/* uop0 does not retire before uop1 is even in the ROB (in order, it is the
 	 * next entry, so this waits only on allocation; an lmw step waits for its
 	 * next step the same way) */
-	t_rob_head_complete = (t_rob_head.crack0 && ((t_rob_head.opcode == S_ADD) | is_load(t_rob_head.opcode)) &&
-	   (r_rob_next_head_ptr == r_rob_tail_ptr)) ? 1'b0 : t_rob_head_complete;
+	if(t_rob_head.crack0 && ((t_rob_head.opcode == S_ADD) | is_load(t_rob_head.opcode)) &&
+	   (r_rob_next_head_ptr == r_rob_tail_ptr))
+	  begin
+	     t_rob_head_complete = 1'b0;
+	  end
 	if(t_upd_pair)
 	  begin
 	     t_rob_head_complete = t_rob_head_complete & t_rob_next_head_complete;
@@ -4582,8 +4636,14 @@ module core(clk,
      begin
 	n_icc_prf_free = r_icc_prf_free;
 	n_retire_icc_prf_free = r_retire_icc_prf_free;
-	n_icc_prf_free[w_icc_entry] = (t_alloc & w_uop.flags_dst_valid) ? 1'b0 : n_icc_prf_free[w_icc_entry];
-	n_icc_prf_free[w_icc_entry2] = (t_alloc_two & w_uop2.flags_dst_valid) ? 1'b0 : n_icc_prf_free[w_icc_entry2];
+	if(t_alloc & w_uop.flags_dst_valid)
+	  begin
+	     n_icc_prf_free[w_icc_entry] = 1'b0;
+	  end
+	if(t_alloc_two & w_uop2.flags_dst_valid)
+	  begin
+	     n_icc_prf_free[w_icc_entry2] = 1'b0;
+	  end
 	if(t_retire & t_rob_head.valid_flags_dst)
 	  begin
 	     n_icc_prf_free[t_rob_head.old_icc_pdst] = 1'b1;
@@ -4833,7 +4893,10 @@ module core(clk,
 	     n_tb = r_tb + 64'(t_tb_tick);
 	     n_dec = r_dec - 32'(t_tb_tick);
 	  end
-	n_dec_pending = (!r_dec[31] && n_dec[31]) ? 1'b1 : n_dec_pending;
+	if(!r_dec[31] && n_dec[31])
+	  begin
+	     n_dec_pending = 1'b1;
+	  end
 	/* mtdec, mttbl, mttbu: after the instruction's own tick */
 	if(t_retire && (t_rob_head.opcode == P_MTOEA))
 	  begin
@@ -4904,7 +4967,10 @@ module core(clk,
 		  endcase
 	       end
 	  end
-	n_msr = (t_ser_done && (t_rob_head.opcode == P_RFI)) ? (r_msr & ~MSR_SRR1_MASK) | (r_srr1 & MSR_SRR1_MASK) : n_msr;
+	if(t_ser_done && (t_rob_head.opcode == P_RFI))
+	  begin
+	     n_msr = (r_msr & ~MSR_SRR1_MASK) | (r_srr1 & MSR_SRR1_MASK);
+	  end
 	if(t_take_exc)
 	  begin
 	     n_srr0 = w_exc_srr0;
@@ -5322,7 +5388,10 @@ module core(clk,
 				  (t_dec_uop.srcB + {{(`LG_PRF_ENTRIES-5){1'b0}}, r_seq_k[4:0]});
 	     t_dq_push_uop.imm = t_dec_uop.imm + {9'd0, r_seq_k[4:0], 2'b00};
 	  end
-	t_dq_push_uop.crack0 = w_dec0_multi ? !w_seq_last : t_dq_push_uop.crack0;
+	if(w_dec0_multi)
+	  begin
+	     t_dq_push_uop.crack0 = !w_seq_last;
+	  end
 	if(t_clr_dq)
 	  begin
 	     n_dq_tail_ptr = 'd0;

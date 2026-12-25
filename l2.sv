@@ -685,8 +685,10 @@ module l2(clk,
 		  t_vfound = 1'b1;
 	       end
 	  end
-	/* unreachable: NRU always leaves a bit clear */
-	t_vict[0] = !t_vfound ? 1'b1 : t_vict[0];
+	if(!t_vfound)
+	  begin
+	     t_vict[0] = 1'b1;   /* unreachable: NRU always leaves a bit clear */
+	  end
 
 	t_pick = (t_hitv != '0) ? t_hitv : t_vict;
 	if(L2_WAYS == 1)
@@ -745,7 +747,10 @@ module l2(clk,
 		r_psel[9] ? t_bip :
 		2'd2;
 	t_repl_hit = w_repl | REPL_W2'(t_sel);
-	t_repl_hit = (t_repl_hit[L2_WAYS-1:0] == '1) ? REPL_W2'(t_sel) : t_repl_hit;
+	if(t_repl_hit[L2_WAYS-1:0] == '1)
+	  begin
+	     t_repl_hit = REPL_W2'(t_sel);
+	  end
 	t_repl_fill = t_repl_hit;
 	if(RRIP)
 	  begin
@@ -2650,10 +2655,16 @@ module l2(clk,
 	    end
 	endcase
 	/* a parked fill holds the DRAM request until its response */
-	/* r_fp_done is stale (the previous fill's) until r_fp: only count it while parked */
-	n_mem_req = (HUM && (r_fp || t_fp_save || t_p_park)) ? !(r_fp && (r_fp_done || mem_rsp_valid)) : n_mem_req;
-	/* the S0 accept counted it as a hit */
-	n_cache_hits = t_p_park ? n_cache_hits - 64'd1 : n_cache_hits;
+	if(HUM && (r_fp || t_fp_save || t_p_park))
+	  begin
+	     /* r_fp_done is stale (the previous fill's) until r_fp: only count it while parked */
+	     n_mem_req = !(r_fp && (r_fp_done || mem_rsp_valid));
+	  end
+	if(t_p_park)
+	  begin
+	     /* the S0 accept counted it as a hit */
+	     n_cache_hits = n_cache_hits - 64'd1;
+	  end
 	if(t_wr_valid && !t_wr_pres)
 	  begin
 	     t_wr_pres = 1'b1;

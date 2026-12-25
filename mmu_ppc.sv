@@ -208,7 +208,10 @@ module mmu_ppc(clk,
 	n_k = r_k;
 	n_rsp = r_rsp;
 	n_redo = (r_redo | tlb_flush) & (r_state != IDLE);
-	n_mem_req = mem_req_ack ? 1'b0 : n_mem_req;
+	if(mem_req_ack)
+	  begin
+	     n_mem_req = 1'b0;
+	  end
 	case(r_state)
 	  IDLE:
 	    begin

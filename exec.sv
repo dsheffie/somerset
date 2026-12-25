@@ -987,7 +987,10 @@ module exec(clk,
 	  end
 	n_wb_bitvec[`DIV32_LAT] = t_start_div & r_start_int;
 	
-	n_wb_bitvec[`MUL_LAT] = (t_start_mul&r_start_int) ? 1'b1 : n_wb_bitvec[`MUL_LAT];
+	if(t_start_mul&r_start_int)
+	  begin
+	     n_wb_bitvec[`MUL_LAT] = 1'b1;
+	  end
      end // always_comb
 
    
@@ -1916,8 +1919,14 @@ module exec(clk,
 	n_fp_prf_inflight = r_fp_prf_inflight;
 
 
-	n_prf_inflight[uq_uop.dst] = (uq_push && uq_uop.dst_valid) ? 1'b1 : n_prf_inflight[uq_uop.dst];
-	n_prf_inflight[uq_uop_two.dst] = (uq_push_two && uq_uop_two.dst_valid) ? 1'b1 : n_prf_inflight[uq_uop_two.dst];
+	if(uq_push && uq_uop.dst_valid)
+	  begin
+	     n_prf_inflight[uq_uop.dst] = 1'b1;
+	  end
+	if(uq_push_two && uq_uop_two.dst_valid)
+	  begin
+	     n_prf_inflight[uq_uop_two.dst] = 1'b1;
+	  end
 	/* FP dst allocation marks the FP physical reg inflight */
 	if(uq_push && uq_uop.fp_dst_valid)
 	  n_fp_prf_inflight[uq_uop.dst[`LG_FP_PRF_ENTRIES-1:0]] = 1'b1;
@@ -1941,7 +1950,10 @@ module exec(clk,
 	/* single-cycle convert result clears its FP-dst inflight bit */
 	if(r_cvt_valid & r_cvt_fpd)
 	  n_fp_prf_inflight[r_cvt_dst[`LG_FP_PRF_ENTRIES-1:0]] = 1'b0;
-	n_prf_inflight[t_iwb_dst] = t_iwb ? 1'b0 : n_prf_inflight[t_iwb_dst];
+	if(t_iwb)
+	  begin
+	     n_prf_inflight[t_iwb_dst] = 1'b0;
+	  end
      end // always_comb
 
    // =================================================================
@@ -2283,7 +2295,10 @@ module exec(clk,
 	     n_fp_st_bitvec[i] = r_fp_st_bitvec[i+1];
 	  end
 	n_fp_st_bitvec[FP_ST_BITS-1] = 1'b0;
-	n_fp_st_bitvec[`FPU_LAT] = (t_pop_fp_uq && w_head_is_madd) ? 1'b1 : n_fp_st_bitvec[`FPU_LAT];
+	if(t_pop_fp_uq && w_head_is_madd)
+	  begin
+	     n_fp_st_bitvec[`FPU_LAT] = 1'b1;
+	  end
      end
    always_ff@(posedge clk)
      begin
@@ -3192,11 +3207,17 @@ module exec(clk,
 	    end
 	endcase // case (int_uop.op)
 	/* somerset OE=1 forms in the ALU: OV, and SO |= OV */
-	t_xso_out = (int_uop.ppc[`PPC_OE] && !int_uop.serializing_op) ? {w_xso_in[1] | w_oe_ov, w_oe_ov} : t_xso_out;
+	if(int_uop.ppc[`PPC_OE] && !int_uop.serializing_op)
+	  begin
+	     t_xso_out = {w_xso_in[1] | w_oe_ov, w_oe_ov};
+	  end
 	/* somerset record form: the flag result is CR0 of the int result, with
 	 * the op's new SO (OE=1) or the XSO source's */
-	t_icc_out = int_uop.ppc[`PPC_REC] ? (cr0_of(t_result[31:0], (int_uop.ppc[`PPC_OE] && !int_uop.serializing_op) ?
-				t_xso_out[1] : w_xso_in[1])) : t_icc_out;
+	if(int_uop.ppc[`PPC_REC])
+	  begin
+	     t_icc_out = cr0_of(t_result[31:0], (int_uop.ppc[`PPC_OE] && !int_uop.serializing_op) ?
+				t_xso_out[1] : w_xso_in[1]);
+	  end
 	
      end // always_comb
 
@@ -3470,7 +3491,10 @@ module exec(clk,
      begin
 	logic [`LG_MQ_ENTRIES:0] t_cnt, t_p;
 	mem_color_pending = 2'd0;
-	mem_color_pending[r_mem_uq_color] = (r_mem_ready && !r_mem_uq_commit) ? 1'b1 : mem_color_pending[r_mem_uq_color];
+	if(r_mem_ready && !r_mem_uq_commit)
+	  begin
+	     mem_color_pending[r_mem_uq_color] = 1'b1;
+	  end
 	t_cnt = r_mq_tail_ptr - r_mq_head_ptr;
 	for(integer i = 0; i < N_MQ_ENTRIES; i = i + 1)
 	  begin
@@ -3518,9 +3542,15 @@ module exec(clk,
 	/* freed: a strict op at issue, a simple load at its data response, a plain
 	 * store when the l1d has written it */
 	t_mem_free_entry = t_mem_select_entry & t_mem_strict & ~r_mem_sched_ser & {N_MEM_SCHED_ENTRIES{t_mem_issue_addr}};
-	t_mem_free_entry[mem_rsp_lsu_idx] = (mem_rsp_valid && mem_rsp_lsu_hold && !mem_rsp_partial &&
-	   (r_mem_sched_ld[mem_rsp_lsu_idx] | r_mem_sched_ser[mem_rsp_lsu_idx])) ? 1'b1 : t_mem_free_entry[mem_rsp_lsu_idx];
-	t_mem_free_entry[mem_st_done_idx] = (mem_st_done_valid && !(r_mem_sched_sp[mem_st_done_idx] && !r_mem_sched_ph[mem_st_done_idx])) ? 1'b1 : t_mem_free_entry[mem_st_done_idx];
+	if(mem_rsp_valid && mem_rsp_lsu_hold && !mem_rsp_partial &&
+	   (r_mem_sched_ld[mem_rsp_lsu_idx] | r_mem_sched_ser[mem_rsp_lsu_idx]))
+	  begin
+	     t_mem_free_entry[mem_rsp_lsu_idx] = 1'b1;
+	  end
+	if(mem_st_done_valid && !(r_mem_sched_sp[mem_st_done_idx] && !r_mem_sched_ph[mem_st_done_idx]))
+	  begin
+	     t_mem_free_entry[mem_st_done_idx] = 1'b1;
+	  end
 	t_mem_free_entry = t_mem_free_entry & r_mem_sched_valid;
 	t_mem_sched_mask_valid = r_mem_sched_valid & (~t_mem_free_entry);
 	/* merging partial loads read memory like any load; their old register is
@@ -3590,11 +3620,23 @@ module exec(clk,
 	     n_mem_sched_issued[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
 	     n_mem_sched_ep_snap[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = r_mem_sched_ep;
 	  end
-	n_mem_sched_cmt[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_issue_cmt ? 1'b1 : n_mem_sched_cmt[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
-	n_mem_sched_sd_sel[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_sd_go ? 1'b1 : n_mem_sched_sd_sel[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
-	n_mem_sched_sd_ok[r_sd_idx] = r_sd_go ? 1'b1 : n_mem_sched_sd_ok[r_sd_idx];
+	if(t_mem_issue_cmt)
+	  begin
+	     n_mem_sched_cmt[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
+	  end
+	if(t_sd_go)
+	  begin
+	     n_mem_sched_sd_sel[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
+	  end
+	if(r_sd_go)
+	  begin
+	     n_mem_sched_sd_ok[r_sd_idx] = 1'b1;
+	  end
 	/* a crossing store's address pass */
-	n_mem_sched_sp[r_mem_uq_lsu_idx] = (r_mem_ready && !r_mem_uq_commit && w_split_st) ? 1'b1 : n_mem_sched_sp[r_mem_uq_lsu_idx];
+	if(r_mem_ready && !r_mem_uq_commit && w_split_st)
+	  begin
+	     n_mem_sched_sp[r_mem_uq_lsu_idx] = 1'b1;
+	  end
 	/* its first half written: commit again, as the second */
 	if(mem_st_done_valid && r_mem_sched_sp[mem_st_done_idx] && !r_mem_sched_ph[mem_st_done_idx])
 	  begin
@@ -3627,7 +3669,10 @@ module exec(clk,
 	     n_mem_sched_blk_st[mem_rsp_lsu_idx] = mem_blk_st & t_mem_st_live & ~t_mem_free_entry &
 						   r_mem_sched_matrix[mem_rsp_lsu_idx];
 	  end
-	n_mem_sched_blk[mem_rsp_lsu_idx] = mem_wake_valid ? BLK_NONE : n_mem_sched_blk[mem_rsp_lsu_idx];
+	if(mem_wake_valid)
+	  begin
+	     n_mem_sched_blk[mem_rsp_lsu_idx] = BLK_NONE;
+	  end
 	for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
 	  begin
 	     if(t_mem_free_entry[i])
@@ -4031,7 +4076,10 @@ module exec(clk,
 	    begin
 	    end
 	endcase // case (mem_uq.op)
-	t_mem_tail.bad_addr = w_le_fault ? 1'b1 : t_mem_tail.bad_addr;
+	if(w_le_fault)
+	  begin
+	     t_mem_tail.bad_addr = 1'b1;
+	  end
 	/* somerset: a load that crosses the 16-byte line runs as two aligned-word
 	 * halves from its LSU entry: LWL at EA, then (replayed with the first
 	 * half's bytes) LWR at EA + 3.  A crossing halfword is the top half of
@@ -4286,10 +4334,22 @@ module exec(clk,
    always_comb
      begin
 	n_icc_inflight = r_icc_inflight;
-	n_icc_inflight[uq_uop.icc_dst] = (uq_push && uq_uop.flags_dst_valid) ? 1'b1 : n_icc_inflight[uq_uop.icc_dst];
-	n_icc_inflight[uq_uop_two.icc_dst] = (uq_push_two && uq_uop_two.flags_dst_valid) ? 1'b1 : n_icc_inflight[uq_uop_two.icc_dst];
-	n_icc_inflight[t_iwb_icc_dst] = (t_iwb && t_iwb_flags) ? 1'b0 : n_icc_inflight[t_iwb_icc_dst];
-	n_icc_inflight[r_cvt_icc_dst] = w_fcc_wb ? 1'b0 : n_icc_inflight[r_cvt_icc_dst];
+	if(uq_push && uq_uop.flags_dst_valid)
+	  begin
+	     n_icc_inflight[uq_uop.icc_dst] = 1'b1;
+	  end
+	if(uq_push_two && uq_uop_two.flags_dst_valid)
+	  begin
+	     n_icc_inflight[uq_uop_two.icc_dst] = 1'b1;
+	  end
+	if(t_iwb && t_iwb_flags)
+	  begin
+	     n_icc_inflight[t_iwb_icc_dst] = 1'b0;
+	  end
+	if(w_fcc_wb)
+	  begin
+	     n_icc_inflight[r_cvt_icc_dst] = 1'b0;
+	  end
      end
    always_ff@(posedge clk)
      begin
