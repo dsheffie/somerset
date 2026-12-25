@@ -600,7 +600,16 @@ typedef struct packed {
 `define PPC_RESET_MSR (32'd1 << 6)
 `define PPC_RESET_DEC 32'hffffffff
 `define TB_CYCLES
-`define TB_DIV 8
+/* KANSAS_CLK_MHZ: the SoC clock (the F2 wrapper's MMCM, f2/setup_cl.sh).  The
+ * timebase stays 12.5 MHz, so it must be a multiple of 12.5; kansas's clock-derived
+ * device constants (ncr53c94.sv, gc_sound.sv) follow it too. */
+`ifndef KANSAS_CLK_MHZ
+`define KANSAS_CLK_MHZ 100
+`endif
+`define TB_DIV ((`KANSAS_CLK_MHZ * 2) / 25)
+`endif
+`ifndef KANSAS_CLK_MHZ
+`define KANSAS_CLK_MHZ 100
 `endif
 `ifndef PPC_RAM_TOP
 `define PPC_RAM_TOP 36'h10000000
