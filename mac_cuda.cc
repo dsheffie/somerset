@@ -622,9 +622,10 @@ void mac_cuda_t::key_event(uint8_t code, bool up) {
   }
 }
 
-/* AdbMouse::get_register_0.  The move is half the remaining distance (at
- * least one count, at most 16): the guest's acceleration then cannot make
- * it overshoot for long */
+/* AdbMouse::get_register_0.  The move is a third of the remaining distance
+ * (at least one count, at most 6).  The guest's acceleration multiplies big
+ * reports: half the distance, up to 16, overshot and made a live cursor
+ * (kansas_arm --display) twitch around the pointer */
 bool mac_cuda_t::mouse_reg0(const adb_dev_t &d) {
   int dx = 0, dy = 0;
   if(mouse_steer) {
@@ -634,11 +635,11 @@ bool mac_cuda_t::mouse_reg0(const adb_dev_t &d) {
       if(dist == 0) {
 	return 0;
       }
-      int st = dist / 2;
+      int st = dist / 3;
       if(st == 0) {
 	st = dist > 0 ? 1 : -1;
       }
-      return std::max(-16, std::min(16, st));
+      return std::max(-6, std::min(6, st));
     };
     dx = step(mouse_tx - x);
     dy = step(mouse_ty - y);

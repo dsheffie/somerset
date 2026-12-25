@@ -504,12 +504,14 @@ bool mac_board_t::fb_mode(int &width, int &height) const {
   return (ctl_width > 0) and (ctl_height > 0);
 }
 
-void mac_board_t::fb_row(int y, uint32_t *rgb, const uint8_t *vram) const {
+void mac_board_t::fb_row(int y, uint32_t *rgb, const uint8_t *vram, bool cursor) const {
   const uint8_t *v = vram ? vram : ctl_vram;
   uint32_t base = ctl_fb_base;
+  bool has_cursor = false;
   if(ctl_swatch[HAL - 1] != ctl_swatch[PIPE_DELAY - 1] + 1 or ctl_depth == 32 or
      (ctl_depth == 16 and ctl_width == 1280)) {
     base += 16;   /* the hardware cursor's 16 bytes */
+    has_cursor = true;
   }
   if(dac_dbl_buf_cr == 0) {
     base += 0x200000;   /* both banks populated */
@@ -528,6 +530,27 @@ void mac_board_t::fb_row(int y, uint32_t *rgb, const uint8_t *vram) const {
     else {
       const uint32_t a = (row + 4 * x) & (VRAM_SIZE - 4);
       rgb[x] = rd_be(&v[a], 4) & 0xffffffu;
+    }
+  }
+  /* the hardware cursor (DingusPPC AppleRamdac::draw_hw_cursor): the 16 bytes
+   * before each row are 32 pixels of 4 bits, drawn from x = the DAC's cursor
+   * position, enabled by DAC control bit 1.  A pixel's bit 3 = opaque, in cursor
+   * colour bits 2:0; else bit 0 = invert what is under it; else transparent */
+  if(cursor and has_cursor and (dac_cr & 2)) {
+    const uint32_t c = row - 16;
+    for(int i = 0; i < 32; i++) {
+      const int x = dac_cursor_xpos + i;
+      if(x >= ctl_width) {
+	break;
+      }
+      const uint8_t b = v[(c + i / 2) & (VRAM_SIZE - 1)];
+      const uint8_t pix = (i & 1) ? (b & 15) : (b >> 4);
+      if(pix & 8) {
+	rgb[x] = dac_cursor_clut[pix & 7];
+      }
+      else if(pix & 1) {
+	rgb[x] = (((rgb[x] >> 7) & 0x010101u) * 0xffu) ^ 0xffffffu;
+      }
     }
   }
 }

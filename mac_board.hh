@@ -284,7 +284,9 @@ public:
    * if none yet; then row y as 0x00RRGGBB pixels (width of them), from vram
    * (another mapping of the same 4MB; nullptr: the board's own) */
   bool fb_mode(int &width, int &height) const;
-  void fb_row(int y, uint32_t *rgb, const uint8_t *vram = nullptr) const;
+  /* cursor: draw the RaDACal hardware cursor over the row (kansas_arm's
+   * --display; fb_dump leaves it out) */
+  void fb_row(int y, uint32_t *rgb, const uint8_t *vram = nullptr, bool cursor = false) const;
   /* a CD-ROM image on the external bus, SCSI ID 3 */
   bool attach_cdrom(const std::string &path);
   bool attach_hd(const std::string &path);
@@ -319,6 +321,9 @@ public:
   }
   void host_mouse(int x, int y) {
     cuda->mouse_target(x, y);
+  }
+  bool host_mouse_at_target() {
+    return cuda->mouse_at_target();
   }
   void host_mouse_rel(bool rel) {
     cuda->mouse_rel = rel;
