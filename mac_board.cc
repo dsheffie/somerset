@@ -457,6 +457,9 @@ uint32_t mac_pci_dev_t::cfg_read(uint32_t reg) {
       default: return 0;
       }
   }
+  if(dev_cfg_read and reg >= 64) {
+    return dev_cfg_read(reg);
+  }
   switch(reg)
     {
     case 0x00: return (static_cast<uint32_t>(device) << 16) | vendor;
@@ -465,7 +468,7 @@ uint32_t mac_pci_dev_t::cfg_read(uint32_t reg) {
     case 0x0c: return (static_cast<uint32_t>(lat_timer) << 8) | cache_ln;
     case 0x10: case 0x14: case 0x18: case 0x1c: case 0x20: case 0x24:
       return bars[(reg - 0x10) >> 2];
-    case 0x3c: return irq_line;
+    case 0x3c: return (static_cast<uint32_t>(irq_pin) << 8) | irq_line;
     default: return 0;
     }
 }
@@ -479,6 +482,10 @@ void mac_pci_dev_t::cfg_write(uint32_t reg, uint32_t v) {
       case 0x58: rd_hold_off = v & 0x1fu; break;
       default: break;
       }
+    return;
+  }
+  if(dev_cfg_write and reg >= 64) {
+    dev_cfg_write(reg, v);
     return;
   }
   switch(reg)
@@ -559,6 +566,11 @@ static uint32_t pci_conv_wr(uint32_t old, uint32_t v, uint32_t size, uint32_t of
       return (b << 24) | (b >> 8);
     }
     }
+}
+
+void mac_board_t::attach_card(pci_card_t *c) {
+  card = c;
+  bandit.dev[13] = &c->pci;
 }
 
 /* a type 0 cycle: IDSEL (one bit of 11..31) picks the device */
@@ -1187,6 +1199,9 @@ int mac_board_t::acc_region(uint32_t pa) const {
   if(not ans and pa - chaos.base < 0x1000000u) {
     return ACC_CHAOS;
   }
+  if(card and card->hit(pa)) {
+    return ACC_CARD;
+  }
   return ACC_UNMAPPED;
 }
 
@@ -1228,6 +1243,9 @@ uint64_t mac_board_t::ld(uint32_t pa, uint32_t size) {
   if(not ans and pa - chaos.base < 0x1000000u) {
     return pci_host_ld(chaos, pa - chaos.base, size);
   }
+  if(card and card->hit(pa)) {
+    return card->ld(pa - (card->pci.bars[0] & ~0xfu), size);
+  }
   const uint64_t ones = (size == 8) ? ~0ull : ((1ull << (8 * size)) - 1);
   unknown("load", pa, size, ones);
   return ones;
@@ -1263,6 +1281,10 @@ void mac_board_t::st(uint32_t pa, uint32_t size, uint64_t v) {
     pci_host_st(chaos, pa - chaos.base, size, v);
     return;
   }
+  if(card and card->hit(pa)) {
+    card->st(pa - (card->pci.bars[0] & ~0xfu), size, v);
+    return;
+  }
   unknown("store", pa, size, v);
 }
 
@@ -1281,7 +1303,7 @@ void mac_board_t::report() const {
     }
     const char *name = (r == ACC_VRAM) ? "vram (BE)" : (r == ACC_VRAM_LE) ? "vram (LE)" : (r == ACC_CTL) ? "control regs" :
       (r == ACC_HH) ? "hammerhead" : (r == ACC_GC_INT) ? "gc intc" : (r == ACC_DBDMA) ? "dbdma" :
-      (r == ACC_BANDIT) ? "bandit" : (r == ACC_CHAOS) ? "chaos" : (r == ACC_UNMAPPED) ? "unmapped" :
+      (r == ACC_BANDIT) ? "bandit" : (r == ACC_CHAOS) ? "chaos" : (r == ACC_CARD) ? "pci card" : (r == ACC_UNMAPPED) ? "unmapped" :
       GC_DEV[r - ACC_GC_DEV];
     fprintf(stderr, "MAC: acc %-14s ld %12llu st %12llu\n", name,
 	    static_cast<unsigned long long>(n_acc[r][0]), static_cast<unsigned long long>(n_acc[r][1]));

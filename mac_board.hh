@@ -169,8 +169,27 @@ struct mac_pci_dev_t {
   bool bandit = false;
   uint32_t addr_mask = 0, mode_ctrl = 0, rd_hold_off = 0;
   std::function<void(int)> on_bar;
+  uint8_t irq_pin = 0;
+  /* a device's own registers, 64 and up */
+  std::function<uint32_t(uint32_t)> dev_cfg_read;
+  std::function<void(uint32_t, uint32_t)> dev_cfg_write;
   uint32_t cfg_read(uint32_t reg);
   void cfg_write(uint32_t reg, uint32_t v);
+};
+
+/* a card in one of Bandit's PCI slots: one memory window, at BAR 0, that
+ * answers once the command register enables it.  off is a byte offset into
+ * the window and v is as the CPU has it (big-endian: its most significant byte
+ * is the one at off) */
+struct pci_card_t {
+  mac_pci_dev_t pci;
+  virtual ~pci_card_t() {}
+  virtual uint64_t ld(uint32_t off, uint32_t size) = 0;
+  virtual void st(uint32_t off, uint32_t size, uint64_t v) = 0;
+  bool hit(uint32_t pa) const {
+    const uint32_t base = pci.bars[0] & ~0xfu;
+    return base and (pci.command & 2u) and pa - base < (~(pci.bars_cfg[0] & ~0xfu) + 1);
+  }
 };
 
 /* what a device holds as its DBDMA channel: the reference engine
@@ -273,6 +292,8 @@ public:
 
   explicit mac_board_t(state_t *s);
   ~mac_board_t();
+  /* a card in the first PCI slot (A1, Bandit's device 13); not owned */
+  void attach_card(pci_card_t *c);
   /* loads the ROM image into the guest's memory at 0xffc00000 */
   bool load_rom(const std::string &path);
   /* a physical access outside RAM and ROM */
@@ -512,6 +533,7 @@ private:
   bool ans = false;
   uint8_t s66_clut[256][3] = {{0}};
   mac_pci_dev_t bandit_dev, gc_dev, control_dev;
+  pci_card_t *card = nullptr;
   /* Control (mac_control.cc, DingusPPC's ControlVideo): 4MB of VRAM in both
    * banks, an AppleVision 1710 (sense 6 / 0x2b), the RaDACal DAC on IOBus 1 */
   uint8_t *ctl_vram = nullptr;
@@ -619,7 +641,7 @@ private:
    * SoC's ARM window (report()); a doubleword counts once */
   enum {
     ACC_VRAM, ACC_VRAM_LE, ACC_CTL, ACC_HH, ACC_GC_INT, ACC_DBDMA, ACC_GC_DEV,
-    ACC_BANDIT = ACC_GC_DEV + 16, ACC_CHAOS, ACC_UNMAPPED, ACC_N
+    ACC_BANDIT = ACC_GC_DEV + 16, ACC_CHAOS, ACC_CARD, ACC_UNMAPPED, ACC_N
   };
   uint64_t n_acc[ACC_N][2] = {};
   int acc_region(uint32_t pa) const;

@@ -14,6 +14,7 @@
 #include "globals.hh"
 #include "uart16550.hh"
 #include "mac_board.hh"
+#include "mac_sst1.hh"
 
 /* Standalone somerset (32-bit PowerPC) ISS driver: run a static ELF, optionally
  * under Linux ppc32 user-mode syscall emulation (--user) so the same binary
@@ -30,7 +31,7 @@ namespace globals {
 int main(int argc, char *argv[]) {
   namespace po = boost::program_options;
   std::string savepa, filename, pctrace, mac_rom, bintrace, dumpva, dumppa, watchpa, watchva, watchpc, cdr, hd, input, fbdump, nvram;
-  std::string snd_wav;
+  std::string snd_wav, sst1_dump;
   bool snd_paced = false;
   uint32_t icnt_shift = 4;
   uint64_t max_icnt = ~0ULL;
@@ -38,7 +39,8 @@ int main(int argc, char *argv[]) {
   uint64_t stop_rec = ~0ULL, n_rec = 0;
   uint64_t scsi_irq_delay_ns = 0;
   std::string scsi_log;
-  bool user = false, sys = false, trace = false, dump = false, mouse_rel = false, scsi_fsm = false;
+  bool user = false, sys = false, trace = false, dump = false, mouse_rel = false, scsi_fsm = false, sst1 = false;
+  mac_sst1_t *sst1_card = nullptr;
   std::vector<std::string> args;
   try {
     po::options_description desc("Options");
@@ -71,6 +73,8 @@ int main(int argc, char *argv[]) {
       ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
       ("snd-wav", po::value<std::string>(&snd_wav), "--mac: write the sound output as a .wav")
       ("snd-paced", po::bool_switch(&snd_paced), "--mac: take the sound output at its sample rate (rate / 100 frames each 10ms), as the RTL sink, not the whole queue")
+      ("sst1", po::bool_switch(&sst1), "--mac: a 3dfx Voodoo Graphics (SST-1) card in PCI slot A1")
+      ("sst1-dump", po::value<std::string>(&sst1_dump), "--sst1: write each displayed frame to DIR/sst1_NNNN.ppm")
       ("dumppa", po::value<std::string>(&dumppa), "at exit, print the words at these physical addresses (hex, comma separated)")
       ("savepa", po::value<std::string>(&savepa), "at exit, write physical memory START,LEN (hex) to FILE: START,LEN,FILE")
       ("dumpva", po::value<std::string>(&dumpva), "at exit, translate these data addresses (hex, comma separated) and print the words");
@@ -119,6 +123,10 @@ int main(int argc, char *argv[]) {
     if(not s->mac->load_rom(mac_rom)) {
       std::cerr << "ISS: " << mac_rom << " is not a 4MB ROM image\n";
       return 1;
+    }
+    if(sst1) {
+      sst1_card = new mac_sst1_t(s->mac, sst1_dump);
+      s->mac->attach_card(sst1_card);
     }
     if(not s->mac->attach_cdrom(cdr)) {
       std::cerr << "ISS: cannot open CD-ROM image " << cdr << "\n";
@@ -267,6 +275,7 @@ int main(int argc, char *argv[]) {
     }
     s->mac->nvram_save();
     delete s->mac;
+    delete sst1_card;
   }
   const int rc = s->error_mode ? 125 : s->exit_code;
   delete s->uart;

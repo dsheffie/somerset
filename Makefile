@@ -78,7 +78,7 @@ CXXFLAGS += -DSTORE_CHECK
 VFLAGS_EXTRA += +define+ENABLE_STORE_CHECK
 endif
 
-DEP = $(OBJ:.o=.d) iss_main.d   # iss_main.o: ppc_iss only
+DEP = $(OBJ:.o=.d) iss_main.d mac_sst1.d   # the last two: ppc_iss only
 
 EXE = ooo_core
 
@@ -122,7 +122,11 @@ gen_html : gen_html.cc pipeline_record.hh
 clean:
 	rm -rf $(EXE) $(OBJ) $(DEP) obj_dir
 
+# the reference model of the 3dfx SST-1 (git submodule ./sst1ref), --mac --sst1's card
+sst1ref.o: sst1ref/sst1ref.c
+	$(CC) -O2 -std=c99 -c $< -o $@
+
 # standalone somerset (32-bit PowerPC) ISS: no verilator, no devices
-PPC_ISS_OBJ = iss_main.o gdb_stub.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_53c94.o mac_control.o mac_swim3.o mac_mace.o mac_escc.o fp_iss.o disassemble.o loadelf.o helper.o sparse_mem.o
+PPC_ISS_OBJ = iss_main.o gdb_stub.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_53c94.o mac_control.o mac_swim3.o mac_mace.o mac_escc.o mac_sst1.o sst1ref.o fp_iss.o disassemble.o loadelf.o helper.o sparse_mem.o
 ppc_iss : $(PPC_ISS_OBJ) $(SF_LIB)
 	$(CXX) -o $@ $(PPC_ISS_OBJ) $(SF_LIB) $(LIBS)
