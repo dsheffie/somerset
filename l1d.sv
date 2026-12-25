@@ -1237,7 +1237,7 @@ endfunction
       return e;
    endfunction
 
-   logic [N_LSU-1:0] t_sb_row, t_sb_older, t_sb_match, t_sb_youngest, t_sb_unres;
+   logic [N_LSU-1:0] r_sb_row, t_sb_older, t_sb_match, t_sb_youngest, t_sb_unres;
    /* the slot's store has a PA in r_sb_pa: set by its address pass, cleared when
     * the pass bounced (BLK_TLB: the store is back in the LSU without one) or
     * faulted.  A load issued while an older store was in flight can reach port 2
@@ -1249,7 +1249,7 @@ endfunction
     * BLK_TLB). */
    logic [N_LSU-1:0] r_sb_pa_ok, r_sb_pa_ok_hi;
    logic 	     t_sb_unres_clr;
-   logic [15:0] 	 t_ld_mask2;
+   logic [15:0] 	 r_ld_mask2;
    logic [`LG_MEM_SCHED_ENTRIES-1:0] t_sb_y;
    logic 				   t_sb_fwd, t_sb_blk;
    blk_code_t				   t_sb_code;
@@ -1257,20 +1257,30 @@ endfunction
    logic [L1D_CL_LEN_BITS-1:0] 		   t_sb_line, t_sb_bytes;
    logic 				   w_sb_fwd_op;
 
+   /* r_req2's byte mask and LSU age-matrix row, computed a cycle early so the
+    * store-buffer compare starts from flops (r9999 949cd33).  r_req2 loads only on a
+    * port-2 accept (t_got_req2, from w_p2_req).  A row one cycle stale is safe under
+    * the live mask: a freed slot is invalid for at least a cycle before it is
+    * reallocated. */
+   always_ff@(posedge clk)
+     begin
+	r_sb_row <= t_got_req2 ? lsu_sb.matrix[w_p2_req.lsu_idx*N_LSU +: N_LSU] :
+		    lsu_sb.matrix[r_req2.lsu_idx*N_LSU +: N_LSU];
+	r_ld_mask2 <= t_got_req2 ? make_mask(w_p2_req) : r_ld_mask2;
+     end
+
    always_comb
      begin
-	t_ld_mask2 = make_mask(r_req2);
-	t_sb_row = lsu_sb.matrix[r_req2.lsu_idx*N_LSU +: N_LSU];
 	t_sb_y = 'd0;
 	for(integer j = 0; j < N_LSU; j = j + 1)
 	  begin
 	     /* still the same older store: its bit in the load's LSU age-matrix row drops
 	      * when the slot is freed, and a reuse never sets it again (a 1-bit slot
 	      * epoch aliased after two reuses: the load could block on a younger store) */
-	     t_sb_older[j] = r_req2.lsu_older_st[j] & lsu_sb.live[j] & t_sb_row[j];
+	     t_sb_older[j] = r_req2.lsu_older_st[j] & lsu_sb.live[j] & r_sb_row[j];
 	     t_sb_match[j] = t_sb_older[j] &
 			     (r_sb_pa[j][`PA_WIDTH-1:`LG_L1D_CL_LEN] == w_mapped_addr[`PA_WIDTH-1:`LG_L1D_CL_LEN]) &
-			     (|(r_sb_mask[j] & t_ld_mask2));
+			     (|(r_sb_mask[j] & r_ld_mask2));
 	  end
 	/* the youngest overlapping older store: no other match is younger than it */
 	for(integer j = 0; j < N_LSU; j = j + 1)
@@ -1291,7 +1301,7 @@ endfunction
 	/* forward when the youngest overlapping older store covers every load byte */
 	t_sb_fwd = (|t_sb_match) & lsu_sb.data_ok[t_sb_y] & r_sb_cached[t_sb_y] & t_remapped_req2.cached &
 		   w_sb_fwd_op &
-		   ((t_ld_mask2 & ~r_sb_mask[t_sb_y]) == 16'd0);
+		   ((r_ld_mask2 & ~r_sb_mask[t_sb_y]) == 16'd0);
 	/* an uncached load waits for EVERY older store (device ordering); a cached
 	 * one only for overlapping stores it cannot forward from */
 	t_sb_blk = r_req2.lsu_hold & !r_req2.is_store &
@@ -1300,7 +1310,7 @@ endfunction
 	t_sb_blk_st = t_remapped_req2.cached ? t_sb_match : t_sb_older;
 	t_sb_unres = t_sb_older & (~r_sb_pa_ok | (r_sb_split & ~r_sb_pa_ok_hi));
 	if(t_remapped_req2.cached && !lsu_sb.data_ok[t_sb_y] && r_sb_cached[t_sb_y] && w_sb_fwd_op &&
-	   ((t_ld_mask2 & ~r_sb_mask[t_sb_y]) == 16'd0))
+	   ((r_ld_mask2 & ~r_sb_mask[t_sb_y]) == 16'd0))
 	  begin
 	     /* only the data is missing: wait for it, not for the drain */
 	     t_sb_code = BLK_SB_DATA;
