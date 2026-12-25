@@ -55,6 +55,51 @@ static inline void win_rmb(void) {
   __sync_synchronize();
 #endif
 }
+/* before a doorbell that publishes data the host staged in the PL's DRAM (the
+ * SCSI and DBDMA staging buffers).  The PL consumer reads that data only after the
+ * doorbell, but the doorbell takes a different route: on AWS F2 the staging stores
+ * are posted, write-combined PCIe writes through the DRAM BAR (PCIS -> f2_ddr_mux ->
+ * DDR) and the doorbell is an OCL register write, and the doorbell could act first
+ * (measured on F2: wrong SCSI data).  x86 has no fence that waits for posted writes,
+ * and a plain read-back proves nothing: the mux's read channel can pass writes still
+ * queued at its write channel, and write-combining sends the lines in any order.
+ *
+ * So message passing with a sequence number, observed by the host: fence, store a
+ * new sequence number to a marker line of its own, fence, and read the marker back
+ * until it shows that number.  f2_ddr_mux takes one write at a time in arrival order
+ * and the next only after the previous B, so the marker reaches DDR after all the
+ * data, and a read that sees it was answered after all of it was applied.  Checked
+ * in kansas formal/f2_doorbell.m (HOST_MODE 0; the plain read-back and a compare of
+ * the last data word both fail there).  The same sequence is correct on the Zynq. */
+static const uint32_t WIN_MARKER = 0x01000;   /* staging offset of the marker (its own 64 B line) */
+struct win_marker_t {
+  volatile uint32_t *p;
+  uint32_t seq;
+};
+/* one marker shared by every translation unit (an inline function's static) */
+inline win_marker_t &win_marker() {
+  static win_marker_t m = {nullptr, 0};
+  return m;
+}
+/* stg: the host's mapping of the staging region.  DRAM is not cleared between runs:
+ * count on from what the marker holds, so no new number can match a stale one */
+static inline void win_marker_init(uint8_t *stg) {
+  win_marker_t &m = win_marker();
+  m.p = reinterpret_cast<volatile uint32_t *>(stg + WIN_MARKER);
+  m.seq = *m.p;
+}
+static inline void win_flush(void) {
+  win_marker_t &m = win_marker();
+  if(m.p == nullptr) {
+    return;   /* no PL DRAM (the co-sim's TB serves the staging itself) */
+  }
+  win_wmb();
+  const uint32_t s = ++m.seq;
+  *m.p = s;
+  win_wmb();
+  while(*m.p != s) {
+  }
+}
 
 struct win_dev_t {
   void *ctx;

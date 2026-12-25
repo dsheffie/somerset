@@ -226,6 +226,7 @@ private:
       if(got > 0) {
 	memcpy(hw.in + boff, buf.data(), got);
 	n_in += got;
+	win_flush();
       }
     }
     else {

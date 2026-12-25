@@ -361,6 +361,9 @@ private:
     if(lines & SCSI_CTRL_IO) {
       n = port.take(hw.in, n);
       n_in += n;
+      if(n > 0) {
+	win_flush();
+      }
     }
     staged_phase = p;
     respond(false, lines, static_cast<uint32_t>(n));
