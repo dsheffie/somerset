@@ -316,10 +316,10 @@ module l1d(clk,
    /* L1D_MULTI_MISS: the second miss engine's L2 request (its own arbiter source) and
     * response; the response data rides mem_rsp_load_data */
    /* one of each per second-miss engine */
-   output logic [`L1D_PF_ENGINES-1:0] 	  pf_req_valid;
-   output logic [`L1D_PF_ENGINES-1:0][`PA_WIDTH-1:0] pf_req_addr;
-   output logic [`L1D_PF_ENGINES-1:0][`L1D_N_COLOUR-1:0] pf_req_colour;
-   input logic [`L1D_PF_ENGINES-1:0] 	  pf_rsp_valid;
+   output logic [`L1D_MISS_ENGINES-1:0] 	  pf_req_valid;
+   output logic [`L1D_MISS_ENGINES-1:0][`PA_WIDTH-1:0] pf_req_addr;
+   output logic [`L1D_MISS_ENGINES-1:0][`L1D_N_COLOUR-1:0] pf_req_colour;
+   input logic [`L1D_MISS_ENGINES-1:0] 	  pf_rsp_valid;
    input logic 				  mem_rsp_bad;        /* uncached load answered with a bus error */
 
    
@@ -730,7 +730,7 @@ endfunction
 			     PF_WAIT = 2'd2,
 			     PF_DATA = 2'd3
 			     } pf_state_t;
-   localparam NPF = `L1D_PF_ENGINES;
+   localparam NPF = `L1D_MISS_ENGINES;
    localparam LG_NPF = (NPF > 1) ? $clog2(NPF) : 1;
    pf_state_t r_pf_state[NPF-1:0], n_pf_state[NPF-1:0];
    logic [`PA_WIDTH-1:0] 	      r_pf_addr[NPF-1:0];

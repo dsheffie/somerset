@@ -705,7 +705,7 @@ module core_l1d_l1i(clk,
     * stays outstanding until the response the L2 tags with its id (l1_mem_rsp_src) --
     * with L2_HIT_UNDER_MISS the L2 may answer another requester first */
    /* the L1D's second-miss engines (L1D_MULTI_MISS) are sources 3.. , one each */
-   localparam NPF = `L1D_PF_ENGINES;
+   localparam NPF = `L1D_MISS_ENGINES;
    localparam LG_NPF = (NPF > 1) ? $clog2(NPF) : 1;
    logic 				  r_out_d, r_out_i, r_out_m;
    logic 				  t_ack_d, t_ack_i, t_ack_m;

@@ -12,7 +12,7 @@ messages and in the RTL comments at each change.
 | `d4a08fd` | per-requester arbiter + response routing, L2 hit-under-miss (`L2_HIT_UNDER_MISS`), one L1D second-miss engine (`L1D_MULTI_MISS`) | yes |
 | `2aff1e5` | SPARC page walker as a cached L2 requester; `sparc_tests/l2_bw` | walker: **no** (MIPS refills in software). `l2_bw`: port the idea |
 | `10dfdd6` | `ooo_core --warmup N` (stats after N retired instructions) | yes, it's a `top.cc` change; checkpoint studies need it |
-| `b7e77b8` | pipelined L2 hit path (`L2_PIPE`), combinational arbiter, N engines (`L1D_PF_ENGINES`), early engine requests | yes |
+| `b7e77b8` | pipelined L2 hit path (`L2_PIPE`), combinational arbiter, N engines (`L1D_MISS_ENGINES`), early engine requests | yes |
 
 ## The design in one page
 
@@ -74,7 +74,7 @@ The pipelined L2 needs no model change. Its four RTL obligations, R1–R4, are i
 - The state machine leaves IDLE, or writes the RAMs in IDLE (the fill install), only when that can't collide with an S2 write. Timing argument and assertions are in the code.
 - Flushes, snoops, retries, block ops, uncached and CACHE ops wait for the pipe to empty (the "drain" arm).
 
-**L1D engines (`L1D_MULTI_MISS`, `L1D_PF_ENGINES`, `l1d.sv`).**
+**L1D engines (`L1D_MULTI_MISS`, `L1D_MISS_ENGINES`, `l1d.sv`).**
 - Each engine is a PF_IDLE → (PF_CHECK) → PF_WAIT → PF_DATA FSM that fetches one line and installs it when the array write port is free. The queue head then just hits.
 - An engine drops its line on any write to its set or a probe of its line (P3: a probe must not overtake it).
 - N2 is kept by `pf_owns(idx)`. The queue head, the direct fill and new candidates all skip a set an engine owns.
