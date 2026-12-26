@@ -590,27 +590,8 @@ typedef struct packed {
  * all ones.  PPC_RAM_TOP is 256MB, the FPGA's guest RAM (as Kodiak's and the
  * ES40's): the Linux board's (somerset.dts) and the Mac model's (mac_board.hh
  * ram_size).  Without OEA (-u) everything is memory. */
-/* KANSAS_SOC: the Mac SoC build (kansas_soc.sv, Makefile kansas_core): the Mac's
- * hard-reset MSR (IP: vectors at 0xfff00000) and DEC (all ones, as
- * DingusPPC), and a timebase clocked by the cycle counter (TB_CYCLES), once
- * per TB_DIV cycles: 12.5 MHz at the FPGA's 100 MHz, the 8600's (its 50 MHz
- * bus / 4).  The co-sim checker takes TB, DEC and the decrementer interrupt
- * from the RTL (top.cc). */
-`ifdef KANSAS_SOC
-`define PPC_RESET_MSR (32'd1 << 6)
-`define PPC_RESET_DEC 32'hffffffff
-`define TB_CYCLES
-/* KANSAS_CLK_MHZ: the SoC clock (the F2 wrapper's MMCM, f2/setup_cl.sh).  The
- * timebase stays 12.5 MHz, so it must be a multiple of 12.5; kansas's clock-derived
- * device constants (ncr53c94.sv, gc_sound.sv) follow it too. */
-`ifndef KANSAS_CLK_MHZ
-`define KANSAS_CLK_MHZ 100
-`endif
-`define TB_DIV ((`KANSAS_CLK_MHZ * 2) / 25)
-`endif
-`ifndef KANSAS_CLK_MHZ
-`define KANSAS_CLK_MHZ 100
-`endif
+/* The Kansas SoC sets the reset MSR/DEC, TB_CYCLES and TB_DIV for the Mac board
+ * (kansas rtl/soc.vh, read before this file); below are the bare core's defaults. */
 `ifndef PPC_RAM_TOP
 `define PPC_RAM_TOP 36'h10000000
 `endif

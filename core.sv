@@ -2191,8 +2191,8 @@ module core(clk,
     * DEC count as the ISS's do, once per instruction retired and once per
     * exception taken, so mftb/mfdec (serializing: everything older counted)
     * read one tick ahead -- the ISS ticks before it executes.  So DEC and TB
-    * writes land at retirement, where the tick is.  With TB_CYCLES (machine.vh,
-    * the Kansas SoC) they tick once per TB_DIV clock cycles instead: the
+    * writes land at retirement, where the tick is.  With TB_CYCLES (set by the
+    * Kansas SoC, kansas rtl/soc.vh) they tick once per TB_DIV clock cycles instead: the
     * board's real time, which the checker takes from here. */
    localparam logic [31:0] MSR_SRR1_MASK = 32'h0000ff73;
    localparam logic [31:0] MSR_MTMSR_MASK = 32'h0005ff73;   /* | ILE | POW */
@@ -5039,7 +5039,7 @@ module core(clk,
 	if(reset)
 	  begin
 	     /* the --system hand-off state (iss_main.cc): MSR[ME], DEC far off; the
-	      * Mac's hard reset under KANSAS_SOC (machine.vh) */
+	      * Mac's hard reset in the Kansas SoC (kansas rtl/soc.vh) */
 	     r_msr <= `PPC_RESET_MSR;
 	     r_srr0 <= 32'd0;
 	     r_srr1 <= 32'd0;
